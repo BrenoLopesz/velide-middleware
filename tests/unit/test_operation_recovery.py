@@ -317,3 +317,80 @@ def test_old_sqlite_schema_migrates_and_never_prunes_identity(tmp_path):
         assert db.prune_old_deliveries(1) == 0
         assert db.update_delivery_status("d", DeliveryStatus.INDETERMINATE)
         assert db.get_delivery_by_internal_id("1") == ("d", DeliveryStatus.INDETERMINATE)
+
+
+def test_persisted_effects_resume_even_when_history_server_is_unavailable(tmp_path, qtbot):
+    from unittest.mock import AsyncMock
+    from services.reconciliation_service import RecoveryWorker
+
+    store = setup(tmp_path)
+    asyncio.run(JointRecovery(store, Source()).run())
+    connector = Mock()
+    # The previous process persisted everything and died before dispatch.
+    restarted = RecoveryStore(store.path, "merchant", "Farmax", "branch")
+    gateway = Mock()
+    client = gateway.get_client.return_value
+    client.__aenter__ = AsyncMock(side_effect=OSError("server offline"))
+    client.__aexit__ = AsyncMock()
+    with pytest.raises(OSError, match="server offline"):
+        asyncio.run(RecoveryWorker(gateway, restarted, connector).recover())
+    assert connector.apply_effect.call_count == 2
+    assert restarted.pending() == []
+
+
+def test_scheduler_resumes_committed_outbox_without_authentication(tmp_path, qtbot, monkeypatch):
+    from config import ApiConfig, ReconciliationConfig, TargetSystem
+    from services.reconciliation_service import ReconciliationService
+
+    store = setup(tmp_path)
+    asyncio.run(JointRecovery(store, Source()).run())
+    gateway, tracking, connector = Mock(), Mock(), Mock()
+    gateway.is_ready.return_value = False
+    gateway.get_client.return_value = None
+    tracking._sqlite.db_path = store.path
+    service = ReconciliationService(
+        gateway, tracking,
+        ApiConfig(velide_server="https://example.invalid",
+                  velide_websockets_server="wss://example.invalid"),
+        TargetSystem.FARMAX,
+        ReconciliationConfig(enabled=True, merchant_id="merchant", branch_id="branch"),
+    )
+    service.connector = connector
+    pool = Mock()
+    pool.start.side_effect = lambda worker: worker.run()
+    monkeypatch.setattr(
+        "services.reconciliation_service.QThreadPool.globalInstance", lambda: pool,
+    )
+    finished, failed = Mock(), Mock()
+    service.sync_finished.connect(finished)
+    service.sync_error.connect(failed)
+    service.trigger_reconciliation()
+    assert store.pending() == []
+    assert connector.apply_effect.call_count == 2
+    failed.assert_called_once()
+    finished.assert_not_called()  # ERP delivery does not certify server catch-up.
+
+
+def test_erp_outage_does_not_prevent_new_authoritative_catchup(tmp_path, qtbot, monkeypatch):
+    from unittest.mock import AsyncMock
+    from services.reconciliation_service import RecoveryWorker
+
+    store = setup(tmp_path)
+    asyncio.run(JointRecovery(store, Source()).run())
+    source = Source()
+    source.admin = [page([], cursor="a20", frontier="20")]
+    source.history["d"] = [
+        page([], cursor="c20", frontier="20", current=state(status="PENDING")),
+    ]
+    monkeypatch.setattr("services.reconciliation_service.IntegrationHistory",
+                        lambda *args, **kwargs: source)
+    gateway, connector = Mock(), Mock()
+    gateway.get_client.return_value.__aenter__ = AsyncMock()
+    gateway.get_client.return_value.__aexit__ = AsyncMock()
+    connector.apply_effect.side_effect = OSError("ERP offline")
+    with pytest.raises(OSError, match="ERP offline"):
+        asyncio.run(RecoveryWorker(gateway, store, connector).recover())
+    with SQLiteManager(store.path) as db:
+        assert db.get_delivery_by_external_id("d")[1] == DeliveryStatus.ADDED
+    assert store.head() == ("installation", "a20", "20")
+    assert len(store.pending()) == 2

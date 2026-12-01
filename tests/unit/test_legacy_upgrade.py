@@ -178,11 +178,12 @@ def test_concurrent_inventory_change_cannot_partially_commit_upgrade(tmp_path):
     assert store.baselines() == {} and store.pending() == []
 
 
+@pytest.mark.parametrize("stored_id", ["1", "1.0"])
 @pytest.mark.parametrize("status", ["PENDING", "PROCESSING", "FAILED", "COMPLETED"])
-def test_legacy_accepted_job_can_resume_in_every_durable_state(tmp_path, status):
+def test_legacy_accepted_job_can_resume_in_every_durable_state(tmp_path, status, stored_id):
     store = setup(tmp_path, deliveries=("d",) if status == "COMPLETED" else (), baseline=False)
     with store.transaction() as db:
-        db.execute("INSERT INTO IntegrationImportIntent VALUES('1','{}',NULL)")
+        db.execute("INSERT INTO IntegrationImportIntent VALUES(?,'{}',NULL)", (stored_id,))
     value = manifest(store)
     request = dict(merchantId="merchant", idempotencyKey="old-key",
                    createdAtIntent="2026-10-01T13:00:00Z", rawAddress="Original")
@@ -315,3 +316,29 @@ def test_uncertain_old_writer_can_be_resolved_by_subsequent_reviewed_evidence(tm
     store.dispatch(connector)
     connector.apply_effect.assert_not_called()
     assert store.pending() == []
+
+
+def test_numeric_legacy_import_identity_can_be_reviewed_without_losing_original(tmp_path):
+    store = setup(tmp_path, baseline=False)
+    with store.transaction() as db:
+        db.execute("UPDATE DeliveryMapping SET internal_delivery_id='1.0'")
+        db.execute("INSERT INTO IntegrationImportIntent VALUES('1.0','{}',NULL)")
+    value = manifest(store)
+    receipt = dict(id="d", createdAt="2026-10-01T13:00:00Z")
+    value["imports"][0].update(resolution="LINK_EXISTING", evidence=EVIDENCE, response=receipt)
+    asyncio.run(LegacyUpgrade(store, source()).apply(value))
+    assert store.modern_import_intent("1", {})[1] == receipt
+    assert store.mappings() == [("d", "1.0")]
+    with store.transaction() as db:
+        assert db.execute(
+            "SELECT internal_id,variables FROM IntegrationLegacyImportOriginal"
+        ).fetchone() == ("1.0", "{}")
+
+
+def test_ambiguous_legacy_import_aliases_are_rejected_before_upgrade(tmp_path):
+    store = setup(tmp_path, deliveries=(), baseline=False)
+    with store.transaction() as db:
+        db.execute("INSERT INTO IntegrationImportIntent VALUES('1','{}',NULL)")
+        db.execute("INSERT INTO IntegrationImportIntent VALUES('1.0','{}',NULL)")
+    with pytest.raises(RecoveryBlocked, match="Ambiguous"):
+        plan(store, "ambiguous")

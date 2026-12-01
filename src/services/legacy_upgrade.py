@@ -30,6 +30,8 @@ def inventory_db(db):
     imports = db.execute(
             "SELECT internal_id,variables,response FROM IntegrationImportIntent ORDER BY internal_id"
         ).fetchall()
+    if len({internal_identity(row[0]) for row in imports}) != len(imports):
+        raise RecoveryBlocked("Ambiguous legacy import identity")
     # Protect every existing recovery receipt/checkpoint against concurrent changes.
     recovery = {name: db.execute("SELECT * FROM " + name + " ORDER BY 1").fetchall()
                 for name in ("IntegrationScope", "IntegrationProjection", "IntegrationExecution",
@@ -239,21 +241,23 @@ class LegacyUpgrade:
         return True
 
     async def _prepare_imports(self, resolutions, current, mappings):
-        expected = dict(current["imports"])
+        expected = {internal_identity(key): (key, command_hash)
+                    for key, command_hash in current["imports"]}
         if len(resolutions) != len(expected):
             raise RecoveryBlocked("Manifest must resolve every legacy import and receipt")
         result, seen = [], set()
         for item in resolutions:
             internal_id = internal_identity(item.get("internalId"))
             if (internal_id not in expected or internal_id in seen
-                    or item.get("originalCommandHash") != expected[internal_id]):
+                    or item.get("originalCommandHash") != expected[internal_id][1]):
                 raise RecoveryBlocked("Legacy import identity/command mismatch")
             seen.add(internal_id)
+            stored_id = expected[internal_id][0]
             review(item.get("evidence"))
             resolution = item.get("resolution")
             with self.store.transaction() as db:
                 previous = db.execute("SELECT response FROM IntegrationImportIntent WHERE internal_id=?",
-                                      (internal_id,)).fetchone()
+                                      (stored_id,)).fetchone()
             previous_receipt = json.loads(previous[0]) if previous and previous[0] else None
             if previous_receipt and resolution != "LINK_EXISTING":
                 raise RecoveryBlocked("Completed legacy receipt must retain its delivery identity")
@@ -265,7 +269,7 @@ class LegacyUpgrade:
                     raise RecoveryBlocked("Linked import must have a reviewed existing mapping")
                 recorded_time(receipt.get("createdAt"))
                 # No mutation is sent; cached acknowledgement reuses this exact identity.
-                result.append((internal_id, {"protocol": "legacy-linked"}, None, "COMPLETED", None, receipt))
+                result.append((stored_id, {"protocol": "legacy-linked"}, None, "COMPLETED", None, receipt))
                 continue
             if resolution not in ("RESUME_JOB", "KNOWN_NOT_ACCEPTED"):
                 raise RecoveryBlocked("Unresolved legacy import cannot be resubmitted")
@@ -303,6 +307,6 @@ class LegacyUpgrade:
                 raise RecoveryBlocked("Nonacceptance proof cannot carry an accepted job")
             elif internal_id in mappings:
                 raise RecoveryBlocked("Nonacceptance proof conflicts with stable mapping")
-            result.append((internal_id, dict(protocol="import-delivery-v1", input=request),
+            result.append((stored_id, dict(protocol="import-delivery-v1", input=request),
                            job_id, status, error, response))
         return result

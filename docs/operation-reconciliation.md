@@ -167,8 +167,13 @@ The connector inserts a stable effect key + canonical payload hash in the **same
 Firebird transaction** as ENTREGAS/VENDAS writes. On uncertain completion the
 same key is retried and its receipt verified before any new write. A mismatched
 payload, missing sale, missing driver mapping or missing receipt schema blocks.
+An existing matching receipt is verified before consulting current courier mappings:
+removal of a courier mapping after an uncertain commit does not prevent confirmation.
 Local pending/inflight rows survive restart; confirmed effects are never resent.
 Execution effects are ordered by archive frontier and publication.
+Already committed obligations are dispatched even if authentication/history recovery
+fails. ERP failure still permits authoritative history/projection catch-up; neither
+partial success alone is reported as a completely synchronized consumer.
 
 Administrative reconciliation, reopening, revision, or declared courier attribution
 produce no commercial effect. New conventional execution remains eligible even
@@ -176,11 +181,26 @@ when its delivery is locally archived or its history includes reconciliation.
 
 ## Verification and remaining deployment gates
 
-Isolated middleware suite: **191 passed** (all unit tests plus temporary-SQLite
-persistence integration). Coverage includes lost acceptance responses, job
+Middleware review suite: **210 passed** on Windows/Python 3.8.0 with locked
+dependencies, including **4 real Firebird 2.5 tests** and all existing unit/SQLite
+integration tests. Without the explicit Firebird test opt-in, those four tests skip.
+Coverage includes lost acceptance responses, job
 restart/statuses, immutable identities, timezone handling, old SQLite schemas,
 upgrade rollback/restart, restored mappings, confirmed/pending/uncertain effects
-and legacy import resolution. Farmax tests use an isolated SQL engine, never ERP.
+and legacy import resolution. Numeric legacy import aliases (`1` / `1.0`) resolve
+to the same stored intent throughout upgrade and job recovery; unresolved aliases
+cannot start another modern import, and ambiguous duplicate intents block review.
+Original stored identities and audit records are retained.
+
+The Firebird tests create and drop **new disposable databases**, never open an ERP
+database. They exercise the production receipt DDL and repository through
+`sqlalchemy-firebird==2.1` / `fdb==2.0.4`: multiple VENDAS rows, real TIME values,
+receipt/business-write/trigger rollback, concurrent first attempts racing on the
+receipt PK, actual database commit followed by an injected lost response, and
+SQLite-outbox restart after a committed dispatch whose courier mapping was removed.
+A counting trigger verifies retries do not repeat business writes.
+Targeted mypy checks passed for the four changed source modules; Ruff's Pyflakes
+checks passed for the recovery changes and regression tests.
 
 The matching server/workers worktree supplies `workers/tests/interop/run.py`.
 It runs the actual Python clients against production GraphQL SDL/scalars/resolvers,
@@ -200,13 +220,26 @@ python -m pytest tests/unit tests/integration/test_persistence_integration.py -q
 python ../velide-reconciliation/workers/tests/interop/run.py --middleware .
 ```
 
+To include the disposable Firebird qualification suite on this Windows test host:
+
+```powershell
+$env:VELIDE_TEST_FIREBIRD_CLIENT = "C:/Program Files/Firebird/Firebird_2_5/bin/fbclient.dll"
+.venv/Scripts/python.exe -m pytest -q --basetemp C:/Users/Breno/AppData/Local/Temp/opencode/middleware-review-firebird
+```
+
+The test server defaults to localhost and development SYSDBA authentication.
+`VELIDE_TEST_FIREBIRD_HOST`, `VELIDE_TEST_FIREBIRD_USER`, and
+`VELIDE_TEST_FIREBIRD_PASSWORD` override test-server connection settings. The server
+must be able to create a database in the temporary directory. No existing database
+path is accepted by the fixture.
+
 Remaining deployment gates:
 
 * Actual tenant/branch inventory and reviewed evidence for existing identities and
   effects. The tooling supports restoration; the original evidence must exist.
-* Firebird receipt DDL, transaction isolation, rowcount semantics, multiple VENDAS
-  rows, uncertain commit/restart and concurrent duplicate receipt behavior.
+* Actual Farmax schema/triggers, deployment DDL permissions, server/driver versions
+  and configured transaction isolation. Disposable Firebird 2.5 qualification does
+  not certify a tenant ERP deployment or real network/power-loss behavior.
 * Deployment principal authorization/inventory and minimum contract floor.
 
-Production flags remain off. Real-repository ERP tests are outside the isolated
-command above.
+Production flags remain off.

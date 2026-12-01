@@ -33,24 +33,31 @@ class RecoveryWorker(QRunnable):
             self.signals.error.emit(str(exc))
 
     async def recover(self):
-        client = self.gateway.get_client()
-        if client is None:
-            raise RecoveryBlocked("Authentication required")
-        async with client:
-            completed, failures = await ImportDelivery(client, self.store).resume_pending()
-            for internal_id, delivery_id in completed:
-                self.signals.import_completed.emit(internal_id, delivery_id)
-            for internal_id, error in failures:
-                self.signals.import_failed.emit(internal_id, error)
-            source = IntegrationHistory(
-                client, self.store.scope[0], baselines=self.store.baselines()
-            )
-            count = await JointRecovery(self.store, source).run()
+        try:
+            client = self.gateway.get_client()
+            if client is None:
+                raise RecoveryBlocked("Authentication required")
+            async with client:
+                completed, failures = await ImportDelivery(client, self.store).resume_pending()
+                for internal_id, delivery_id in completed:
+                    self.signals.import_completed.emit(internal_id, delivery_id)
+                for internal_id, error in failures:
+                    self.signals.import_failed.emit(internal_id, error)
+                source = IntegrationHistory(
+                    client, self.store.scope[0], baselines=self.store.baselines()
+                )
+                return await JointRecovery(self.store, source).run()
+        finally:
+            # Each committed delivery transaction carries complete obligations.
+            # Resume them even when authentication or a later history read fails.
+            # Conversely, an ERP outage must not prevent authoritative catch-up.
+            self.dispatch_pending()
+
+    def dispatch_pending(self):
         if self.connector is None and self.store.pending():
             raise RecoveryBlocked("No recoverable commercial connector configured")
         if self.connector is not None:
             self.store.dispatch(self.connector)
-        return count
 
 
 class ReconciliationService(QObject):
@@ -102,9 +109,6 @@ class ReconciliationService(QObject):
             return
         if self.store is None:
             self._handle_error("Recovery requires configured merchant_id and branch_id")
-            return
-        if not self._gateway.is_ready():
-            self._handle_error("Authentication required for durable recovery")
             return
         self._busy = True
         self.sync_started.emit()
