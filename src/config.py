@@ -21,6 +21,7 @@ class ReconciliationConfig(BaseModel):
     """
     merchant_id: Optional[str] = None
     branch_id: Optional[str] = None
+    merchant_timezone: Optional[str] = None
     enabled: bool = Field(
         default=True,
         description=("Master switch to enable/disable the "

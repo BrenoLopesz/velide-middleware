@@ -5,6 +5,7 @@ from filelock import FileLock
 from PyQt5.QtCore import QObject, pyqtSignal, QTimer, QThreadPool, QRunnable
 
 from api.integration_history import IntegrationHistory
+from api.import_delivery import ImportDelivery
 from config import ReconciliationConfig
 from services.integration_recovery import JointRecovery, RecoveryBlocked, RecoveryStore
 
@@ -12,6 +13,8 @@ from services.integration_recovery import JointRecovery, RecoveryBlocked, Recove
 class RecoverySignals(QObject):
     done = pyqtSignal(int)
     error = pyqtSignal(str)
+    import_completed = pyqtSignal(str, str)
+    import_failed = pyqtSignal(str, str)
 
 
 class RecoveryWorker(QRunnable):
@@ -34,7 +37,14 @@ class RecoveryWorker(QRunnable):
         if client is None:
             raise RecoveryBlocked("Authentication required")
         async with client:
-            source = IntegrationHistory(client, self.store.scope[0])
+            completed, failures = await ImportDelivery(client, self.store).resume_pending()
+            for internal_id, delivery_id in completed:
+                self.signals.import_completed.emit(internal_id, delivery_id)
+            for internal_id, error in failures:
+                self.signals.import_failed.emit(internal_id, error)
+            source = IntegrationHistory(
+                client, self.store.scope[0], baselines=self.store.baselines()
+            )
             count = await JointRecovery(self.store, source).run()
         if self.connector is None and self.store.pending():
             raise RecoveryBlocked("No recoverable commercial connector configured")
@@ -49,6 +59,8 @@ class ReconciliationService(QObject):
     sync_error = pyqtSignal(str)
     # Projection updates are presentation-only, never wired to ERP commands.
     projection_changed = pyqtSignal()
+    import_completed = pyqtSignal(str, str)
+    import_failed = pyqtSignal(str, str)
     delivery_in_route = pyqtSignal(str, str)  # Legacy API; never emitted.
     delivery_missing = pyqtSignal(str)  # Legacy API; never emitted.
 
@@ -67,6 +79,7 @@ class ReconciliationService(QObject):
             self.store = RecoveryStore(
                 tracking_service._sqlite.db_path, self.config.merchant_id,
                 target_system.value, self.config.branch_id,
+                merchant_timezone=self.config.merchant_timezone,
             )
             tracking_service.recovery_store = self.store
             gateway.recovery_store = self.store
@@ -98,6 +111,8 @@ class ReconciliationService(QObject):
         worker = RecoveryWorker(self._gateway, self.store, self.connector)
         worker.signals.done.connect(self._finished)
         worker.signals.error.connect(self._handle_error)
+        worker.signals.import_completed.connect(self.import_completed.emit)
+        worker.signals.import_failed.connect(self.import_failed.emit)
         self._worker = worker
         QThreadPool.globalInstance().start(worker)
 

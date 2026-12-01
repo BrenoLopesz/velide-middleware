@@ -1,5 +1,5 @@
 """Adapter for server HistoryExecutionRead JSON projections (see deployment doc)."""
-from services.integration_recovery import RecoveryBlocked
+from services.integration_recovery import RecoveryBlocked, sequence
 
 
 ADMINISTRATIVE_ACTIONS = {
@@ -11,9 +11,10 @@ CONVENTIONAL_EFFECTS = {
 
 
 class IntegrationHistory:
-    def __init__(self, client, merchant_id):
+    def __init__(self, client, merchant_id, baselines=None):
         self.client, self.merchant_id = client, merchant_id
         self._states = {}
+        self.baselines = baselines or {}
 
     async def query(self, query, variables, field):
         if self.client._client is None:
@@ -32,8 +33,14 @@ class IntegrationHistory:
         return result["data"]
 
     def normalize(self, data):
+        if data.get("executionCoverageComplete") is not True:
+            raise RecoveryBlocked("Server did not certify execution coverage")
         events = []
         for entry in data["entries"]:
+            if entry.get("installationId") != data["installationId"]:
+                raise RecoveryBlocked("Event belongs to a different archive installation")
+            if entry.get("archiveSequence") is None:
+                raise RecoveryBlocked("Unordered seed event is not an integration event")
             administrative = entry["action"] in ADMINISTRATIVE_ACTIONS
             effect_type = CONVENTIONAL_EFFECTS.get(entry["action"])
             facts = entry.get("conventional") or {}
@@ -79,36 +86,54 @@ class IntegrationHistory:
         return self.normalize(data)
 
     async def history_entity_events(self, delivery_id, cursor, frontier, limit):
-        cache_key = (delivery_id, frontier)
+        baseline = self.baselines.get(delivery_id)
+        cache_key = (delivery_id, frontier, baseline)
         if cache_key not in self._states:
             states = await self.query("""
                 query IntegrationStates($merchantId: ID!, $deliveryIds: [ID!]!,
-                    $snapshotSequence: String!) {
+                    $snapshotSequence: String!, $baselineSnapshotSequence: String) {
                     historyDeliveryStates(merchantId: $merchantId,
-                        deliveryIds: $deliveryIds, snapshotSequence: $snapshotSequence) {
+                        deliveryIds: $deliveryIds, snapshotSequence: $snapshotSequence,
+                        baselineSnapshotSequence: $baselineSnapshotSequence) {
                         success error data
                     }
                 }
             """, dict(merchantId=self.merchant_id, deliveryIds=[delivery_id],
-                      snapshotSequence=frontier), "historyDeliveryStates")
+                      snapshotSequence=frontier, baselineSnapshotSequence=baseline),
+                      "historyDeliveryStates")
             if states["snapshotSequence"] != frontier:
                 raise RecoveryBlocked("Authoritative state crossed H")
             matches = [state for state in states["deliveries"]
                        if state["deliveryId"] == delivery_id]
             if len(matches) != 1:
                 raise RecoveryBlocked("Missing authoritative delivery identity")
+            if matches[0].get("executionCoverageComplete") is not True:
+                raise RecoveryBlocked("Authoritative execution coverage unavailable")
+            if (matches[0].get("archiveSequence") != frontier
+                    or matches[0].get("installationId") != states["installationId"]):
+                raise RecoveryBlocked("Authoritative identity has incomparable frontier")
+            state = matches[0]
+            if state.get("executionCoveredByBaseline"):
+                if (baseline is None or state.get("baselineSnapshotSequence") != baseline
+                        or sequence(state.get("lastChangedSequence")) > sequence(baseline)
+                        or sequence(baseline) > sequence(frontier)):
+                    raise RecoveryBlocked("Authoritative baseline exceeds reviewed coverage")
             self._states[cache_key] = (states["installationId"], matches[0])
         data = await self.query("""
             query IntegrationExecution($merchantId: ID!, $deliveryId: ID!,
-                $afterCursor: String, $snapshotSequence: String!, $limit: Int!) {
+                $afterCursor: String, $snapshotSequence: String!, $limit: Int!,
+                $baselineSnapshotSequence: String) {
                 historyEntityEvents(merchantId: $merchantId, projection: INTEGRATION,
                     deliveryId: $deliveryId, afterCursor: $afterCursor,
-                    snapshotSequence: $snapshotSequence, limit: $limit) {
+                    snapshotSequence: $snapshotSequence, limit: $limit,
+                    baselineSnapshotSequence: $baselineSnapshotSequence) {
                     success error data
                 }
             }
         """, dict(merchantId=self.merchant_id, deliveryId=delivery_id, afterCursor=cursor,
-                  snapshotSequence=frontier, limit=limit), "historyEntityEvents")
+                  snapshotSequence=frontier, limit=limit,
+                  baselineSnapshotSequence=baseline if cursor is None else None),
+                  "historyEntityEvents")
         installation, state = self._states[cache_key]
         if data["installationId"] != installation:
             raise RecoveryBlocked("State and events have different archive installations")

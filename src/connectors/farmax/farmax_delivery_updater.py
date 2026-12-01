@@ -24,6 +24,9 @@ class FarmaxDeliveryUpdater(QObject):
         self._repository.apply_integration_effect(effect, driver_id)
         self.update_success.emit(effect["internalId"], effect["type"])
 
+    def verify_effect(self, effect):
+        return self._repository.verify_integration_effect(effect)
+
     def mark_as_in_route(self, order, deliveryman_external_id):
         raise RecoveryBlocked("Dispatch requires canonical recorded execution")
 

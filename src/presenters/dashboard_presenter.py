@@ -118,6 +118,12 @@ class DashboardPresenter(QObject):
         self._services.reconciliation.projection_changed.connect(
             self._refresh_committed_projection
         )
+        self._services.reconciliation.import_completed.connect(
+            self._services.deliveries._on_add_delivery_request_success
+        )
+        self._services.reconciliation.import_failed.connect(
+            self._services.deliveries._on_delivery_request_failure
+        )
         ws_fsm.s_connected.entered.connect(
             self._services.reconciliation.trigger_reconciliation
         )

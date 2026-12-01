@@ -90,6 +90,17 @@ class FarmaxRepository:
                 if result.rowcount < 1:
                     raise RecoveryBlocked("Missing VENDAS rows; effect rolled back")
 
+    def verify_integration_effect(self, effect):
+        with self._engine.connect() as conn:
+            receipt = conn.execute(text(
+                "SELECT PAYLOAD_HASH FROM VELIDE_EFFECT_RECEIPTS WHERE EFFECT_KEY=:key"
+            ), {"key": effect["effectKey"]}).fetchone()
+        if not receipt:
+            return None
+        if receipt[0].strip() != digest(effect):
+            raise RecoveryBlocked("ERP receipt payload differs from legacy obligation")
+        return True
+
     def update_delivery_as_in_route(
         self, sale_id: float, driver_id: float, left_at: time
     ):

@@ -154,6 +154,8 @@ class Velide:
             "Content-Type": "application/json",
             "Authorization": self._access_token,
         }
+        if self._recovery_store:
+            headers["X-Merchant-ID"] = self._recovery_store.scope[0]
         # Create the client here. It will use the currently active event loop.
         self._client = httpx.AsyncClient(
             headers=headers,
@@ -233,14 +235,10 @@ class Velide:
             GraphQLResponseError: When response structure is invalid
             ValidationError: When input data validation fails
         """
-        variables = self._build_variables_to_add_delivery(order)
         if self._recovery_store:
-            frozen, response = self._recovery_store.import_intent(
-                order.internal_id, variables.model_dump(mode="json", by_alias=True)
-            )
-            if response:
-                return DeliveryResponse.model_validate(response)
-            variables = AddDeliveryVariables.model_validate(frozen)
+            from api.import_delivery import ImportDelivery
+            return await ImportDelivery(self, self._recovery_store).add(order)
+        variables = self._build_variables_to_add_delivery(order)
 
         async def _impl():
             # Build request components
@@ -254,16 +252,9 @@ class Velide:
                 response, data_key="addDeliveryFromIntegration"
             )
             result = DeliveryResponse.model_validate(parsed_response)
-            if self._recovery_store:
-                self._recovery_store.save_import_response(
-                    order.internal_id, result.model_dump(mode="json", by_alias=True)
-                )
             return result
 
         async def _on_exc(exc, attempt, retry_args, retry_kwargs):
-            if self._recovery_store:
-                # Same frozen idempotent command. Never adopt a fuzzy address match.
-                return None
             # Reconstruct args in the shape _on_add_delivery_exception expects.
             # It slices args[1:] to drop 'self', so we prepend it.
             return await self._on_add_delivery_exception(exc, attempt, (self, order), {})

@@ -177,6 +177,7 @@ class SQLiteManager:
         """
 
         try:
+            conn.execute("SAVEPOINT mapping_schema_upgrade")
             conn.execute(create_deliverymen_table_query)
             conn.execute(create_delivery_table_query)
             definition = conn.execute(
@@ -184,15 +185,25 @@ class SQLiteManager:
             ).fetchone()[0]
             if "'INDETERMINADO'" not in definition:
                 # Rebuild the old CHECK while preserving every durable identity.
+                columns = [row[1] for row in conn.execute("PRAGMA table_info(DeliveryMapping)")]
+                supported = {"external_delivery_id", "internal_delivery_id", "status",
+                             "deliveryman_id", "create_at", "updated_at"}
+                if not set(columns) <= supported:
+                    raise sqlite3.DatabaseError("Unknown legacy mapping columns require reviewed migration")
+                copied = ",".join(columns)
                 conn.execute("DROP TRIGGER IF EXISTS update_delivery_mapping_timestamp")
                 conn.execute("ALTER TABLE DeliveryMapping RENAME TO DeliveryMapping_old")
                 conn.execute(create_delivery_table_query)
                 conn.execute(
-                    "INSERT INTO DeliveryMapping SELECT * FROM DeliveryMapping_old"
+                    "INSERT INTO DeliveryMapping (" + copied + ") SELECT " + copied
+                    + " FROM DeliveryMapping_old"
                 )
                 conn.execute("DROP TABLE DeliveryMapping_old")
             conn.execute(create_trigger_query)
+            conn.execute("RELEASE SAVEPOINT mapping_schema_upgrade")
         except sqlite3.Error:
+            conn.execute("ROLLBACK TO SAVEPOINT mapping_schema_upgrade")
+            conn.execute("RELEASE SAVEPOINT mapping_schema_upgrade")
             self.logger.exception("Falha ao criar tabelas ou trigger.")
             raise
 

@@ -72,3 +72,13 @@ def test_same_key_different_payload_is_not_an_idempotent_retry(repository):
     repository.apply_integration_effect(effect())
     with pytest.raises(RecoveryBlocked, match="mismatch"):
         repository.apply_integration_effect(dict(effect(), occurredAt="2026-10-01T16:00:00-03:00"))
+
+
+def test_uncertain_legacy_effect_verification_is_read_only(repository):
+    assert repository.verify_integration_effect(effect()) is None
+    with repository._engine.connect() as db:
+        assert db.execute(text("SELECT STATUS FROM ENTREGAS")).scalar() is None
+    repository.apply_integration_effect(effect())
+    assert repository.verify_integration_effect(effect()) is True
+    with pytest.raises(RecoveryBlocked, match="differs"):
+        repository.verify_integration_effect(dict(effect(), occurredAt="2026-10-01T16:00:00-03:00"))

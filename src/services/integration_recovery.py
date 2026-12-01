@@ -54,11 +54,12 @@ def recorded_time(value):
 class RecoveryStore:
     """Uses the existing SQLite file; one file is bound to one source/branch/tenant."""
 
-    def __init__(self, path, merchant_id, source, branch):
+    def __init__(self, path, merchant_id, source, branch, merchant_timezone=None):
         if not all((merchant_id, source, branch)):
             raise RecoveryBlocked("Explicit merchant/source/branch binding required")
         self.path = path
         self.scope = [merchant_id, source, branch]
+        self.merchant_timezone = merchant_timezone
         with self.transaction() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS IntegrationScope (
@@ -88,6 +89,27 @@ class RecoveryStore:
                     internal_id TEXT PRIMARY KEY, variables TEXT NOT NULL,
                     response TEXT
                 );
+                CREATE TABLE IF NOT EXISTS IntegrationImportJob (
+                    internal_id TEXT PRIMARY KEY, job_id TEXT UNIQUE,
+                    status TEXT NOT NULL, error TEXT
+                );
+                CREATE TABLE IF NOT EXISTS IntegrationUpgrade (
+                    migration_id TEXT PRIMARY KEY, manifest_hash TEXT NOT NULL,
+                    manifest TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS IntegrationBaseline (
+                    delivery_id TEXT PRIMARY KEY, installation TEXT NOT NULL,
+                    frontier TEXT NOT NULL, evidence TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS IntegrationLegacyEffectEvidence (
+                    effect_key TEXT PRIMARY KEY, disposition TEXT NOT NULL,
+                    evidence TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS IntegrationLegacyImportOriginal (
+                    internal_id TEXT NOT NULL, migration_id TEXT NOT NULL,
+                    variables TEXT NOT NULL, response TEXT,
+                    PRIMARY KEY(internal_id,migration_id)
+                );
             """)
             db.execute(
                 "INSERT OR IGNORE INTO IntegrationScope(id,scope) VALUES(1,?)",
@@ -109,6 +131,17 @@ class RecoveryStore:
                 "SELECT external_delivery_id,internal_delivery_id FROM DeliveryMapping"
             ).fetchall()
 
+    @staticmethod
+    def mapped_delivery(db, internal_id):
+        # Older SQLite files may retain "1.0". Preserve that stored identity and
+        # its effect keys while preventing a normalized "1" from being reimported.
+        matches = [row[0] for row in db.execute(
+            "SELECT external_delivery_id,internal_delivery_id FROM DeliveryMapping"
+        ) if internal_identity(row[1]) == internal_identity(internal_id)]
+        if len(matches) > 1:
+            raise RecoveryBlocked("Ambiguous legacy internal identity")
+        return (matches[0],) if matches else None
+
     def import_intent(self, internal_id, variables):
         """Freeze the complete command before its first request, including offset."""
         internal_id = internal_identity(internal_id)
@@ -124,10 +157,7 @@ class RecoveryStore:
                 "SELECT variables,response FROM IntegrationImportIntent WHERE internal_id=?",
                 (internal_id,),
             ).fetchone()
-            mapping = db.execute(
-                "SELECT external_delivery_id FROM DeliveryMapping WHERE internal_delivery_id=?",
-                (internal_id,),
-            ).fetchone()
+            mapping = self.mapped_delivery(db, internal_id)
             if mapping and row[1] is None:
                 raise RecoveryBlocked("Existing mapping forbids another import")
             return json.loads(row[0]), json.loads(row[1]) if row[1] else None
@@ -138,6 +168,110 @@ class RecoveryStore:
                 "UPDATE IntegrationImportIntent SET response=? WHERE internal_id=?",
                 (canonical(response), internal_identity(internal_id)),
             )
+
+    def modern_import_intent(self, internal_id, request):
+        """A modern job is never substituted for an uncertain legacy command."""
+        internal_id = internal_identity(internal_id)
+        with self.transaction() as db:
+            mapping = self.mapped_delivery(db, internal_id)
+            row = db.execute(
+                "SELECT variables,response FROM IntegrationImportIntent WHERE internal_id=?",
+                (internal_id,),
+            ).fetchone()
+            if row:
+                frozen, response = json.loads(row[0]), json.loads(row[1]) if row[1] else None
+                if response:
+                    if frozen.get("protocol") not in ("import-delivery-v1", "legacy-linked"):
+                        raise RecoveryBlocked("Legacy import receipt requires evidence-based upgrade")
+                    if not mapping:
+                        raise RecoveryBlocked("Import receipt has no reviewed durable mapping")
+                    if mapping and mapping[0] != response["id"]:
+                        raise RecoveryBlocked("Import receipt contradicts durable mapping")
+                    return frozen, response
+                if frozen.get("protocol") != "import-delivery-v1":
+                    raise RecoveryBlocked("Legacy import requires evidence-based upgrade")
+                return frozen, None
+            if mapping:
+                raise RecoveryBlocked("Existing mapping forbids another import")
+            frozen = dict(protocol="import-delivery-v1", input=dict(
+                request, merchantId=self.scope[0],
+                idempotencyKey="import:" + digest(self.scope + [internal_id]),
+            ))
+            db.execute("INSERT INTO IntegrationImportIntent VALUES(?,?,NULL)",
+                       (internal_id, canonical(frozen)))
+            db.execute("INSERT INTO IntegrationImportJob VALUES(?,NULL,'UNSENT',NULL)",
+                       (internal_id,))
+            return frozen, None
+
+    def import_job(self, internal_id):
+        with self.transaction() as db:
+            return db.execute(
+                "SELECT job_id,status,error FROM IntegrationImportJob WHERE internal_id=?",
+                (internal_identity(internal_id),),
+            ).fetchone()
+
+    def accept_import_job(self, internal_id, job_id):
+        if not isinstance(job_id, str) or not job_id:
+            raise RecoveryBlocked("Missing durable import job identity")
+        with self.transaction() as db:
+            row = db.execute(
+                "SELECT job_id FROM IntegrationImportJob WHERE internal_id=?",
+                (internal_identity(internal_id),),
+            ).fetchone()
+            if not row or (row[0] and row[0] != job_id):
+                raise RecoveryBlocked("Idempotent import changed job identity")
+            db.execute(
+                "UPDATE IntegrationImportJob SET job_id=?,status='PENDING' "
+                "WHERE internal_id=? AND status <> 'COMPLETED'",
+                (job_id, internal_identity(internal_id)),
+            )
+
+    def update_import_job(self, internal_id, status, error=None):
+        if status not in ("PENDING", "PROCESSING", "FAILED"):
+            raise RecoveryBlocked("Unknown import job status")
+        with self.transaction() as db:
+            db.execute(
+                "UPDATE IntegrationImportJob SET status=?,error=? "
+                "WHERE internal_id=? AND status <> 'COMPLETED'",
+                (status, error, internal_identity(internal_id)),
+            )
+
+    def complete_import(self, internal_id, job_id, response):
+        from api.sqlite_manager import DeliveryStatus
+        internal_id = internal_identity(internal_id)
+        with self.transaction() as db:
+            row = db.execute(
+                "SELECT job_id FROM IntegrationImportJob WHERE internal_id=?",
+                (internal_id,),
+            ).fetchone()
+            if not row or row[0] != job_id:
+                raise RecoveryBlocked("Import completion does not match accepted job")
+            existing = self.mapped_delivery(db, internal_id)
+            if existing and existing[0] != response["id"]:
+                raise RecoveryBlocked("Import cannot replace stable delivery identity")
+            if not existing:
+                db.execute(
+                    "INSERT INTO DeliveryMapping "
+                    "(external_delivery_id,internal_delivery_id,status) VALUES(?,?,?)",
+                    (response["id"], internal_id, DeliveryStatus.ADDED.value),
+                )
+                db.execute("INSERT INTO IntegrationExecution VALUES(?,NULL,?)",
+                           (response["id"], "new-import:no-commercial-effects-sent"))
+            db.execute("UPDATE IntegrationImportIntent SET response=? WHERE internal_id=?",
+                       (canonical(response), internal_id))
+            db.execute(
+                "UPDATE IntegrationImportJob SET status='COMPLETED',error=NULL "
+                "WHERE internal_id=?", (internal_id,),
+            )
+
+    def pending_imports(self):
+        with self.transaction() as db:
+            return [(row[0], json.loads(row[1])) for row in db.execute(
+                "SELECT i.internal_id,i.variables FROM IntegrationImportIntent i "
+                "LEFT JOIN IntegrationImportJob j ON j.internal_id=i.internal_id "
+                "WHERE i.response IS NULL AND (j.status IS NULL OR j.status<>'FAILED') "
+                "ORDER BY i.internal_id"
+            ).fetchall()]
 
     def establish_execution_checkpoint(self, delivery_id, cursor, proof):
         """Provisioning only: proof identifies reviewed migration/receipt coverage.
@@ -169,6 +303,12 @@ class RecoveryStore:
             return db.execute(
                 "SELECT installation,admin_cursor,frontier FROM IntegrationScope"
             ).fetchone()
+
+    def baselines(self):
+        with self.transaction() as db:
+            return {row[0]: row[2] for row in db.execute(
+                "SELECT delivery_id,installation,frontier FROM IntegrationBaseline"
+            ).fetchall()}
 
     @staticmethod
     def bind_installation(db, installation):
@@ -261,6 +401,7 @@ class RecoveryStore:
             (key, event["deliveryId"], event["archiveSequence"],
              event["effectOrder"], serialized),
         )
+        return key
 
     def pending(self):
         with self.transaction() as db:
@@ -277,11 +418,22 @@ class RecoveryStore:
         # A crash after ERP commit retries the SAME identity and verifies its receipt.
         for effect in self.pending():
             with self.transaction() as db:
-                db.execute(
-                    "UPDATE IntegrationEffect SET state='inflight' "
-                    "WHERE effect_key=? AND state<>'confirmed'", (effect["effectKey"],)
-                )
-            connector.apply_effect(effect)
+                legacy = db.execute(
+                    "SELECT disposition FROM IntegrationLegacyEffectEvidence WHERE effect_key=?",
+                    (effect["effectKey"],),
+                ).fetchone()
+            if legacy and legacy[0] == "UNCERTAIN":
+                # A legacy writer may have committed without our transactional ledger.
+                # Absence of a new receipt does not authorize repeating that old write.
+                if connector.verify_effect(effect) is not True:
+                    raise RecoveryBlocked("Uncertain legacy ERP effect needs verified evidence")
+            else:
+                with self.transaction() as db:
+                    db.execute(
+                        "UPDATE IntegrationEffect SET state='inflight' "
+                        "WHERE effect_key=? AND state<>'confirmed'", (effect["effectKey"],)
+                    )
+                connector.apply_effect(effect)
             with self.transaction() as db:
                 db.execute(
                     "UPDATE IntegrationEffect SET state='confirmed' WHERE effect_key=?",
@@ -322,7 +474,7 @@ class JointRecovery:
                     raise RecoveryBlocked("State changed within a fixed snapshot")
                 state = page["state"]
             next_cursor = page["nextCursor"]
-            if cursor and not next_cursor:
+            if not isinstance(next_cursor, str) or not next_cursor:
                 raise RecoveryBlocked("Publication checkpoint cannot be discarded")
             if not page["exhausted"] and (not next_cursor or next_cursor == cursor or next_cursor in seen):
                 raise RecoveryBlocked("Publication pagination did not advance")

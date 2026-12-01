@@ -25,11 +25,12 @@ def test_wire_adapter_consumes_pinned_identity_and_complete_history():
     identity = dict(
         deliveryId="d", status="IN_TRANSIT", outcomeReconciliationId=None,
         fulfilledByCourierId=None, execution={"routeId": "r"},
+        archiveSequence="10", installationId="installation", executionCoverageComplete=True,
     )
     pages = [
         dict(snapshotSequence="10", installationId="installation", deliveries=[identity]),
         dict(snapshotSequence="10", installationId="installation",
-             entries=[entry()], nextCursor="cursor", exhausted=True),
+             entries=[entry()], nextCursor="cursor", exhausted=True, executionCoverageComplete=True),
     ]
     responses = []
     for name, data in zip(("historyDeliveryStates", "historyEntityEvents"), pages):
@@ -54,7 +55,8 @@ def test_initial_server_projection_without_execution_facts_is_not_compatible():
     del old["conventional"]
     with pytest.raises(RecoveryBlocked, match="conventional execution facts"):
         source.normalize(dict(installationId="installation", snapshotSequence="10",
-                              entries=[old], nextCursor="cursor", exhausted=True))
+                              entries=[old], nextCursor="cursor", exhausted=True,
+                              executionCoverageComplete=True))
 
 
 def test_administrative_before_after_never_becomes_erp_effect():
@@ -62,7 +64,8 @@ def test_administrative_before_after_never_becomes_erp_effect():
     admin = dict(entry(), kind="DELIVERY", action="DELIVERY_RECONCILED",
                  payload={"after": {"status": "COMPLETED", "outcomeReconciliationId": "r"}})
     result = source.normalize(dict(installationId="installation", snapshotSequence="10",
-                                   entries=[admin], nextCursor="cursor", exhausted=True))
+                                   entries=[admin], nextCursor="cursor", exhausted=True,
+                                   executionCoverageComplete=True))
     assert result["items"][0]["effects"] == []
     assert result["items"][0]["origin"] == "ADMINISTRATIVE"
 
