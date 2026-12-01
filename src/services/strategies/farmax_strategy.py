@@ -65,7 +65,9 @@ class FarmaxStrategy(IConnectableStrategy):
         self._updater = FarmaxDeliveryUpdater(
             repository=self._repository,
             deliverymen_retriever=self._deliverymen_retriever,
+            db_path=self._persistence._sqlite.db_path,
         )
+        self._reconciliation.connector = self._updater
 
         # --- Wire Signals ---
         self._connect_signals()
@@ -222,13 +224,10 @@ class FarmaxStrategy(IConnectableStrategy):
     def on_delivery_route_started_on_velide(
         self, order: Order, deliveryman_external_id: str
     ):
-        self._persistence.update_status(order.internal_id, DeliveryStatus.IN_PROGRESS)
-        self._updater.mark_as_in_route(order, deliveryman_external_id)
+        self._reconciliation.trigger_reconciliation()
 
     def on_delivery_route_ended_on_velide(self, order):
-        self._persistence.mark_as_finished(order.internal_id)
-        self._logger.info(f"Pedido ({order.internal_id}) foi entregue no Velide.")
-        self._updater.mark_as_done(order)
+        self._reconciliation.trigger_reconciliation()
 
     # --- Internal Slots ---
 

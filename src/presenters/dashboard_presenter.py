@@ -9,6 +9,7 @@ from models.delivery_table_model import (
     DeliveryRowModel,
     DeliveryRowStatus,
     DeliveryTableModel,
+    map_db_status_to_ui,
 )
 from models.velide_delivery_models import Order
 from utils.connection_state import ConnectionState
@@ -59,7 +60,6 @@ class DashboardPresenter(QObject):
             )
 
     def on_authenticate(self):
-        access_token = self._machine.logged_in_state.property("access_token")
 
         if self._main_view.tray_icon is not None:
             app = QApplication.instance()
@@ -112,6 +112,15 @@ class DashboardPresenter(QObject):
         ws_fsm.action_ready.connect(
              self._services.velide_action_handler.handle_action
         )
+        self._services.velide_action_handler.recovery_requested.connect(
+            self._services.reconciliation.trigger_reconciliation
+        )
+        self._services.reconciliation.projection_changed.connect(
+            self._refresh_committed_projection
+        )
+        ws_fsm.s_connected.entered.connect(
+            self._services.reconciliation.trigger_reconciliation
+        )
 
         # TODO: Create states for this.
         self._services.deliveries.delivery_acknowledged.connect(
@@ -119,9 +128,6 @@ class DashboardPresenter(QObject):
         )
         self._services.deliveries.delivery_update.connect(
             self._on_delivery_status_update
-        )
-        self._services.websockets.action_received.connect(
-            self._services.velide_action_handler.handle_action
         )
         self._services.velide_action_handler.delivery_deleted.connect(
             self._services.deliveries.on_delivery_deleted_in_velide
@@ -132,15 +138,19 @@ class DashboardPresenter(QObject):
         self._services.velide_action_handler.delivery_delivered.connect(
             self._services.deliveries.on_delivery_route_ended_in_velide
         )
-        self._services.reconciliation.delivery_in_route.connect(
-            self._services.deliveries.on_reconciliation_detects_route_start
-        )
-        self._services.reconciliation.delivery_missing.connect(
-            self._services.deliveries.on_reconciliation_misses_delivery
-        )
 
     def _on_log_received(self, created_at, level, message):
         self._dashboard_view.log_table.add_row(created_at, level, message)
+
+    def _refresh_committed_projection(self):
+        tracking = self._services.tracking_persistence
+        for internal_id in tracking._id_map:
+            order = self._services.deliveries.get_order(internal_id)
+            status = tracking.get_current_status(internal_id)
+            if order is not None and status is not None:
+                self._dashboard_view.deliveries_table.update_delivery(
+                    internal_id, order, map_db_status_to_ui(status)
+                )
 
     def _on_delivery_acknowledged(self, order_id: str, order: Order):
         # Assuming you extract a displayable address from the data

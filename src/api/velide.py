@@ -1,5 +1,4 @@
-from datetime import datetime, timedelta, timezone
-import logging
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 import httpx
 from httpx import TimeoutException
@@ -16,7 +15,6 @@ from models.velide_delivery_models import (
     GraphQLResponse,
     GraphQLResponseError,
     MetadataInput,
-    MetadataResponse,
     Order,
 )
 from config import ApiConfig, ReconciliationConfig, TargetSystem
@@ -82,6 +80,9 @@ class Velide:
         query GetGlobalSnapshot {
             deliveries {
                 id
+                status
+                outcomeReconciliationId
+                fulfilledByCourierId
                 createdAt
                 metadata {
                     customerName
@@ -101,6 +102,9 @@ class Velide:
                     id
                     deliveries {
                         id
+                        status
+                        outcomeReconciliationId
+                        fulfilledByCourierId
                         createdAt
                     }
                 }
@@ -114,6 +118,7 @@ class Velide:
         api_config: ApiConfig,
         target_system: TargetSystem,
         reconciliation_config: Optional[ReconciliationConfig] = None,
+        recovery_store=None,
     ):
         """
         Initialize the Velide API client.
@@ -129,6 +134,7 @@ class Velide:
         self._target_system = target_system
         self._client: Optional[httpx.AsyncClient] = None
         self._reconciliation_config = reconciliation_config
+        self._recovery_store = recovery_store
         self._reconciliation_strategy: Optional[DeliveryReconciliationStrategy] = None
 
         # Initialize reconciliation strategy if enabled
@@ -227,9 +233,17 @@ class Velide:
             GraphQLResponseError: When response structure is invalid
             ValidationError: When input data validation fails
         """
+        variables = self._build_variables_to_add_delivery(order)
+        if self._recovery_store:
+            frozen, response = self._recovery_store.import_intent(
+                order.internal_id, variables.model_dump(mode="json", by_alias=True)
+            )
+            if response:
+                return DeliveryResponse.model_validate(response)
+            variables = AddDeliveryVariables.model_validate(frozen)
+
         async def _impl():
             # Build request components
-            variables = self._build_variables_to_add_delivery(order)
             payload = GraphQLPayload(query=self.ADD_DELIVERY_MUTATION, variables=variables)
 
             # Make request and parse response
@@ -239,9 +253,17 @@ class Velide:
             parsed_response = self._parse_response(
                 response, data_key="addDeliveryFromIntegration"
             )
-            return DeliveryResponse.model_validate(parsed_response)
+            result = DeliveryResponse.model_validate(parsed_response)
+            if self._recovery_store:
+                self._recovery_store.save_import_response(
+                    order.internal_id, result.model_dump(mode="json", by_alias=True)
+                )
+            return result
 
         async def _on_exc(exc, attempt, retry_args, retry_kwargs):
+            if self._recovery_store:
+                # Same frozen idempotent command. Never adopt a fuzzy address match.
+                return None
             # Reconstruct args in the shape _on_add_delivery_exception expects.
             # It slices args[1:] to drop 'self', so we prepend it.
             return await self._on_add_delivery_exception(exc, attempt, (self, order), {})
@@ -354,8 +376,9 @@ class Velide:
             variables_dict["address2"] = order.address2
         if self._api_config.use_neighbourhood and order.neighbourhood:
             variables_dict["neighbourhood"] = order.neighbourhood
-        if self._api_config.add_delivery_idempotency_enabled:
-            variables_dict["idempotencyKey"] = order.internal_id
+        # Stable across transport retries and restart; never deduplicate by address.
+        # The old merchant-scoped key is preserved for existing deployments.
+        variables_dict["idempotencyKey"] = order.internal_id
 
         return AddDeliveryVariables.model_validate(variables_dict)
 
@@ -402,19 +425,21 @@ class Velide:
         """
         snapshot_map: Dict[str, Tuple[str, Optional[str]]] = {}
 
-        # 1. Process Unassigned Deliveries (Status: PENDING)
-        # Pydantic ensures 'data.deliveries' is a list 
-        # (never None) due to default_factory
+        # Legacy read helper only. Membership is never a status/provenance source.
         for item in data.deliveries:
-            # None indicates no deliveryman assigned
-            snapshot_map[item.id] = ("PENDING", None)
+            if item.status is None:
+                raise GraphQLResponseError("Snapshot delivery omitted explicit status")
+            snapshot_map[item.id] = (item.status, item.fulfilled_by_courier_id)
 
         # 2. Process Assigned Deliveries (Status: ROUTED)
         for dm in data.deliverymen:
             if dm.route:
                 for item in dm.route.deliveries:
-                    # Store a tuple: (STATUS, DELIVERYMEN_EXTERNAL_ID)
-                    snapshot_map[item.id] = ("ROUTED", dm.id)
+                    if item.status is None:
+                        raise GraphQLResponseError("Snapshot delivery omitted explicit status")
+                    snapshot_map[item.id] = (
+                        item.status, item.fulfilled_by_courier_id
+                    )
 
         return snapshot_map
 

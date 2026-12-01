@@ -19,6 +19,8 @@ class ReconciliationConfig(BaseModel):
     Configuration settings for the ReconciliationService.
     Controls synchronization intervals and cache coherency rules.
     """
+    merchant_id: Optional[str] = None
+    branch_id: Optional[str] = None
     enabled: bool = Field(
         default=True,
         description=("Master switch to enable/disable the "
@@ -228,5 +230,7 @@ class Settings(BaseModel):
             return cls(**config_data)
 
 
-config_path = os.path.join(BUNDLE_DIR, "resources", "config.yml")
+config_path = os.environ.get(
+    "VELIDE_CONFIG_PATH", os.path.join(BUNDLE_DIR, "resources", "config.yml")
+)
 config = Settings.from_yaml(config_path)

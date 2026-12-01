@@ -111,6 +111,9 @@ class DeliveryResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     id: str
+    status: Optional[str] = None
+    outcome_reconciliation_id: Optional[str] = Field(None, alias="outcomeReconciliationId")
+    fulfilled_by_courier_id: Optional[str] = Field(None, alias="fulfilledByCourierId")
     route_id: Optional[str] = Field(None, alias="routeId")
     ended_at: Optional[datetime] = Field(None, alias="endedAt")
     created_at: datetime = Field(..., alias="createdAt")
@@ -122,6 +125,9 @@ class RouteResponse(BaseModel):
     """Route info nested inside deliveryman"""
 
     id: str
+    status: Optional[str] = None
+    reconciliation_id: Optional[str] = Field(None, alias="reconciliationId")
+    administratively_closed_at: Optional[datetime] = Field(None, alias="administrativelyClosedAt")
     deliveries: List[DeliveryResponse] = Field(default_factory=list)
 
 

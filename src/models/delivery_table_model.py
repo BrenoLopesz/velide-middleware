@@ -27,6 +27,8 @@ class DeliveryRowStatus(Enum):
     IN_PROGRESS = "Em Rota"
     MISSING = "Ausente"
     DELIVERED = "Entregue"
+    INDETERMINATE = "Resultado indeterminado"
+    RECONCILED_COMPLETED = "Realizada (reconciliação; horário desconhecido)"
     DELETING = "Deletando..."
     CANCELLED = "Cancelado"
     ERROR = "Erro"
@@ -39,6 +41,8 @@ STATUS_COLORS: Dict[DeliveryRowStatus, Optional[QBrush]] = {
     DeliveryRowStatus.ADDED: QBrush(QColor(74, 160, 53)),
     DeliveryRowStatus.IN_PROGRESS: QBrush(QColor(5, 129, 206)),
     DeliveryRowStatus.DELIVERED: QBrush(QColor(13, 84, 43)),
+    DeliveryRowStatus.INDETERMINATE: QBrush(QColor(161, 161, 161)),
+    DeliveryRowStatus.RECONCILED_COMPLETED: QBrush(QColor(13, 84, 43)),
     DeliveryRowStatus.MISSING: QBrush(QColor(161, 161, 161)),
     DeliveryRowStatus.ERROR: QBrush(QColor(231, 98, 104)),
     DeliveryRowStatus.DELETING: QBrush(QColor(233, 149, 33)),
@@ -53,7 +57,9 @@ DB_TO_UI_MAP: Dict[DeliveryStatus, DeliveryRowStatus] = {
     DeliveryStatus.ADDED: DeliveryRowStatus.ADDED,
     DeliveryStatus.IN_PROGRESS: DeliveryRowStatus.IN_PROGRESS,
     # Terminal States (Mapped for completeness/live updates)
-    DeliveryStatus.DELIVERED: DeliveryRowStatus.ADDED,
+    DeliveryStatus.DELIVERED: DeliveryRowStatus.DELIVERED,
+    DeliveryStatus.INDETERMINATE: DeliveryRowStatus.INDETERMINATE,
+    DeliveryStatus.RECONCILED_COMPLETED: DeliveryRowStatus.RECONCILED_COMPLETED,
     DeliveryStatus.CANCELLED: DeliveryRowStatus.CANCELLED,
     DeliveryStatus.MISSING: DeliveryRowStatus.MISSING,
     DeliveryStatus.FAILED: DeliveryRowStatus.ERROR,

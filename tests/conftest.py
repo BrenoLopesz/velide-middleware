@@ -1,5 +1,26 @@
 # tests/conftest.py
 import pytest
+import os
+import tempfile
+from pathlib import Path
+
+# Unit/temporary-SQLite tests never load operator credentials or a real ERP.
+_config_directory = tempfile.TemporaryDirectory(prefix="velide-isolated-tests-")
+_config_file = Path(_config_directory.name) / "config.yml"
+_config_file.write_text("""
+auth:
+  domain: example.invalid
+  client_id: isolated-test
+  scope: test
+  audience: test
+api:
+  velide_server: https://example.invalid/graphql
+  velide_websockets_server: wss://example.invalid/ws
+reconciliation:
+  enabled: false
+""", encoding="utf-8")
+os.environ["VELIDE_CONFIG_PATH"] = str(_config_file)
+
 from services.sqlite_service import SQLiteService
 from services.tracking_persistence_service import TrackingPersistenceService
 from api.sqlite_manager import SQLiteManager

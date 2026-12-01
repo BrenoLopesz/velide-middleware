@@ -1,198 +1,122 @@
-import time
+import asyncio
 import logging
-from typing import Dict, Optional
 
-from PyQt5.QtCore import QObject, pyqtSignal, QTimer, QThreadPool
+from filelock import FileLock
+from PyQt5.QtCore import QObject, pyqtSignal, QTimer, QThreadPool, QRunnable
 
-from api.velide import Velide
-from config import ApiConfig, ReconciliationConfig, TargetSystem
-from utils.velide_status_to_local import map_velide_status_to_local
-from workers.velide_worker import VelideWorker
-from api.velide_gateway import VelideGateway
+from api.integration_history import IntegrationHistory
+from config import ReconciliationConfig
+from services.integration_recovery import JointRecovery, RecoveryBlocked, RecoveryStore
 
-# We import the SERVICE, not the DB Manager
-from services.tracking_persistence_service import TrackingPersistenceService
+
+class RecoverySignals(QObject):
+    done = pyqtSignal(int)
+    error = pyqtSignal(str)
+
+
+class RecoveryWorker(QRunnable):
+    def __init__(self, gateway, store, connector):
+        super().__init__()
+        self.gateway, self.store, self.connector = gateway, store, connector
+        self.signals = RecoverySignals()
+
+    def run(self):
+        try:
+            # Also excludes a second desktop process sharing this integration file.
+            with FileLock(self.store.path + ".recovery.lock", timeout=0):
+                count = asyncio.run(self.recover())
+            self.signals.done.emit(count)
+        except Exception as exc:
+            self.signals.error.emit(str(exc))
+
+    async def recover(self):
+        client = self.gateway.get_client()
+        if client is None:
+            raise RecoveryBlocked("Authentication required")
+        async with client:
+            source = IntegrationHistory(client, self.store.scope[0])
+            count = await JointRecovery(self.store, source).run()
+        if self.connector is None and self.store.pending():
+            raise RecoveryBlocked("No recoverable commercial connector configured")
+        if self.connector is not None:
+            self.store.dispatch(self.connector)
+        return count
 
 
 class ReconciliationService(QObject):
-    """
-    Orchestrates synchronization between In-Memory Cache and Velide Cloud.
-    Updates are pushed through TrackingPersistenceService to maintain cache coherency.
-    """
-
     sync_started = pyqtSignal()
-    sync_finished = pyqtSignal(int)  # Emits number of updates performed
+    sync_finished = pyqtSignal(int)
     sync_error = pyqtSignal(str)
+    # Projection updates are presentation-only, never wired to ERP commands.
+    projection_changed = pyqtSignal()
+    delivery_in_route = pyqtSignal(str, str)  # Legacy API; never emitted.
+    delivery_missing = pyqtSignal(str)  # Legacy API; never emitted.
 
-    delivery_in_route = pyqtSignal(str, str)  # Delivery ID, Deliveryman ID
-    delivery_missing = pyqtSignal(str)
-
-    def __init__(
-        self,
-        gateway: VelideGateway,
-        tracking_service: TrackingPersistenceService,
-        api_config: ApiConfig,
-        target_system: TargetSystem,
-        reconciliation_config: ReconciliationConfig = ReconciliationConfig()
-    ):
+    def __init__(self, gateway, tracking_service, api_config, target_system,
+                 reconciliation_config=None):
         super().__init__()
         self.logger = logging.getLogger(__name__)
         self._gateway = gateway
-
-        # Dependency Injection
         self.tracking_service = tracking_service
-        self._api_config = api_config
-        self._target_system = target_system
-
-        # 1. The Cooldown "Bouncer" List
-        # Format: { "velide_id": timestamp_of_last_websocket_event }
-        self._websocket_cooldowns: Dict[str, float] = {}
-
-        # 2. Setup the Timer
+        self.config = reconciliation_config or ReconciliationConfig()
+        self._busy = False
+        self._requested = False
+        self.connector = None
+        self.store = None
+        if self.config.merchant_id and self.config.branch_id:
+            self.store = RecoveryStore(
+                tracking_service._sqlite.db_path, self.config.merchant_id,
+                target_system.value, self.config.branch_id,
+            )
+            tracking_service.recovery_store = self.store
+            gateway.recovery_store = self.store
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.trigger_reconciliation)
-        # Don't start timer yet; let the main app start it.
-
-        self._is_missing_api = False
-        self._reconciliation_config = reconciliation_config
 
     def start_service(self):
-        """Starts the automatic background timer."""
-        if not self._reconciliation_config.enabled:
-            self.logger.warning(
-                "Serviço de reconciliação está desativado nas configurações!"
-            )
-            return
+        if self.config.enabled:
+            self.trigger_reconciliation()
+            self.timer.start(self.config.sync_interval_ms)
 
-        if not self._gateway.is_ready():
-            self.logger.error(
-                "É preciso estar autenticado para iniciar a reconciliação automática!"
-            )
-            self._is_missing_api = True
-            return
-
-        self.logger.info("Iniciando serviço de reconciliação automática.")
-        # OBS: Not needed actually. Initially it won't 
-        # have any deliveries to check against.
-        # Ensure the cache is loaded before we try to reconcile
-        # if not self.tracking_service._status_cache:
-        #     self.logger.warning("Cache vazio. Aguardando hidratação...")
-
+    def register_websocket_event(self, _velide_id=None):
         self.trigger_reconciliation()
-        self.timer.start(self._reconciliation_config.sync_interval_ms)
-
-    def register_websocket_event(self, velide_id: str):
-        """
-        Call this method whenever a Websocket event arrives for a delivery.
-        It marks the ID as 'hot' so the reconciler won't touch it.
-        """
-        self._websocket_cooldowns[velide_id] = time.time()
-        self.logger.debug(f"Cooldown ativado para ID: {velide_id}")
 
     def trigger_reconciliation(self):
-        """
-        Step 1: Spawns the Worker to fetch the Global Snapshot.
-        """
+        if self._busy:
+            self._requested = True
+            return
+        if not self.config.enabled:
+            return
+        if self.store is None:
+            self._handle_error("Recovery requires configured merchant_id and branch_id")
+            return
+        if not self._gateway.is_ready():
+            self._handle_error("Authentication required for durable recovery")
+            return
+        self._busy = True
         self.sync_started.emit()
-        self.logger.debug("Iniciando ciclo de reconciliação...")
-
-        # Create the worker
-        # Note: We don't need to pass IDs anymore, we get the Global Snapshot
-        worker = VelideWorker(self._gateway, "get_global_snapshot")
-
-        # Connect signals
-        # We need a new signal in VelideWorkerSignals: 'snapshot_retrieved'
-        # Or reuse 'deliverymen_retrieved' if passing a dict/list
-        worker.signals.snapshot_retrieved.connect(self._handle_snapshot_results)
+        worker = RecoveryWorker(self._gateway, self.store, self.connector)
+        worker.signals.done.connect(self._finished)
         worker.signals.error.connect(self._handle_error)
-
-        # Run in global thread pool 
+        self._worker = worker
         QThreadPool.globalInstance().start(worker)
 
-    def _handle_snapshot_results(self, snapshot_map: Dict[str, tuple]):
-        """
-        Step 2: Compare Snapshot Data vs Local SQLite Data.
+    def _finished(self, count):
+        self._busy = False
+        # Read committed rows; no asynchronous status writes or intermediate
+        # administrative states race the authoritative projection.
+        self.tracking_service.reload_committed()
+        self.projection_changed.emit()
+        self.sync_finished.emit(count)
+        if self._requested:
+            self._requested = False
+            self.trigger_reconciliation()
 
-        Args:
-            snapshot_map: { "velide_id": ("STATUS", "DELIVERYMAN_ID") }
-        """
-        updates_count = 0
-        current_time = time.time()
+    def _handle_snapshot_results(self, _snapshot):
+        # A partial board, including an empty one, says nothing about outcomes.
+        self.trigger_reconciliation()
 
-        self.logger.debug(
-            f"Snapshot recebido ({len(snapshot_map)} itens). "
-            "Comparando com cache local..."
-        )
-
-        # 1. Get the "Source of Truth" from the Tracking Service
-        local_active_items = self.tracking_service.get_active_cache_snapshot()
-
-        for internal_id, velide_id, local_status in local_active_items:
-            # --- CHECK 1: COOLDOWN ---
-            last_ws = self._websocket_cooldowns.get(velide_id)
-            cooldown = self._reconciliation_config.cooldown_seconds
-
-            if last_ws and (current_time - last_ws < cooldown):
-                continue
-
-            # --- CHECK 2: ZOMBIE ---
-            if velide_id not in snapshot_map:
-                # Still just logging, as per strategy
-                self.logger.warning(
-                    f"Entrega {velide_id} ausente no Velide. Considere como "
-                    "entregue ou deletada. Nenhuma ação será realizada no ERP."
-                )
-                self.tracking_service.mark_as_missing(internal_id)
-                # Emit signal to update UI
-                self.delivery_missing.emit(internal_id)
-                updates_count += 1
-                continue
-
-            # --- CHECK 3: STATUS MISMATCH ---
-            # Unpack the tuple from Velide._flatten_snapshot
-            remote_status_str, remote_deliveryman_id = snapshot_map[velide_id]
-
-            expected_local_enum = map_velide_status_to_local(remote_status_str)
-
-            if expected_local_enum != local_status:
-                self.logger.warning(
-                    f"Encontrado inconsistência em um pedido ({internal_id}). "
-                    f"Local: {local_status.name} -> Remoto: {remote_status_str}. "
-                    "Aplicando correções..."
-                )
-
-                # CRITICAL: We update the SERVICE, not the DB directly.
-                # This updates the in-memory cache AND triggers the async SQLite write.
-                self.tracking_service.update_status(
-                    internal_id,
-                    expected_local_enum,
-                    deliveryman_id=remote_deliveryman_id,
-                )
-
-                # Emit signal to update UI
-                # Only emit deliveryman ID if status is 
-                # 'ROUTED'/'IN_ROUTE' and ID exists
-                if expected_local_enum.name == "IN_ROUTE" and remote_deliveryman_id:
-                    self.delivery_in_route.emit(internal_id, remote_deliveryman_id)
-
-                # (Optional) Handle other status changes via generic signal if needed
-
-                updates_count += 1
-
-        self._cleanup_cooldowns(current_time)
-        self.logger.debug(f"Ciclo finalizado. {updates_count} correções aplicadas.")
-        self.sync_finished.emit(updates_count)
-
-    def _cleanup_cooldowns(self, current_time):
-        """Remove expired entries to save memory."""
-        keys_to_remove = [
-            k for k, v in self._websocket_cooldowns.items()
-            # Use config value
-            if (current_time - v) > self._reconciliation_config.cooldown_seconds
-        ]
-        for k in keys_to_remove:
-            del self._websocket_cooldowns[k]
-
-    def _handle_error(self, err_msg):
-        self.logger.error(f"Erro na reconciliação: {err_msg}")
-        self.sync_error.emit(err_msg)
+    def _handle_error(self, message):
+        self._busy = False
+        self.logger.error("Recuperação incompleta: %s", message)
+        self.sync_error.emit(message)
