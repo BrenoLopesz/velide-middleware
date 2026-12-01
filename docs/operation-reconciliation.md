@@ -189,6 +189,12 @@ stdio transport. **6 protocol scenarios passed**, including the normative offlin
 reconcile/reopen/dispatch/completion cycle and upgrade at B with catch-up to H.
 Authenticated principals are local fixtures; broker/geocoder boundaries are doubles.
 
+Final companion workers validation in the primary worktree:
+`uv run --locked --no-sync mypy .` from `workers/src` passed **151 source files**;
+`uv run --locked --no-sync pytest --junitxml=test-results.xml --durations=10`
+from `workers` passed **2,793 tests**, with **16 opt-in routing/GPS integration
+tests skipped** (510.65s). Primary worker changes are handed off uncommitted.
+
 ```powershell
 python -m pytest tests/unit tests/integration/test_persistence_integration.py -q
 python ../velide-reconciliation/workers/tests/interop/run.py --middleware .
