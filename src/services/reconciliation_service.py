@@ -118,5 +118,13 @@ class ReconciliationService(QObject):
 
     def _handle_error(self, message):
         self._busy = False
+        # Recovery may already have committed authoritative state and obligations.
+        # An ERP outage must not keep a reopened mapping inactive in memory.
+        if self.store is not None:
+            try:
+                self.tracking_service.reload_committed()
+                self.projection_changed.emit()
+            except Exception:
+                self.logger.exception("Falha ao carregar a projeção persistida")
         self.logger.error("Recuperação incompleta: %s", message)
         self.sync_error.emit(message)

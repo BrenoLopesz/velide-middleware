@@ -141,6 +141,42 @@ def test_crash_after_persistence_resumes_same_effects_and_confirmed_not_repeated
     assert {time for _, time in writes} == {"2026-10-01T14:35:00-03:00"}
 
 
+def test_repeated_catchup_deduplicates_confirmed_effects_separately_from_state(tmp_path):
+    store = setup(tmp_path)
+    connector = Mock()
+    asyncio.run(JointRecovery(store, Source()).run())
+    store.dispatch(connector)
+    asyncio.run(JointRecovery(store, Source()).run())
+    store.dispatch(connector)
+    assert connector.apply_effect.call_count == 2
+    assert store.pending() == []
+    with store.transaction() as db:
+        assert db.execute("SELECT count(*) FROM IntegrationEvent").fetchone()[0] == 4
+        assert db.execute("SELECT count(*) FROM IntegrationEffect").fetchone()[0] == 2
+
+
+def test_erp_failure_still_refreshes_committed_tracking_without_claiming_sync(tmp_path, qtbot):
+    from config import ApiConfig, ReconciliationConfig, TargetSystem
+    from services.reconciliation_service import ReconciliationService
+    tracking = Mock()
+    tracking._sqlite.db_path = str(tmp_path / "tracking.db")
+    service = ReconciliationService(
+        Mock(), tracking,
+        ApiConfig(velide_server="https://example.invalid",
+                  velide_websockets_server="wss://example.invalid"),
+        TargetSystem.FARMAX,
+        ReconciliationConfig(merchant_id="merchant", branch_id="branch"),
+    )
+    finished = Mock()
+    changed = Mock()
+    service.sync_finished.connect(finished)
+    service.projection_changed.connect(changed)
+    service._handle_error("ERP unavailable after persistence")
+    tracking.reload_committed.assert_called_once()
+    changed.assert_called_once()
+    finished.assert_not_called()
+
+
 def test_checkpoint_does_not_advance_over_missing_page_or_index_coverage(tmp_path):
     store = setup(tmp_path)
     source = Source()
