@@ -181,3 +181,118 @@ def test_firebird_concurrent_duplicate_receipt_before_business_writes(firebird):
         assert db.execute(text("SELECT COUNT(*) FROM VELIDE_EFFECT_RECEIPTS")).scalar() == 1
     with pytest.raises(RecoveryBlocked, match="mismatch"):
         firebird.apply_integration_effect(dict(effect(), occurredAt="2026-10-01T15:00:00-03:00"))
+
+
+def test_firebird_legacy_pending_dispatch_cannot_regress_confirmed_completion(firebird, tmp_path):
+    import asyncio
+    from api.sqlite_manager import SQLiteManager, DeliveryStatus
+    from connectors.farmax.farmax_delivery_updater import FarmaxDeliveryUpdater
+    from services.integration_recovery import RecoveryStore
+    from services.legacy_upgrade import LegacyUpgrade, plan
+
+    store = RecoveryStore(str(tmp_path / "legacy.db"), "merchant", "Farmax", "branch")
+    with SQLiteManager(store.path) as db:
+        db.add_delivery_mapping("delivery", "1", DeliveryStatus.DELIVERED)
+        db.add_mapping("courier", "42")
+    evidence = dict(reviewer="Operator", reviewedAt="2026-10-01T17:00:00Z",
+                    reference="reviewed-erp-export", sha256="a" * 64)
+
+    def legacy_event(number, kind):
+        return dict(
+            eventId="event-" + str(number), sourceKind="ROUTE", deliveryId="delivery",
+            publication=str(number), archiveSequence=str(number), effectOrder=number,
+            origin="CONVENTIONAL", action=kind, before={}, after={},
+            routeId="route", executionId="execution",
+            effects=[dict(type=kind, occurredAt="2026-10-01T14:35:00-03:00",
+                          courierId="courier" if kind == "START_ROUTE" else None)],
+        )
+
+    start = legacy_event(3, "START_ROUTE")
+    completion = legacy_event(4, "COMPLETE_DELIVERY")
+    value = plan(store, "unsafe-legacy-order")
+    value["installationId"] = "installation"
+    value["mappings"][0].update(
+        baselineSequence="4", coverage="COMPLETE_THROUGH_BASELINE", evidence=evidence,
+        legacyEvents=[
+            dict(event=start, disposition="PENDING", evidence=evidence),
+            dict(event=completion, disposition="CONFIRMED", evidence=evidence),
+        ],
+    )
+
+    class Source:
+        baselines = {}
+
+        async def reconciliation_changes(self, *args):
+            return dict(archiveInstallationId="installation", snapshotSequence="4",
+                        coverageComplete=True, exhausted=True, nextCursor="admin-end", items=[])
+
+        async def history_entity_events(self, *args):
+            result = await self.reconciliation_changes()
+            result.update(nextCursor="execution-end", state=dict(
+                deliveryId="delivery", status="COMPLETED",
+                outcomeReconciliationId=None, fulfilledByCourierId=None,
+            ))
+            return result
+
+    # A legacy writer really completed the sale, with no modern receipt for start.
+    firebird.apply_integration_effect(effect())
+    rejected = False
+    try:
+        asyncio.run(LegacyUpgrade(store, Source()).apply(value))
+        store.dispatch(FarmaxDeliveryUpdater(firebird, None, store.path))
+    except RecoveryBlocked as exc:
+        assert "Unsafe ERP effect order" in str(exc)
+        rejected = True
+    with firebird._engine.connect() as db:
+        assert db.execute(text("SELECT STATUS FROM ENTREGAS")).scalar() == "V"
+        assert db.execute(text("SELECT CONCLUIDO,STATUS FROM VENDAS")).fetchall() == [
+            ("S", "V"), ("S", "V"),
+        ]
+        assert db.execute(text("SELECT COUNT(*) FROM TEST_WRITES")).scalar() == 1
+    assert rejected
+    with store.transaction() as db:
+        assert db.execute("SELECT count(*) FROM IntegrationUpgrade").fetchone()[0] == 0
+
+    # Also protect files already upgraded by the vulnerable release.
+    with store.transaction() as db:
+        pending_key = store.save_effect(db, "installation", "1", start, start["effects"][0])
+        completed_key = store.save_effect(
+            db, "installation", "1", completion, completion["effects"][0],
+        )
+        db.execute("UPDATE IntegrationEffect SET state='confirmed' WHERE effect_key=?", (completed_key,))
+    restarted = RecoveryStore(store.path, "merchant", "Farmax", "branch")
+    with pytest.raises(RecoveryBlocked, match="Unsafe ERP effect order"):
+        restarted.dispatch(FarmaxDeliveryUpdater(firebird, None, store.path))
+    assert [item["effectKey"] for item in restarted.pending()] == [pending_key]
+    with firebird._engine.connect() as db:
+        assert db.execute(text("SELECT STATUS FROM ENTREGAS")).scalar() == "V"
+        assert db.execute(text("SELECT COUNT(*) FROM TEST_WRITES")).scalar() == 1
+
+
+def test_firebird_older_dispatch_receipt_confirms_without_regressing_later_completion(firebird, tmp_path):
+    from connectors.farmax.farmax_delivery_updater import FarmaxDeliveryUpdater
+    from services.integration_recovery import RecoveryStore
+
+    store = RecoveryStore(str(tmp_path / "receipts.db"), "merchant", "Farmax", "branch")
+    with store.transaction() as db:
+        for number, kind in [(3, "START_ROUTE"), (4, "COMPLETE_DELIVERY")]:
+            source_event = dict(
+                eventId="source-" + str(number), sourceKind="ROUTE", deliveryId="delivery",
+                origin="CONVENTIONAL", routeId="route", executionId="execution",
+                archiveSequence=str(number), effectOrder=number,
+            )
+            key = store.save_effect(
+                db, "installation", "1", source_event, dict(effect(kind), courierId="courier"),
+            )
+    start, completion = store.pending()
+    firebird.apply_integration_effect(start, 42)
+    firebird.apply_integration_effect(completion)
+    with store.transaction() as db:
+        db.execute("UPDATE IntegrationEffect SET state='confirmed' WHERE effect_key=?", (key,))
+    restarted = RecoveryStore(store.path, "merchant", "Farmax", "branch")
+    restarted.dispatch(FarmaxDeliveryUpdater(firebird, None, store.path))
+    assert restarted.pending() == []
+    with firebird._engine.connect() as db:
+        assert db.execute(text("SELECT STATUS FROM ENTREGAS")).scalar() == "V"
+        assert db.execute(text("SELECT COUNT(*) FROM TEST_WRITES")).scalar() == 2
+        assert db.execute(text("SELECT COUNT(*) FROM VELIDE_EFFECT_RECEIPTS")).scalar() == 2

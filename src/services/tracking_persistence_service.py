@@ -7,7 +7,7 @@ from api.sqlite_manager import DeliveryStatus
 from api.sqlite_manager import SQLiteManager
 from services.daily_cleanup_service import DailyCleanupService
 from services.sqlite_service import SQLiteService
-from services.integration_recovery import internal_identity
+from services.integration_recovery import RecoveryBlocked, RecoveryStore, internal_identity
 
 RawID = Union[str, float, int]
 
@@ -83,7 +83,7 @@ class TrackingPersistenceService(QObject):
           - "623604.0" (str) -> "623604"
           - 623604 (int)     -> "623604"
         """
-        return internal_identity(raw_id)
+        return str(internal_identity(raw_id))
 
     @pyqtSlot(list)
     def _on_initial_data_loaded(self, rows: List[Tuple[str, str, DeliveryStatus]]):
@@ -92,6 +92,10 @@ class TrackingPersistenceService(QObject):
         Populates the in-memory cache using NORMALIZED keys.
         Segregates Active vs Archived based on Status.
         """
+        identities = [self._normalize_id(row[1]) for row in rows]
+        if len(set(identities)) != len(identities):
+            self._ready = False
+            raise RecoveryBlocked("Ambiguous legacy internal identity")
         self._status_cache.clear()
         self._all_statuses.clear()
         self._archived_ids.clear()
@@ -222,12 +226,9 @@ class TrackingPersistenceService(QObject):
         """
         norm_id = self._normalize_id(internal_id)
 
-        # RACE CONDITION FIX:
-        existing = self._id_map.get(norm_id)
-        if existing:
-            if existing != external_id:
-                raise ValueError("Cannot replace a stable delivery identity")
-            return
+        cached = self._id_map.get(norm_id)
+        if cached and cached != external_id:
+            raise ValueError("Cannot replace a stable delivery identity")
         # Check normalized ID in cache
         current_cached_status = self._status_cache.get(norm_id)
 
@@ -241,23 +242,27 @@ class TrackingPersistenceService(QObject):
                 f"'{final_status.name}' em vez do inicial."
             )
 
-        # Commit identity before acknowledging it in memory. A new import has sent
-        # no commercial effects; existing mappings never receive this baseline.
+        # Resolve every numeric spelling under the same write lock as an insert.
+        # A cache hit cannot conceal a conflicting alias added since hydration.
         with SQLiteManager(self._sqlite.db_path) as db:
-            existing = db.get_delivery_by_internal_id(norm_id)
+            conn = db._get_conn()
+            conn.execute("BEGIN IMMEDIATE")
+            existing = RecoveryStore.mapped_delivery(conn, norm_id)
             if existing and existing[0] != external_id:
                 raise ValueError("Cannot replace a stable delivery identity")
-            if existing:
-                self.reload_committed()
-                return
             if not existing:
+                if self.recovery_store:
+                    # Modern imports atomically persist identity and checkpoint
+                    # before signalling success. A UI callback cannot invent one.
+                    raise RecoveryBlocked("Import acknowledgement has no durable mapping")
                 if not db.add_delivery_mapping(external_id, norm_id, final_status):
                     raise RuntimeError("Failed to persist imported delivery mapping")
-                if self.recovery_store:
-                    db._get_conn().execute(
-                        "INSERT INTO IntegrationExecution VALUES(?,NULL,?)",
-                        (external_id, "new-import:no-commercial-effects-sent"),
-                    )
+        if existing:
+            # Close the transaction before opening the committed reload, and keep
+            # pre-login callbacks from implicitly starting cache hydration.
+            if self._ready:
+                self.reload_committed()
+            return
         # 1. Update Memory
         self._status_cache[norm_id] = final_status
         self._all_statuses[norm_id] = final_status

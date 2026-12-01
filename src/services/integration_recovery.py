@@ -431,16 +431,64 @@ class RecoveryStore:
             rows, key=lambda row: (sequence(row[1]), row[2], row[0])
         )]
 
+    @staticmethod
+    def unsafe_effect_writes(db):
+        """Find obligations that may only be verified, never blindly written.
+
+        Farmax effects overwrite shared sale fields across executions. Sorting
+        pending rows cannot make an older write safe after a later write committed
+        (or may have committed). Include confirmed receipts and inflight attempts,
+        grouping by the actual ERP identity, including legacy numeric aliases.
+        """
+        rows = db.execute(
+            "SELECT e.effect_key,e.frontier,e.ordinal,e.payload,e.state,l.disposition "
+            "FROM IntegrationEffect e LEFT JOIN IntegrationLegacyEffectEvidence l "
+            "ON l.effect_key=e.effect_key"
+        ).fetchall()
+        records, latest_sent, positions, installations = [], {}, {}, {}
+        for key, frontier, ordinal, payload, state, disposition in rows:
+            effect = json.loads(payload)
+            target = internal_identity(effect["internalId"])
+            position = (sequence(frontier), ordinal)
+            records.append((key, target, position, state, disposition))
+            at = (target, position)
+            positions[at] = positions.get(at, 0) + 1
+            installations.setdefault(target, set()).add(effect["installationId"])
+            if state in ("confirmed", "inflight") or disposition == "UNCERTAIN":
+                latest_sent[target] = max(latest_sent.get(target, position), position)
+        return {
+            key for key, target, position, state, disposition in records
+            if state != "confirmed" and disposition != "UNCERTAIN" and (
+                len(installations[target]) > 1
+                or positions[(target, position)] > 1
+                or position < latest_sent.get(target, position)
+            )
+        }
+
     def dispatch(self, connector):
         # Connector must atomically record key+payload hash with the ERP writes.
         # A crash after ERP commit retries the SAME identity and verifies its receipt.
-        for effect in self.pending():
+        # The recovery/upgrade file lock serializes this snapshot with other senders.
+        pending = self.pending()
+        if not pending:
+            return
+        with self.transaction() as db:
+            verification_only = self.unsafe_effect_writes(db)
+        for effect in pending:
             with self.transaction() as db:
                 legacy = db.execute(
                     "SELECT disposition FROM IntegrationLegacyEffectEvidence WHERE effect_key=?",
                     (effect["effectKey"],),
                 ).fetchone()
-            if legacy and legacy[0] == "UNCERTAIN":
+            if effect["effectKey"] in verification_only:
+                # A matching old receipt confirms coverage without replaying the
+                # destructive UPDATE. No receipt leaves the obligation pending.
+                if connector.verify_effect(effect) is not True:
+                    raise RecoveryBlocked(
+                        "Unsafe ERP effect order: " + effect["effectKey"]
+                        + " requires a matching receipt or reviewed legacy evidence"
+                    )
+            elif legacy and legacy[0] == "UNCERTAIN":
                 # A legacy writer may have committed without our transactional ledger.
                 # Absence of a new receipt does not authorize repeating that old write.
                 if connector.verify_effect(effect) is not True:

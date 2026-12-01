@@ -196,6 +196,11 @@ class LegacyUpgrade:
                         elif disposition == "UNCERTAIN":
                             db.execute("UPDATE IntegrationEffect SET state='inflight' "
                                        "WHERE effect_key=? AND state<>'confirmed'", (key,))
+                        else:
+                            # Reviewed PENDING is proof this old attempt was not
+                            # applied. It can clear uncertainty, never a confirmation.
+                            db.execute("UPDATE IntegrationEffect SET state='pending' "
+                                       "WHERE effect_key=? AND state<>'confirmed'", (key,))
                 for event in events:
                     self.store.save_event(db, installation, event)
                     for effect in event["effects"]:
@@ -236,6 +241,15 @@ class LegacyUpgrade:
                         "status=excluded.status,error=excluded.error",
                         (internal_id, job_id, status, error),
                     )
+            # Validate the combined ledger, including confirmations already installed
+            # by previous runs. An earlier pending write is not safe merely because
+            # newer effects have been removed from the dispatch queue as confirmed.
+            # UNCERTAIN obligations remain admissible: dispatch only verifies them.
+            if self.store.unsafe_effect_writes(db):
+                raise RecoveryBlocked(
+                    "Unsafe ERP effect order: pending writes precede confirmed or uncertain "
+                    "effects, or have ambiguous ordering; reviewed legacy evidence required"
+                )
             db.execute("INSERT INTO IntegrationUpgrade VALUES(?,?,?)",
                        (migration_id, manifest_hash, canonical(manifest)))
         return True

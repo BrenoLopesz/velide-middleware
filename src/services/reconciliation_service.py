@@ -2,12 +2,14 @@ import asyncio
 import logging
 
 from filelock import FileLock
-from PyQt5.QtCore import QObject, pyqtSignal, QTimer, QThreadPool, QRunnable
+from PyQt5.QtCore import QCoreApplication, QObject, pyqtSignal, QTimer, QThreadPool, QRunnable
 
 from api.integration_history import IntegrationHistory
 from api.import_delivery import ImportDelivery
 from config import ReconciliationConfig
-from services.integration_recovery import JointRecovery, RecoveryBlocked, RecoveryStore
+from services.integration_recovery import (
+    JointRecovery, RecoveryBlocked, RecoveryStore, internal_identity,
+)
 
 
 class RecoverySignals(QObject):
@@ -40,9 +42,9 @@ class RecoveryWorker(QRunnable):
             async with client:
                 completed, failures = await ImportDelivery(client, self.store).resume_pending()
                 for internal_id, delivery_id in completed:
-                    self.signals.import_completed.emit(internal_id, delivery_id)
+                    self.signals.import_completed.emit(internal_identity(internal_id), delivery_id)
                 for internal_id, error in failures:
-                    self.signals.import_failed.emit(internal_id, error)
+                    self.signals.import_failed.emit(internal_identity(internal_id), error)
                 source = IntegrationHistory(
                     client, self.store.scope[0], baselines=self.store.baselines()
                 )
@@ -80,6 +82,7 @@ class ReconciliationService(QObject):
         self.config = reconciliation_config or ReconciliationConfig()
         self._busy = False
         self._requested = False
+        self._stopped = False
         self.connector = None
         self.store = None
         if self.config.merchant_id and self.config.branch_id:
@@ -92,20 +95,37 @@ class ReconciliationService(QObject):
             gateway.recovery_store = self.store
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.trigger_reconciliation)
+        # Owned by this QObject: shutdown/destruction cancels a deferred startup.
+        # The event loop must start and presenter callbacks must be wired first.
+        self._startup_timer = QTimer(self)
+        self._startup_timer.setSingleShot(True)
+        self._startup_timer.timeout.connect(self.trigger_reconciliation)
+        app = QCoreApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self.stop_service)
 
     def start_service(self):
-        if self.config.enabled:
-            self.trigger_reconciliation()
+        if self.config.enabled and not self.timer.isActive():
+            self._stopped = False
+            self._startup_timer.start(0)
             self.timer.start(self.config.sync_interval_ms)
+
+    def stop_service(self):
+        # An in-flight worker may finish its durable transaction; do not enqueue
+        # another run when its result or a late notification reaches the UI.
+        self._stopped = True
+        self._requested = False
+        self._startup_timer.stop()
+        self.timer.stop()
 
     def register_websocket_event(self, _velide_id=None):
         self.trigger_reconciliation()
 
     def trigger_reconciliation(self):
+        if self._stopped or not self.config.enabled:
+            return
         if self._busy:
             self._requested = True
-            return
-        if not self.config.enabled:
             return
         if self.store is None:
             self._handle_error("Recovery requires configured merchant_id and branch_id")
@@ -124,8 +144,11 @@ class ReconciliationService(QObject):
         self._busy = False
         # Read committed rows; no asynchronous status writes or intermediate
         # administrative states race the authoritative projection.
-        self.tracking_service.reload_committed()
-        self.projection_changed.emit()
+        try:
+            self._refresh_tracking()
+        except Exception as exc:
+            self._handle_error(str(exc))
+            return
         self.sync_finished.emit(count)
         if self._requested:
             self._requested = False
@@ -135,14 +158,20 @@ class ReconciliationService(QObject):
         # A partial board, including an empty one, says nothing about outcomes.
         self.trigger_reconciliation()
 
+    def _refresh_tracking(self):
+        # Pre-login outbox recovery needs only the durable store. Initial cache
+        # hydration/restoration still belongs to the dashboard's startup path.
+        if self.tracking_service._ready:
+            self.tracking_service.reload_committed()
+            self.projection_changed.emit()
+
     def _handle_error(self, message):
         self._busy = False
         # Recovery may already have committed authoritative state and obligations.
         # An ERP outage must not keep a reopened mapping inactive in memory.
         if self.store is not None:
             try:
-                self.tracking_service.reload_committed()
-                self.projection_changed.emit()
+                self._refresh_tracking()
             except Exception:
                 self.logger.exception("Falha ao carregar a projeção persistida")
         self.logger.error("Recuperação incompleta: %s", message)
