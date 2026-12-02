@@ -3,7 +3,7 @@ from PyQt5.QtCore import QObject, pyqtSignal, QThreadPool
 from workers.velide_worker import VelideWorker
 from api.velide_gateway import VelideGateway
 from models.velide_delivery_models import Order
-from typing import Deque, Optional
+from typing import Deque
 
 # Define Task Types
 TASK_ADD = "ADD"
@@ -22,6 +22,7 @@ class DeliveryDispatcher(QObject):
     deletion_success = pyqtSignal(str, str)
     # (internal_id, error_message)
     task_failed = pyqtSignal(str, str)
+    delivery_pending = pyqtSignal(str, str)
 
     def __init__(self, gateway: VelideGateway, thread_pool: QThreadPool):
         super().__init__()
@@ -69,6 +70,9 @@ class DeliveryDispatcher(QObject):
             # Worker emits (api_response_dict)
             worker.signals.delivery_added.connect(
                 lambda resp: self._handle_add_success(internal_id, resp)
+            )
+            worker.signals.delivery_pending.connect(
+                lambda job_id: self.delivery_pending.emit(internal_id, job_id)
             )
         elif task["type"] == TASK_DELETE:
             # Worker emits (deleted_id)

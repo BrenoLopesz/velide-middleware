@@ -38,6 +38,7 @@ class VelideGateway:
         self.config = api_config
         self.target = target_system
         self._reconciliation_config = reconciliation_config
+        self.recovery_store = None
 
     def update_token(self, access_token: str) -> None:
         """
@@ -73,6 +74,7 @@ class VelideGateway:
                 self.config,
                 self.target,
                 self._reconciliation_config,
+                recovery_store=self.recovery_store,
             )
 
     def is_ready(self) -> bool:

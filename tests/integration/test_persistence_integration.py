@@ -6,37 +6,23 @@ class TestPersistenceIntegration:
     def test_register_new_delivery_writes_to_disk(self, persistence_stack, qtbot):
         """
         Tests that register_new_delivery updates the Cache immediately
-        AND persists to SQLite asynchronously.
+        AND commits to SQLite before the cache acknowledges the mapping.
         """
         # --- ARRANGE ---
         tps = persistence_stack["tps"]
-        sqlite_service = persistence_stack["sqlite"]
         db_manager = persistence_stack["db_manager"]
 
         # --- ACT ---
-        # 1. Setup a "Blocker" to wait for the background thread to finish.
-        # We listen to the signal 'add_delivery_result' from SQLiteService.
-        with qtbot.waitSignal(
-            sqlite_service.add_delivery_result, timeout=2000
-        ) as blocker:
-            # 2. Trigger the action
-            tps.register_new_delivery(
-                internal_id="555.0",  # Pass a float/string to test normalization
-                external_id="UUID-999",
-                status=DeliveryStatus.ADDED,
-            )
+        tps.register_new_delivery(
+            internal_id="555.0",
+            external_id="UUID-999",
+            status=DeliveryStatus.ADDED,
+        )
 
         # --- ASSERT (Synchronous Cache) ---
         # The cache should update instantly, even if the thread is slow
         assert tps.get_current_status("555") == DeliveryStatus.ADDED
         assert tps.get_external_id("555") == "UUID-999"
-
-        # --- ASSERT (Asynchronous Disk) ---
-        # The blocker context manager ensures we only reach here AFTER
-        # the worker thread has emitted 'add_delivery_result'.
-
-        # Verify the worker claimed success (signal emitted True)
-        assert blocker.args[0] is True
 
         # Verify the actual data on disk using a fresh connection
         with db_manager as db:

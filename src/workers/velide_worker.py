@@ -5,6 +5,7 @@ from PyQt5.QtCore import QObject, pyqtSignal, QRunnable
 from pydantic import ValidationError
 
 from api.velide_gateway import VelideGateway
+from api.import_delivery import ImportPending
 
 # Importing all necessary models and exceptions from both original files
 from models.velide_delivery_models import (
@@ -30,6 +31,7 @@ class VelideWorkerSignals(QObject):
     """
 
     delivery_added = pyqtSignal(dict)
+    delivery_pending = pyqtSignal(str)
     delivery_deleted = pyqtSignal(str)
     deliverymen_retrieved = pyqtSignal(list)
     snapshot_retrieved = pyqtSignal(dict)
@@ -95,6 +97,9 @@ class VelideWorker(QRunnable):
             asyncio.run(self._run_async())
 
         # --- Unified Exception Handling ---
+
+        except ImportPending as exc:
+            self.signals.delivery_pending.emit(str(exc))
 
         except ValidationError:
             error_message = "Dados da operação inválidos ou incompletos."
@@ -176,7 +181,7 @@ class VelideWorker(QRunnable):
 
                 response = await client.add_delivery(order)
                 self.logger.info(
-                    f"Nova entrega adicionada: {response.location.properties.name}"
+                    f"Importação confirmada: {response.id}"
                 )
                 self.signals.delivery_added.emit(response.model_dump())
 
