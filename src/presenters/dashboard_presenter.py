@@ -50,7 +50,14 @@ class DashboardPresenter(QObject):
             return
 
         self._is_started = True
-        self._services.deliveries.start_listening()
+        try:
+            self._services.deliveries.start_listening()
+        except Exception:
+            # Hydration can reject ambiguous legacy identities. Keep that
+            # failure inside the Qt slot, and leave startup eligible for retry.
+            self._is_started = False
+            self.logger.exception("Não foi possível iniciar o rastreamento de entregas.")
+            return
 
         if ERPFeature.DASHBOARD_FOOTER in self._strategy.capabilities:
             self._dashboard_view.footer_enabled = True

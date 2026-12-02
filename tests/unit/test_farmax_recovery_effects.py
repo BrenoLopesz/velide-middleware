@@ -82,3 +82,24 @@ def test_uncertain_legacy_effect_verification_is_read_only(repository):
     assert repository.verify_integration_effect(effect()) is True
     with pytest.raises(RecoveryBlocked, match="differs"):
         repository.verify_integration_effect(dict(effect(), occurredAt="2026-10-01T16:00:00-03:00"))
+
+
+def test_lost_dispatch_reply_can_be_confirmed_after_courier_mapping_removed(repository, tmp_path):
+    from api.sqlite_manager import SQLiteManager
+    from connectors.farmax.farmax_delivery_updater import FarmaxDeliveryUpdater
+
+    path = str(tmp_path / "mapping.db")
+    with SQLiteManager(path) as db:
+        db.add_mapping("courier", "driver")
+    dispatch = dict(effect("START_ROUTE"), courierId="courier")
+    updater = FarmaxDeliveryUpdater(repository, None, path)
+    updater.apply_effect(dispatch)  # ERP committed; caller crashes before local confirmation.
+    with SQLiteManager(path) as db:
+        db.delete_mapping_by_velide_id("courier")
+    # A restart only needs the committed receipt, not today's courier roster.
+    FarmaxDeliveryUpdater(repository, None, path).apply_effect(dispatch)
+    with repository._engine.connect() as db:
+        assert db.execute(text("SELECT count(*) FROM VELIDE_EFFECT_RECEIPTS")).scalar() == 1
+        assert db.execute(text("SELECT CD_ENTREGADOR,STATUS FROM ENTREGAS")).fetchone() == (
+            "driver", "R",
+        )

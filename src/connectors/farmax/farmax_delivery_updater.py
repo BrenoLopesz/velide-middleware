@@ -15,6 +15,11 @@ class FarmaxDeliveryUpdater(QObject):
         self._db_path = db_path
 
     def apply_effect(self, effect):
+        # Confirm an uncertain committed dispatch before consulting today's roster.
+        # Its courier mapping may have been removed since the original write.
+        if self.verify_effect(effect) is True:
+            self.update_success.emit(effect["internalId"], effect["type"])
+            return
         driver_id = None
         if effect["type"] == "START_ROUTE":
             with SQLiteManager(self._db_path) as db:

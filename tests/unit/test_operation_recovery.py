@@ -317,3 +317,146 @@ def test_old_sqlite_schema_migrates_and_never_prunes_identity(tmp_path):
         assert db.prune_old_deliveries(1) == 0
         assert db.update_delivery_status("d", DeliveryStatus.INDETERMINATE)
         assert db.get_delivery_by_internal_id("1") == ("d", DeliveryStatus.INDETERMINATE)
+
+
+def test_persisted_effects_resume_even_when_history_server_is_unavailable(tmp_path, qtbot):
+    from unittest.mock import AsyncMock
+    from services.reconciliation_service import RecoveryWorker
+
+    store = setup(tmp_path)
+    asyncio.run(JointRecovery(store, Source()).run())
+    connector = Mock()
+    # The previous process persisted everything and died before dispatch.
+    restarted = RecoveryStore(store.path, "merchant", "Farmax", "branch")
+    gateway = Mock()
+    client = gateway.get_client.return_value
+    client.__aenter__ = AsyncMock(side_effect=OSError("server offline"))
+    client.__aexit__ = AsyncMock()
+    with pytest.raises(OSError, match="server offline"):
+        asyncio.run(RecoveryWorker(gateway, restarted, connector).recover())
+    assert connector.apply_effect.call_count == 2
+    assert restarted.pending() == []
+
+
+def test_scheduler_resumes_committed_outbox_without_authentication(tmp_path, qtbot, monkeypatch):
+    from config import ApiConfig, ReconciliationConfig, TargetSystem
+    from services.reconciliation_service import ReconciliationService
+
+    store = setup(tmp_path)
+    asyncio.run(JointRecovery(store, Source()).run())
+    gateway, tracking, connector = Mock(), Mock(), Mock()
+    gateway.is_ready.return_value = False
+    gateway.get_client.return_value = None
+    tracking._sqlite.db_path = store.path
+    service = ReconciliationService(
+        gateway, tracking,
+        ApiConfig(velide_server="https://example.invalid",
+                  velide_websockets_server="wss://example.invalid"),
+        TargetSystem.FARMAX,
+        ReconciliationConfig(enabled=True, merchant_id="merchant", branch_id="branch"),
+    )
+    service.connector = connector
+    pool = Mock()
+    pool.start.side_effect = lambda worker: worker.run()
+    monkeypatch.setattr(
+        "services.reconciliation_service.QThreadPool.globalInstance", lambda: pool,
+    )
+    finished, failed = Mock(), Mock()
+    service.sync_finished.connect(finished)
+    service.sync_error.connect(failed)
+    service.trigger_reconciliation()
+    assert store.pending() == []
+    assert connector.apply_effect.call_count == 2
+    failed.assert_called_once()
+    finished.assert_not_called()  # ERP delivery does not certify server catch-up.
+
+
+def test_erp_outage_does_not_prevent_new_authoritative_catchup(tmp_path, qtbot, monkeypatch):
+    from unittest.mock import AsyncMock
+    from services.reconciliation_service import RecoveryWorker
+
+    store = setup(tmp_path)
+    asyncio.run(JointRecovery(store, Source()).run())
+    source = Source()
+    source.admin = [page([], cursor="a20", frontier="20")]
+    source.history["d"] = [
+        page([], cursor="c20", frontier="20", current=state(status="PENDING")),
+    ]
+    monkeypatch.setattr("services.reconciliation_service.IntegrationHistory",
+                        lambda *args, **kwargs: source)
+    gateway, connector = Mock(), Mock()
+    gateway.get_client.return_value.__aenter__ = AsyncMock()
+    gateway.get_client.return_value.__aexit__ = AsyncMock()
+    connector.apply_effect.side_effect = OSError("ERP offline")
+    with pytest.raises(OSError, match="ERP offline"):
+        asyncio.run(RecoveryWorker(gateway, store, connector).recover())
+    with SQLiteManager(store.path) as db:
+        assert db.get_delivery_by_external_id("d")[1] == DeliveryStatus.ADDED
+    assert store.head() == ("installation", "a20", "20")
+    assert len(store.pending()) == 2
+
+
+@pytest.mark.parametrize("later_state", ["confirmed", "inflight"])
+@pytest.mark.parametrize("earlier_type", ["START_ROUTE", "COMPLETE_DELIVERY"])
+def test_existing_outbox_never_writes_older_effect_over_later_applied_effect(
+    tmp_path, later_state, earlier_type,
+):
+    store = setup(tmp_path)
+    with store.transaction() as db:
+        earlier = event(3, effect_type=earlier_type)
+        key = store.save_effect(db, "installation", "1.0", earlier, earlier["effects"][0])
+        later = event(4, effect_type="START_ROUTE")
+        later.update(routeId="next-route", executionId="next-execution")
+        later_key = store.save_effect(db, "installation", "1", later, later["effects"][0])
+        db.execute("UPDATE IntegrationEffect SET state=? WHERE effect_key=?", (later_state, later_key))
+    connector = Mock()
+    connector.verify_effect.return_value = None
+    restarted = RecoveryStore(store.path, "merchant", "Farmax", "branch")
+    with pytest.raises(RecoveryBlocked, match="Unsafe ERP effect order"):
+        restarted.dispatch(connector)
+    connector.apply_effect.assert_not_called()
+    assert restarted.pending()[0]["effectKey"] == key
+
+
+def test_older_effect_with_matching_receipt_can_be_confirmed_without_replaying(tmp_path):
+    store = setup(tmp_path)
+    with store.transaction() as db:
+        for number, kind in [(3, "START_ROUTE"), (4, "COMPLETE_DELIVERY")]:
+            item = event(number, effect_type=kind)
+            key = store.save_effect(db, "installation", "1", item, item["effects"][0])
+        db.execute("UPDATE IntegrationEffect SET state='confirmed' WHERE effect_key=?", (key,))
+    connector = Mock()
+    connector.verify_effect.return_value = True
+    store.dispatch(connector)
+    connector.apply_effect.assert_not_called()
+    connector.verify_effect.assert_called_once()
+    assert store.pending() == []
+
+
+def test_confirmed_effect_for_another_erp_order_does_not_block_pending_write(tmp_path):
+    store = setup(tmp_path, ("d", "other"))
+    with store.transaction() as db:
+        earlier = event(3, effect_type="START_ROUTE")
+        store.save_effect(db, "installation", "1", earlier, earlier["effects"][0])
+        later = event(4, delivery="other", effect_type="COMPLETE_DELIVERY")
+        key = store.save_effect(db, "installation", "2", later, later["effects"][0])
+        db.execute("UPDATE IntegrationEffect SET state='confirmed' WHERE effect_key=?", (key,))
+    connector = Mock()
+    store.dispatch(connector)
+    connector.apply_effect.assert_called_once()
+    connector.verify_effect.assert_not_called()
+    assert store.pending() == []
+
+
+def test_ambiguous_effect_order_cannot_use_effect_hash_to_choose_destructive_writes(tmp_path):
+    store = setup(tmp_path)
+    with store.transaction() as db:
+        for kind in ("START_ROUTE", "COMPLETE_DELIVERY"):
+            item = event(3, effect_type=kind)
+            store.save_effect(db, "installation", "1", item, item["effects"][0])
+    connector = Mock()
+    connector.verify_effect.return_value = None
+    with pytest.raises(RecoveryBlocked, match="Unsafe ERP effect order"):
+        store.dispatch(connector)
+    connector.apply_effect.assert_not_called()
+    assert len(store.pending()) == 2

@@ -142,6 +142,17 @@ class RecoveryStore:
             raise RecoveryBlocked("Ambiguous legacy internal identity")
         return (matches[0],) if matches else None
 
+    @staticmethod
+    def import_identity(db, internal_id):
+        """Resolve old numeric spellings without creating another import intent."""
+        normalized = internal_identity(internal_id)
+        matches = [row[0] for row in db.execute(
+            "SELECT internal_id FROM IntegrationImportIntent"
+        ) if internal_identity(row[0]) == normalized]
+        if len(matches) > 1:
+            raise RecoveryBlocked("Ambiguous legacy import identity")
+        return matches[0] if matches else normalized
+
     def import_intent(self, internal_id, variables):
         """Freeze the complete command before its first request, including offset."""
         internal_id = internal_identity(internal_id)
@@ -149,6 +160,7 @@ class RecoveryStore:
             variables, idempotencyKey="import:" + digest(self.scope + [internal_id])
         )
         with self.transaction() as db:
+            internal_id = self.import_identity(db, internal_id)
             db.execute(
                 "INSERT OR IGNORE INTO IntegrationImportIntent VALUES(?,?,NULL)",
                 (internal_id, canonical(variables)),
@@ -164,15 +176,17 @@ class RecoveryStore:
 
     def save_import_response(self, internal_id, response):
         with self.transaction() as db:
+            internal_id = self.import_identity(db, internal_id)
             db.execute(
                 "UPDATE IntegrationImportIntent SET response=? WHERE internal_id=?",
-                (canonical(response), internal_identity(internal_id)),
+                (canonical(response), internal_id),
             )
 
     def modern_import_intent(self, internal_id, request):
         """A modern job is never substituted for an uncertain legacy command."""
         internal_id = internal_identity(internal_id)
         with self.transaction() as db:
+            internal_id = self.import_identity(db, internal_id)
             mapping = self.mapped_delivery(db, internal_id)
             row = db.execute(
                 "SELECT variables,response FROM IntegrationImportIntent WHERE internal_id=?",
@@ -205,41 +219,45 @@ class RecoveryStore:
 
     def import_job(self, internal_id):
         with self.transaction() as db:
+            internal_id = self.import_identity(db, internal_id)
             return db.execute(
                 "SELECT job_id,status,error FROM IntegrationImportJob WHERE internal_id=?",
-                (internal_identity(internal_id),),
+                (internal_id,),
             ).fetchone()
 
     def accept_import_job(self, internal_id, job_id):
         if not isinstance(job_id, str) or not job_id:
             raise RecoveryBlocked("Missing durable import job identity")
         with self.transaction() as db:
+            internal_id = self.import_identity(db, internal_id)
             row = db.execute(
                 "SELECT job_id FROM IntegrationImportJob WHERE internal_id=?",
-                (internal_identity(internal_id),),
+                (internal_id,),
             ).fetchone()
             if not row or (row[0] and row[0] != job_id):
                 raise RecoveryBlocked("Idempotent import changed job identity")
             db.execute(
                 "UPDATE IntegrationImportJob SET job_id=?,status='PENDING' "
                 "WHERE internal_id=? AND status <> 'COMPLETED'",
-                (job_id, internal_identity(internal_id)),
+                (job_id, internal_id),
             )
 
     def update_import_job(self, internal_id, status, error=None):
         if status not in ("PENDING", "PROCESSING", "FAILED"):
             raise RecoveryBlocked("Unknown import job status")
         with self.transaction() as db:
+            internal_id = self.import_identity(db, internal_id)
             db.execute(
                 "UPDATE IntegrationImportJob SET status=?,error=? "
                 "WHERE internal_id=? AND status <> 'COMPLETED'",
-                (status, error, internal_identity(internal_id)),
+                (status, error, internal_id),
             )
 
     def complete_import(self, internal_id, job_id, response):
         from api.sqlite_manager import DeliveryStatus
         internal_id = internal_identity(internal_id)
         with self.transaction() as db:
+            internal_id = self.import_identity(db, internal_id)
             row = db.execute(
                 "SELECT job_id FROM IntegrationImportJob WHERE internal_id=?",
                 (internal_id,),
@@ -413,16 +431,64 @@ class RecoveryStore:
             rows, key=lambda row: (sequence(row[1]), row[2], row[0])
         )]
 
+    @staticmethod
+    def unsafe_effect_writes(db):
+        """Find obligations that may only be verified, never blindly written.
+
+        Farmax effects overwrite shared sale fields across executions. Sorting
+        pending rows cannot make an older write safe after a later write committed
+        (or may have committed). Include confirmed receipts and inflight attempts,
+        grouping by the actual ERP identity, including legacy numeric aliases.
+        """
+        rows = db.execute(
+            "SELECT e.effect_key,e.frontier,e.ordinal,e.payload,e.state,l.disposition "
+            "FROM IntegrationEffect e LEFT JOIN IntegrationLegacyEffectEvidence l "
+            "ON l.effect_key=e.effect_key"
+        ).fetchall()
+        records, latest_sent, positions, installations = [], {}, {}, {}
+        for key, frontier, ordinal, payload, state, disposition in rows:
+            effect = json.loads(payload)
+            target = internal_identity(effect["internalId"])
+            position = (sequence(frontier), ordinal)
+            records.append((key, target, position, state, disposition))
+            at = (target, position)
+            positions[at] = positions.get(at, 0) + 1
+            installations.setdefault(target, set()).add(effect["installationId"])
+            if state in ("confirmed", "inflight") or disposition == "UNCERTAIN":
+                latest_sent[target] = max(latest_sent.get(target, position), position)
+        return {
+            key for key, target, position, state, disposition in records
+            if state != "confirmed" and disposition != "UNCERTAIN" and (
+                len(installations[target]) > 1
+                or positions[(target, position)] > 1
+                or position < latest_sent.get(target, position)
+            )
+        }
+
     def dispatch(self, connector):
         # Connector must atomically record key+payload hash with the ERP writes.
         # A crash after ERP commit retries the SAME identity and verifies its receipt.
-        for effect in self.pending():
+        # The recovery/upgrade file lock serializes this snapshot with other senders.
+        pending = self.pending()
+        if not pending:
+            return
+        with self.transaction() as db:
+            verification_only = self.unsafe_effect_writes(db)
+        for effect in pending:
             with self.transaction() as db:
                 legacy = db.execute(
                     "SELECT disposition FROM IntegrationLegacyEffectEvidence WHERE effect_key=?",
                     (effect["effectKey"],),
                 ).fetchone()
-            if legacy and legacy[0] == "UNCERTAIN":
+            if effect["effectKey"] in verification_only:
+                # A matching old receipt confirms coverage without replaying the
+                # destructive UPDATE. No receipt leaves the obligation pending.
+                if connector.verify_effect(effect) is not True:
+                    raise RecoveryBlocked(
+                        "Unsafe ERP effect order: " + effect["effectKey"]
+                        + " requires a matching receipt or reviewed legacy evidence"
+                    )
+            elif legacy and legacy[0] == "UNCERTAIN":
                 # A legacy writer may have committed without our transactional ledger.
                 # Absence of a new receipt does not authorize repeating that old write.
                 if connector.verify_effect(effect) is not True:

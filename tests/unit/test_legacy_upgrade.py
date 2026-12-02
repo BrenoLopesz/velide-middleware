@@ -87,7 +87,7 @@ def test_confirmed_pending_uncertain_legacy_effects_keep_distinct_obligations(tm
     value["mappings"][0]["baselineSequence"] = "5"
     value["mappings"][0]["legacyEvents"] = [
         dict(event=event(i, effect_type="START_ROUTE"), disposition=disposition, evidence=EVIDENCE)
-        for i, disposition in [(1, "CONFIRMED"), (2, "PENDING"), (3, "UNCERTAIN")]
+        for i, disposition in [(1, "CONFIRMED"), (2, "UNCERTAIN"), (3, "PENDING")]
     ]
     src = source()
     src.history["d"] = [page([], current=state())]
@@ -97,8 +97,8 @@ def test_confirmed_pending_uncertain_legacy_effects_keep_distinct_obligations(tm
     connector.verify_effect.return_value = None
     with pytest.raises(RecoveryBlocked, match="Uncertain"):
         store.dispatch(connector)
-    assert connector.apply_effect.call_count == 1
-    assert len(store.pending()) == 1
+    connector.apply_effect.assert_not_called()
+    assert len(store.pending()) == 2
     connector.verify_effect.return_value = True
     store.dispatch(connector)
     assert store.pending() == []
@@ -178,11 +178,12 @@ def test_concurrent_inventory_change_cannot_partially_commit_upgrade(tmp_path):
     assert store.baselines() == {} and store.pending() == []
 
 
+@pytest.mark.parametrize("stored_id", ["1", "1.0"])
 @pytest.mark.parametrize("status", ["PENDING", "PROCESSING", "FAILED", "COMPLETED"])
-def test_legacy_accepted_job_can_resume_in_every_durable_state(tmp_path, status):
+def test_legacy_accepted_job_can_resume_in_every_durable_state(tmp_path, status, stored_id):
     store = setup(tmp_path, deliveries=("d",) if status == "COMPLETED" else (), baseline=False)
     with store.transaction() as db:
-        db.execute("INSERT INTO IntegrationImportIntent VALUES('1','{}',NULL)")
+        db.execute("INSERT INTO IntegrationImportIntent VALUES(?,'{}',NULL)", (stored_id,))
     value = manifest(store)
     request = dict(merchantId="merchant", idempotencyKey="old-key",
                    createdAtIntent="2026-10-01T13:00:00Z", rawAddress="Original")
@@ -314,4 +315,131 @@ def test_uncertain_old_writer_can_be_resolved_by_subsequent_reviewed_evidence(tm
     connector = Mock()
     store.dispatch(connector)
     connector.apply_effect.assert_not_called()
+    assert store.pending() == []
+
+
+def test_numeric_legacy_import_identity_can_be_reviewed_without_losing_original(tmp_path):
+    store = setup(tmp_path, baseline=False)
+    with store.transaction() as db:
+        db.execute("UPDATE DeliveryMapping SET internal_delivery_id='1.0'")
+        db.execute("INSERT INTO IntegrationImportIntent VALUES('1.0','{}',NULL)")
+    value = manifest(store)
+    receipt = dict(id="d", createdAt="2026-10-01T13:00:00Z")
+    value["imports"][0].update(resolution="LINK_EXISTING", evidence=EVIDENCE, response=receipt)
+    asyncio.run(LegacyUpgrade(store, source()).apply(value))
+    assert store.modern_import_intent("1", {})[1] == receipt
+    assert store.mappings() == [("d", "1.0")]
+    with store.transaction() as db:
+        assert db.execute(
+            "SELECT internal_id,variables FROM IntegrationLegacyImportOriginal"
+        ).fetchone() == ("1.0", "{}")
+
+
+def test_ambiguous_legacy_import_aliases_are_rejected_before_upgrade(tmp_path):
+    store = setup(tmp_path, deliveries=(), baseline=False)
+    with store.transaction() as db:
+        db.execute("INSERT INTO IntegrationImportIntent VALUES('1','{}',NULL)")
+        db.execute("INSERT INTO IntegrationImportIntent VALUES('1.0','{}',NULL)")
+    with pytest.raises(RecoveryBlocked, match="Ambiguous"):
+        plan(store, "ambiguous")
+
+
+@pytest.mark.parametrize("later_disposition", ["CONFIRMED", "UNCERTAIN"])
+@pytest.mark.parametrize("earlier_type", ["START_ROUTE", "COMPLETE_DELIVERY"])
+def test_upgrade_rejects_pending_write_before_later_applied_or_uncertain_effect(
+    tmp_path, later_disposition, earlier_type,
+):
+    from services.legacy_upgrade import inventory
+
+    store = setup(tmp_path, baseline=False)
+    before = inventory(store)
+    value = manifest(store)
+    value["mappings"][0].update(baselineSequence="4", legacyEvents=[
+        dict(event=event(3, effect_type=earlier_type), disposition="PENDING", evidence=EVIDENCE),
+        dict(event=event(4, effect_type="COMPLETE_DELIVERY"),
+             disposition=later_disposition, evidence=EVIDENCE),
+    ])
+    src = source()
+    src.history["d"] = [page([], current=state())]
+    with pytest.raises(RecoveryBlocked, match="Unsafe ERP effect order"):
+        asyncio.run(LegacyUpgrade(store, src).apply(value))
+    assert inventory(store) == before
+    with store.transaction() as db:
+        assert db.execute("SELECT count(*) FROM IntegrationUpgrade").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM IntegrationEvent").fetchone()[0] == 0
+
+
+def test_upgrade_checks_existing_confirmations_and_retains_rejected_pending_obligation(tmp_path):
+    from services.legacy_upgrade import inventory
+
+    store = setup(tmp_path)
+    with store.transaction() as db:
+        completed = event(4, effect_type="COMPLETE_DELIVERY")
+        key = store.save_effect(db, "installation", "1", completed, completed["effects"][0])
+        db.execute("UPDATE IntegrationEffect SET state='confirmed' WHERE effect_key=?", (key,))
+        started = event(3, effect_type="START_ROUTE")
+        pending_key = store.save_effect(db, "installation", "1", started, started["effects"][0])
+    before = inventory(store)
+    value = manifest(store)
+    value["mappings"][0]["baselineSequence"] = "4"
+    src = source()
+    src.history["d"] = [page([], current=state())]
+    with pytest.raises(RecoveryBlocked, match="Unsafe ERP effect order"):
+        asyncio.run(LegacyUpgrade(store, src).apply(value))
+    assert inventory(store) == before
+    assert [item["effectKey"] for item in store.pending()] == [pending_key]
+
+
+def test_reviewed_uncertain_older_effect_before_confirmation_is_verification_only(tmp_path):
+    store = setup(tmp_path, baseline=False)
+    value = manifest(store)
+    value["mappings"][0].update(baselineSequence="4", legacyEvents=[
+        dict(event=event(3, effect_type="START_ROUTE"), disposition="UNCERTAIN", evidence=EVIDENCE),
+        dict(event=event(4, effect_type="COMPLETE_DELIVERY"), disposition="CONFIRMED", evidence=EVIDENCE),
+    ])
+    src = source()
+    src.history["d"] = [page([], current=state())]
+    asyncio.run(LegacyUpgrade(store, src).apply(value))
+    connector = Mock()
+    connector.verify_effect.return_value = None
+    with pytest.raises(RecoveryBlocked, match="Uncertain"):
+        store.dispatch(connector)
+    assert len(store.pending()) == 1
+    connector.verify_effect.return_value = True
+    store.dispatch(connector)
+    connector.apply_effect.assert_not_called()
+    assert store.pending() == []
+
+
+def test_reviewed_nonapplication_clears_uncertainty_but_never_downgrades_confirmation(tmp_path):
+    store = setup(tmp_path)
+    with store.transaction() as db:
+        earlier = event(3, effect_type="START_ROUTE")
+        store.save_effect(db, "installation", "1", earlier, earlier["effects"][0])
+        later = event(4, effect_type="COMPLETE_DELIVERY")
+        key = store.save_effect(db, "installation", "1", later, later["effects"][0])
+        db.execute("UPDATE IntegrationEffect SET state='inflight' WHERE effect_key=?", (key,))
+    value = manifest(store)
+    value["mappings"][0].update(baselineSequence="4", legacyEvents=[
+        dict(event=later, disposition="PENDING", evidence=EVIDENCE),
+    ])
+    src = source()
+    src.history["d"] = [page([], current=state())]
+    asyncio.run(LegacyUpgrade(store, src).apply(value))
+    connector = Mock()
+    store.dispatch(connector)
+    assert [call.args[0]["type"] for call in connector.apply_effect.call_args_list] == [
+        "START_ROUTE", "COMPLETE_DELIVERY",
+    ]
+    # Even another reviewed PENDING disposition cannot undo an installed receipt.
+    again = manifest(store)
+    again["migrationId"] = "subsequent-review"
+    again["mappings"][0].update(baselineSequence="4", legacyEvents=[
+        dict(event=later, disposition="PENDING", evidence=EVIDENCE),
+    ])
+    src = source()
+    src.history["d"] = [page([], current=state())]
+    asyncio.run(LegacyUpgrade(store, src).apply(again))
+    store.dispatch(connector)
+    assert connector.apply_effect.call_count == 2
     assert store.pending() == []

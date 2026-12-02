@@ -71,6 +71,9 @@ class FarmaxStrategy(IConnectableStrategy):
 
         # --- Wire Signals ---
         self._connect_signals()
+        # Durable obligations must resume even when login or roster loading is
+        # unavailable. The service defers work until the Qt event loop runs.
+        self._reconciliation.start_service()
 
     @property
     def capabilities(self) -> Set[ERPFeature]:
@@ -172,7 +175,7 @@ class FarmaxStrategy(IConnectableStrategy):
         self._logger.info("Parando o rastreamento Farmax...")
         self._ingestor.stop()
         self._status_tracker.stop()
-        # TODO: Stop reconciliation job
+        self._reconciliation.stop_service()
 
     def fetch_deliverymen(self, success: Callable, error: Callable) -> None:
         """
@@ -190,7 +193,7 @@ class FarmaxStrategy(IConnectableStrategy):
 
     def on_delivery_added(self, internal_id: str, external_id: str):
         """Callback: Velide API accepted the order."""
-        if not self._persistence.is_tracked(float(internal_id)):
+        if not self._persistence.is_tracked(internal_id):
             self._logger.warning(
                 f"Pedido {internal_id} adicionado ao Velide, "
                 "mas não encontrado no rastreamento local."

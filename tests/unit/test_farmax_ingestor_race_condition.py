@@ -49,7 +49,8 @@ def ingestor(mock_deps, qtbot):
         persistence=mock_deps["persistence"],
         config=FarmaxIngestorConfig(poll_interval_ms=1000),
     )
-    return ingestor
+    yield ingestor
+    ingestor.stop()  # In particular, cancel the pending retry before mocks expire.
 
 
 # --- The Tests ---

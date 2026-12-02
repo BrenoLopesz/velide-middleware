@@ -169,3 +169,13 @@ def test_mapping_added_after_frozen_intent_still_blocks_unsent_numeric_alias(wir
     with pytest.raises(RecoveryBlocked, match="forbids"):
         asyncio.run(wire.api().add(order().model_copy(update={"internal_id": "1.0"})))
     assert wire.requests == []
+
+
+def test_uncertain_legacy_numeric_alias_cannot_create_a_second_import(wire):
+    with wire.store.transaction() as db:
+        db.execute("INSERT INTO IntegrationImportIntent VALUES('1.0','{}',NULL)")
+    with pytest.raises(RecoveryBlocked, match="Legacy import"):
+        asyncio.run(wire.api().add(order()))
+    assert wire.requests == []
+    with wire.store.transaction() as db:
+        assert db.execute("SELECT internal_id FROM IntegrationImportIntent").fetchall() == [("1.0",)]
