@@ -11,6 +11,7 @@ from PyQt5.QtCore import QThreadPool
 from api.sqlite_manager import DeliveryStatus, SQLiteManager
 from config import ReconciliationConfig, config
 from main import build_services
+from models.delivery_table_model import DeliveryRowStatus
 from models.velide_delivery_models import Order
 from presenters.dashboard_presenter import DashboardPresenter
 from services.integration_recovery import RecoveryBlocked, RecoveryStore, canonical
@@ -372,3 +373,63 @@ def test_review_cache_ambiguity_reports_sync_failure_instead_of_escaping_qt_slot
     finished.assert_not_called()
     assert not desktop.tracking._ready
     assert desktop.tracking.get_external_id("1") is None
+
+
+def test_dashboard_entry_reports_ambiguous_hydration_without_escaping_qt(
+        desktop_factory, qtbot, monkeypatch, caplog):
+    desktop = desktop_factory(enabled=False)
+    websocket_start = Mock()
+    monkeypatch.setattr(desktop.services.websockets, "start_service", websocket_start)
+    with SQLiteManager(desktop.store.path) as db:
+        assert db.add_delivery_mapping("delivery", "1.0", DeliveryStatus.ADDED)
+        assert db.add_delivery_mapping("other-delivery", "1", DeliveryStatus.ADDED)
+
+    with qtbot.captureExceptions() as exceptions:
+        desktop.machine.logged_in_state.dashboard_state.entered.emit()
+
+    assert exceptions == []
+    assert "Ambiguous legacy internal identity" in caplog.text
+    assert not desktop.presenter._is_started
+    assert not desktop.tracking._ready
+    assert not desktop.strategy._ingestor._is_running
+    assert not desktop.strategy._status_tracker._is_running
+    websocket_start.assert_not_called()
+    assert desktop.store.mappings() == [("delivery", "1.0"), ("other-delivery", "1")]
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_acknowledgement_signal_rejects_invalid_mapping_before_linking_repository(
+        desktop_factory, qtbot, ambiguous):
+    desktop = desktop_factory(enabled=False)
+    desktop.tracking.initialize()
+    assert desktop.tracking.reserve_id("1")
+    order = Order.model_validate(dict(
+        internal_id="1", customerName="Customer", address="Rua Original, 10",
+        createdAt="2026-10-01T10:00:00-03:00",
+    ))
+    repository = desktop.services.delivery_repository
+    repository.add(order)
+    if ambiguous:
+        with SQLiteManager(desktop.store.path) as db:
+            assert db.add_delivery_mapping("delivery", "1.0", DeliveryStatus.ADDED)
+            assert db.add_delivery_mapping("other-delivery", "1", DeliveryStatus.ADDED)
+    before = desktop.store.mappings()
+    failures, updates = [], []
+    desktop.services.deliveries.delivery_failed.connect(
+        lambda internal, error: failures.append((internal, error)),
+    )
+    desktop.services.deliveries.delivery_update.connect(
+        lambda internal, status: updates.append((internal, status)),
+    )
+
+    with qtbot.captureExceptions() as exceptions:
+        desktop.services.reconciliation.import_completed.emit("1", "delivery")
+
+    assert exceptions == []
+    assert repository.get_by_external("delivery") is None
+    assert desktop.store.mappings() == before
+    expected = "Ambiguous legacy internal identity" if ambiguous else (
+        "Import acknowledgement has no durable mapping"
+    )
+    assert failures == [("1", expected)]
+    assert updates == [("1", DeliveryRowStatus.ERROR)]

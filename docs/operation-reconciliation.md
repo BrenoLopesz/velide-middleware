@@ -191,7 +191,7 @@ when its delivery is locally archived or its history includes reconciliation.
 
 ## Verification and remaining deployment gates
 
-Middleware review suite: **241 passed** on Windows/Python 3.8.0 with locked
+Middleware review suite: **244 passed** on Windows/Python 3.8.0 with locked
 dependencies, including **6 real Firebird 2.5 tests** and all existing unit/SQLite
 integration tests. Without the explicit Firebird test opt-in, those six tests skip.
 Coverage includes lost acceptance responses, job
@@ -201,8 +201,12 @@ and legacy import resolution. Numeric legacy import aliases (`1` / `1.0`) resolv
 to the same stored intent throughout upgrade and job recovery; unresolved aliases
 cannot start another modern import, and ambiguous duplicate intents block review.
 Original stored identities and audit records are retained.
-Fifteen desktop-wiring regressions cover unauthenticated startup, retry/shutdown,
+Eighteen desktop-wiring regressions cover unauthenticated startup, retry/shutdown,
 initial hydration, and alias-aware acknowledgements without rebinding identities.
+The final stacked-PR review also reproduced and fixed two Qt entry-point failures:
+ambiguous dashboard hydration is now contained with startup remaining retryable,
+and rejected import acknowledgements validate persistence before linking the
+WebSocket identity, reporting failure without escaping the Qt slot.
 
 The Firebird tests create and drop **new disposable databases**, never open an ERP
 database. They exercise the production receipt DDL and repository through
