@@ -182,10 +182,23 @@ class RecoveryStore:
                 (canonical(response), internal_id),
             )
 
-    def modern_import_intent(self, internal_id, request):
+    def modern_import_intent(self, internal_id, request, *, journal_claim=None):
         """A modern job is never substituted for an uncertain legacy command."""
         internal_id = internal_identity(internal_id)
         with self.transaction() as db:
+            if journal_claim:
+                scope, attempt = journal_claim
+                # Hand off the claim in the same transaction as freezing the input.
+                # A request frozen by the legacy API cannot acquire a new key.
+                claimed = db.execute(
+                    "UPDATE SyncOrders SET submission='ACCEPTED',last_error=NULL "
+                    "WHERE scope=? AND internal_id=? AND attempts=? AND submission='SUBMITTING' "
+                    "AND request IS NULL AND external_id IS NULL AND job_id IS NULL "
+                    "AND source_review IS NULL AND cancellation='NONE'",
+                    (scope, internal_id, attempt),
+                )
+                if not claimed.rowcount:
+                    raise RecoveryBlocked("Stale claim or legacy import requires review")
             internal_id = self.import_identity(db, internal_id)
             mapping = self.mapped_delivery(db, internal_id)
             row = db.execute(
@@ -195,6 +208,8 @@ class RecoveryStore:
             if row:
                 frozen, response = json.loads(row[0]), json.loads(row[1]) if row[1] else None
                 if response:
+                    if journal_claim:
+                        raise RecoveryBlocked("Journal claim conflicts with an existing import receipt")
                     if frozen.get("protocol") not in ("import-delivery-v1", "legacy-linked"):
                         raise RecoveryBlocked("Legacy import receipt requires evidence-based upgrade")
                     if not mapping:
@@ -204,18 +219,32 @@ class RecoveryStore:
                     return frozen, response
                 if frozen.get("protocol") != "import-delivery-v1":
                     raise RecoveryBlocked("Legacy import requires evidence-based upgrade")
-                return frozen, None
-            if mapping:
-                raise RecoveryBlocked("Existing mapping forbids another import")
-            frozen = dict(protocol="import-delivery-v1", input=dict(
-                request, merchantId=self.scope[0],
-                idempotencyKey="import:" + digest(self.scope + [internal_id]),
-            ))
-            db.execute("INSERT INTO IntegrationImportIntent VALUES(?,?,NULL)",
-                       (internal_id, canonical(frozen)))
-            db.execute("INSERT INTO IntegrationImportJob VALUES(?,NULL,'UNSENT',NULL)",
-                       (internal_id,))
+            else:
+                if mapping:
+                    raise RecoveryBlocked("Existing mapping forbids another import")
+                frozen = dict(protocol="import-delivery-v1", input=dict(
+                    request, merchantId=self.scope[0],
+                    idempotencyKey="import:" + digest(self.scope + [internal_id]),
+                ))
+                db.execute("INSERT INTO IntegrationImportIntent VALUES(?,?,NULL)",
+                           (internal_id, canonical(frozen)))
+                db.execute("INSERT INTO IntegrationImportJob VALUES(?,NULL,'UNSENT',NULL)",
+                           (internal_id,))
+            if journal_claim:
+                db.execute("UPDATE SyncOrders SET request=? WHERE scope=? AND internal_id=?",
+                           (canonical(frozen), scope, internal_identity(internal_id)))
             return frozen, None
+
+    @staticmethod
+    def _finish_journal_import(db, internal_id, external_id=None, error=None):
+        # Only advance the intake row that handed this exact command to recovery.
+        db.execute("""
+            UPDATE SyncOrders SET submission=?, external_id=?, last_error=?, retry_at=0
+            WHERE scope=(SELECT scope FROM SyncScope WHERE id=1) AND internal_id=?
+            AND submission='ACCEPTED' AND external_id IS NULL
+            AND request=(SELECT variables FROM IntegrationImportIntent WHERE internal_id=?)
+        """, ("IMPORTED" if external_id else "NEEDS_REVIEW", external_id, error,
+              internal_identity(internal_id), internal_id))
 
     def import_job(self, internal_id):
         with self.transaction() as db:
@@ -252,6 +281,8 @@ class RecoveryStore:
                 "WHERE internal_id=? AND status <> 'COMPLETED'",
                 (status, error, internal_id),
             )
+            if status == "FAILED":
+                self._finish_journal_import(db, internal_id, error=error)
 
     def complete_import(self, internal_id, job_id, response):
         from api.sqlite_manager import DeliveryStatus
@@ -277,6 +308,7 @@ class RecoveryStore:
                            (response["id"], "new-import:no-commercial-effects-sent"))
             db.execute("UPDATE IntegrationImportIntent SET response=? WHERE internal_id=?",
                        (canonical(response), internal_id))
+            self._finish_journal_import(db, internal_id, external_id=response["id"])
             db.execute(
                 "UPDATE IntegrationImportJob SET status='COMPLETED',error=NULL "
                 "WHERE internal_id=?", (internal_id,),

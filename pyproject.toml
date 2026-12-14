@@ -75,6 +75,7 @@ dev = [
 # This points pytest to your source and test folders
 pythonpath = "src"
 testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.mypy]
 # 1. THE ENFORCER: Fail if code isn't 3.8 compatible

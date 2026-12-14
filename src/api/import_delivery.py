@@ -50,25 +50,29 @@ class ImportDelivery:
             raise RecoveryBlocked("Import protocol rejected: " + str(payload))
         return payload
 
-    async def add(self, order):
+    @staticmethod
+    def build_input(order, merchant_timezone):
         # A timezone-free ERP receipt must be normalized by its mapper/configuration,
         # not silently interpreted in the integration host's timezone.
         received = order.created_at
         if received.utcoffset() is None:
-            if not self.store.merchant_timezone:
+            if not merchant_timezone:
                 raise RecoveryBlocked("ERP receipt requires configured merchant_timezone")
             try:
-                received = pytz.timezone(self.store.merchant_timezone).localize(
+                received = pytz.timezone(merchant_timezone).localize(
                     received, is_dst=None
                 )
             except (pytz.UnknownTimeZoneError, pytz.InvalidTimeError) as exc:
                 raise RecoveryBlocked("ERP receipt has ambiguous/invalid local time") from exc
         received_at = recorded_time(received.isoformat()).isoformat()
-        request = dict(
+        return dict(
             rawAddress=order.address, rawComplemento=order.address2,
             rawNeighbourhood=order.neighbourhood, rawReference=order.reference,
             createdAtIntent=received_at,
         )
+
+    async def add(self, order):
+        request = self.build_input(order, self.store.merchant_timezone)
         frozen, receipt = self.store.modern_import_intent(order.internal_id, request)
         if receipt:
             return DeliveryResponse.model_validate(receipt)

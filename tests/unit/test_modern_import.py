@@ -86,6 +86,46 @@ def test_accepted_pending_processing_and_completed_resume_without_reimport(wire)
     assert sum("importDelivery(" in r["query"] for r in wire.requests) == 1
 
 
+@pytest.mark.parametrize("outcome", ["COMPLETED", "FAILED"])
+def test_durable_intake_hands_off_once_to_scoped_recovery(wire, qtbot, outcome):
+    from config import ReconciliationConfig, config
+    from main import build_services
+
+    settings = config.model_copy(update={
+        "sqlite_path": wire.store.path,
+        "reconciliation": ReconciliationConfig(
+            enabled=False, merchant_id="merchant", branch_id="branch",
+        ),
+    })
+    services = build_services(settings)
+    dispatcher = services.deliveries._dispatcher
+    journal = dispatcher.journal.journal
+    dispatcher.gateway.update_token("Bearer isolated")
+    dispatcher.start()
+    try:
+        with qtbot.waitSignal(dispatcher.import_staged, timeout=5000):
+            dispatcher.queue_add("1", order())
+        assert journal.get_order("1")["submission"] == "ACCEPTED"
+        assert journal.claim() is None
+        assert asyncio.run(wire.api().resume_pending()) == ([], [])
+        assert wire.store.import_job("1")[:2] == ("job", "PENDING")
+        wire.store = RecoveryStore(wire.store.path, "merchant", "Farmax", "branch")
+        wire.status = outcome
+        asyncio.run(wire.api().resume_pending())
+        row = journal.get_order("1")
+        if outcome == "COMPLETED":
+            assert (row["submission"], row["external_id"]) == ("IMPORTED", "delivery")
+            assert wire.store.mappings() == [("delivery", "1")]
+        else:
+            assert (row["submission"], row["last_error"]) == ("NEEDS_REVIEW", "ADDRESS_AMBIGUOUS")
+            assert wire.store.mappings() == []
+        assert journal.claim() is None
+        assert sum("importDelivery(" in r["query"] for r in wire.requests) == 1
+    finally:
+        dispatcher.stop()
+        qtbot.waitUntil(lambda: not dispatcher.journal._callbacks)
+
+
 def test_failed_job_is_retained_and_never_silently_reimported(wire):
     wire.status = "FAILED"
     with pytest.raises(ImportFailed, match="ADDRESS_AMBIGUOUS"):

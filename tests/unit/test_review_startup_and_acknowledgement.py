@@ -166,6 +166,20 @@ def test_review_disabled_recovery_does_not_dispatch_on_boot(desktop_factory, qtb
     assert len(desktop.store.pending()) == 1
 
 
+def test_rollout_checks_scoped_outbox_before_switching_profiles(desktop_factory, qtbot):
+    desktop = desktop_factory(enabled=False)
+    pending_completion(desktop.store)
+    counts, errors = [], []
+    journal = desktop.tracking.journal
+    journal.pending_effects(counts.append, errors.append)
+    qtbot.waitUntil(lambda: not journal._callbacks)
+    assert not errors and counts == [1]
+    desktop.store.dispatch(desktop.strategy._updater)
+    journal.pending_effects(counts.append, errors.append)
+    qtbot.waitUntil(lambda: not journal._callbacks)
+    assert not errors and counts == [1, 0]
+
+
 def test_review_shutdown_cancels_deferred_boot_and_notification_restarts(desktop_factory, qapp, qtbot):
     desktop = desktop_factory()
     pending_completion(desktop.store)

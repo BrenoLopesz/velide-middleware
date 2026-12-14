@@ -9,6 +9,14 @@ have been verified. Unknown consumers and old automations remain gate blockers.
 
 Configure `reconciliation.merchant_id`, `reconciliation.branch_id` and the IANA
 `reconciliation.merchant_timezone` (e.g. `America/Sao_Paulo`) explicitly.
+These settings select joint history recovery on a non-native profile. An
+unscoped legacy profile uses its existing snapshot and WebSocket protocol;
+`api.native` profiles use the native change feed and reversible projection.
+For joint recovery the intake journal hands each new order to the import
+outbox atomically. A previously frozen legacy request requires review rather
+than a second submission under a different key. Pending or uncertain ERP
+receipts block profile cutover until resolved.
+
 The existing SQLite file binds permanently to merchant/source/branch and archive
 installation. A changed installation or identity scope requires reviewed migration;
 it never silently resets checkpoints. Keep mappings, event identities and confirmed
