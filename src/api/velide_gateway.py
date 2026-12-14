@@ -38,6 +38,7 @@ class VelideGateway:
         self.config = api_config
         self.target = target_system
         self._reconciliation_config = reconciliation_config
+        self.recovery_store = None
         self.generation = 0
         self._configured_scope = self._scope()
 
@@ -89,16 +90,7 @@ class VelideGateway:
             # We return a new instance every time. This ensures that the
             # httpx.AsyncClient created inside 'Velide' belongs strictly
             # to the thread/loop that requested it.
-            client_type = Velide
-            if self.config.native:
-                from api.native_velide import NativeVelide
-                client_type = NativeVelide
-            return client_type(
-                self._access_token,
-                self.config,
-                self.target,
-                self._reconciliation_config,
-            )
+            return self.snapshot().get_client()
 
     def is_ready(self) -> bool:
         """
@@ -116,6 +108,7 @@ class FrozenGateway:
     def __init__(self, owner, generation, token, config, target, reconciliation):
         self.owner, self.generation, self.token = owner, generation, token
         self.config, self.target, self.reconciliation = config, target, reconciliation
+        self.recovery_store = owner.recovery_store
 
     def is_current(self):
         return self.owner.generation == self.generation and self.owner._scope() == self.owner._configured_scope
@@ -126,11 +119,11 @@ class FrozenGateway:
     def get_client(self):
         if not self.is_ready():
             return None
-        client_type = Velide
         if self.config.native:
             from api.native_velide import NativeVelide
-            client_type = NativeVelide
-        return client_type(self.token, self.config, self.target, self.reconciliation)
+            return NativeVelide(self.token, self.config, self.target, self.reconciliation)
+        return Velide(self.token, self.config, self.target, self.reconciliation,
+                      recovery_store=self.recovery_store)
 
 
 def freeze_gateway(gateway):

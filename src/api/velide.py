@@ -117,6 +117,7 @@ class Velide:
         api_config: ApiConfig,
         target_system: TargetSystem,
         reconciliation_config: Optional[ReconciliationConfig] = None,
+        recovery_store=None,
     ):
         """
         Initialize the Velide API client.
@@ -132,6 +133,7 @@ class Velide:
         self._target_system = target_system
         self._client: Optional[httpx.AsyncClient] = None
         self._reconciliation_config = reconciliation_config
+        self._recovery_store = recovery_store
         self._reconciliation_strategy: Optional[DeliveryReconciliationStrategy] = None
 
         # Initialize reconciliation strategy if enabled
@@ -151,6 +153,8 @@ class Velide:
             "Content-Type": "application/json",
             "Authorization": self._access_token,
         }
+        if self._recovery_store:
+            headers["X-Merchant-ID"] = self._recovery_store.scope[0]
         # Create the client here. It will use the currently active event loop.
         self._client = httpx.AsyncClient(
             headers=headers,
@@ -231,9 +235,12 @@ class Velide:
             GraphQLResponseError: When response structure is invalid
             ValidationError: When input data validation fails
         """
+        if self._recovery_store:
+            from api.import_delivery import ImportDelivery
+            return await ImportDelivery(self, self._recovery_store).add(order)
+        variables = self._build_variables_to_add_delivery(order)
+
         async def _impl():
-            # Build request components
-            variables = self._build_variables_to_add_delivery(order)
             payload = GraphQLPayload(query=self.ADD_DELIVERY_MUTATION, variables=variables)
 
             # Make request and parse response
@@ -322,7 +329,9 @@ class Velide:
             dict: { "delivery_id": "STATUS" }
             e.g. { "abc-123": "PENDING", "xyz-789": "ROUTED" }
         """
-        # Reuse the core IO method (which handles retries)
+        if self._recovery_store:
+            raise GraphQLResponseError("Scoped reconciliation requires authoritative history")
+        # Only the legacy API uses the board snapshot.
         raw_data = await self.get_full_global_snapshot()
 
         # Flatten the data for easier processing

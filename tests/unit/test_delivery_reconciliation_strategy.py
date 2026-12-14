@@ -92,7 +92,6 @@ class TestDeliveryReconciliationStrategyCheckExists:
     @pytest.fixture
     def velide_real_instance(self):
         """Returns a REAL Velide instance with mocked HTTP client."""
-        from config import ApiConfig
         mock_config = ApiConfig(velide_server="https://api.invalid/",
                                 velide_websockets_server="wss://api.invalid/")
         recon_config = ReconciliationConfig(
@@ -256,6 +255,9 @@ class TestDeliveryReconciliationStrategyCheckExists:
         # Return a dummy response so the flow succeeds
         mock_strategy.check_exists.return_value = {"id": "123"} 
         velide_real_instance._reconciliation_strategy = mock_strategy
+        velide_real_instance._api_config.add_delivery_max_retries = 1
+        velide_real_instance._api_config.add_delivery_initial_delay = 0
+        velide_real_instance._api_config.add_delivery_backoff_factor = 1
         
         # 2. Force the Timeout Exception
         # We patch the request execution to simulate a network timeout

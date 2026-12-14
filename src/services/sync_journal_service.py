@@ -65,7 +65,12 @@ class SyncJournalService(QObject):
         def read():
             conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=0)
             try:
-                return conn.execute("SELECT COUNT(*) FROM SyncEffects WHERE state='PENDING'").fetchone()[0]
+                pending = conn.execute("SELECT COUNT(*) FROM SyncEffects WHERE state='PENDING'").fetchone()[0]
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='IntegrationEffect'").fetchone():
+                    pending += conn.execute(
+                        "SELECT COUNT(*) FROM IntegrationEffect WHERE state<>'confirmed'"
+                    ).fetchone()[0]
+                return pending
             finally:
                 conn.close()
         self.submit(read, success=success, failure=failure)

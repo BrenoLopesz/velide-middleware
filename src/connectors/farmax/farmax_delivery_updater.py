@@ -1,8 +1,11 @@
 import logging
+from os import PathLike
 from PyQt5.QtCore import QObject, pyqtSignal, QThreadPool, QTimer
 
+from api.sqlite_manager import SQLiteManager
 from connectors.farmax.farmax_worker import FarmaxWorker
 from connectors.farmax.identity import normalize_farmax_id
+from services.integration_recovery import RecoveryBlocked
 from utils.log_messages import log_sync_error
 
 
@@ -12,8 +15,12 @@ class FarmaxDeliveryUpdater(QObject):
     update_failed = pyqtSignal(str, str, str)
 
     def __init__(self, repository, deliverymen_retriever, journal=None,
-                 source_timezone="America/Sao_Paulo"):
+                 source_timezone="America/Sao_Paulo", *, db_path=None):
         super().__init__()
+        # The receipt-backed connector also accepts the SQLite path positionally.
+        if isinstance(journal, (str, PathLike)):
+            db_path, journal = journal, None
+        self._db_path = db_path
         self._logger = logging.getLogger(__name__)
         self._repository = repository
         self._thread_pool = QThreadPool.globalInstance()
@@ -28,8 +35,26 @@ class FarmaxDeliveryUpdater(QObject):
         self._timer.setInterval(5000)
         self._timer.timeout.connect(self._pump)
 
+    def apply_effect(self, effect):
+        # Confirm an uncertain committed dispatch before consulting today's roster.
+        # Its courier mapping may have been removed since the original write.
+        if self.verify_effect(effect) is True:
+            self.update_success.emit(effect["internalId"], effect["type"])
+            return
+        driver_id = None
+        if effect["type"] == "START_ROUTE":
+            with SQLiteManager(self._db_path) as db:
+                driver_id = db.get_local_id(effect["courierId"])
+            if not driver_id:
+                raise RecoveryBlocked("Recorded courier has no durable Farmax mapping")
+        self._repository.apply_integration_effect(effect, driver_id)
+        self.update_success.emit(effect["internalId"], effect["type"])
+
+    def verify_effect(self, effect):
+        return self._repository.verify_integration_effect(effect)
+
     def start(self):
-        if self._rollout_paused or self._running:
+        if self._rollout_paused or self._running or self._db_path is not None:
             return
         self._generation += 1
         self._running = True
@@ -59,6 +84,8 @@ class FarmaxDeliveryUpdater(QObject):
         self._enqueue(order, "DONE", None)
 
     def _enqueue(self, order, operation, courier):
+        if self._db_path is not None:
+            raise RecoveryBlocked("Dispatch requires canonical recorded execution")
         payload = dict(order.effect_context or {})
         if not payload.get("occurred_at") or not payload.get("execution_id"):
             self._on_error(order.internal_id, operation, "Horário ou execução remota ausente; reconciliação necessária.")

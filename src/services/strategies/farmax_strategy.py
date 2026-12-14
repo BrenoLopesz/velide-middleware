@@ -67,15 +67,21 @@ class FarmaxStrategy(IConnectableStrategy):
         )
 
         # 3. Updater: Handles WRITING updates to Farmax
+        store = self._persistence.recovery_store
         self._updater = FarmaxDeliveryUpdater(
             repository=self._repository,
             deliverymen_retriever=self._deliverymen_retriever,
+            db_path=store.path if store else None,
             journal=self._persistence.journal,
             source_timezone=farmax_config.timezone,
         )
-
         # --- Wire Signals ---
         self._connect_signals()
+        # Durable obligations must resume even when login or roster loading is
+        # unavailable. The service defers work until the Qt event loop runs.
+        if store:
+            self._reconciliation.connector = self._updater
+            self._reconciliation.start_service()
 
     @property
     def capabilities(self) -> Set[ERPFeature]:
@@ -183,7 +189,11 @@ class FarmaxStrategy(IConnectableStrategy):
 
         self._listening = True
         # Ensure persistence is ready before starting workers
-        self._persistence.initialize()
+        try:
+            self._persistence.initialize()
+        except Exception:
+            self._listening = False
+            raise
 
     def _start_remote_services(self):
         if self._rollout_paused or not self._listening:
@@ -271,9 +281,9 @@ class FarmaxStrategy(IConnectableStrategy):
 
     def on_delivery_added(self, internal_id: str, external_id: str):
         """Callback: Velide API accepted the order."""
-        if self._persistence.is_archived(internal_id):
+        if not self._persistence.recovery_store and self._persistence.is_archived(internal_id):
             return
-        if not self._persistence.journal and not self._persistence.is_tracked(int(internal_id)):
+        if not self._persistence.journal and not self._persistence.is_tracked(internal_id):
             self._logger.warning(
                 f"Pedido {internal_id} adicionado ao Velide, "
                 "mas não encontrado no rastreamento local."
@@ -314,9 +324,15 @@ class FarmaxStrategy(IConnectableStrategy):
     def on_delivery_route_started_on_velide(
         self, order: Order, deliveryman_external_id: str
     ):
+        if self._persistence.recovery_store:
+            self._reconciliation.trigger_reconciliation()
+            return
         self._updater.mark_as_in_route(order, deliveryman_external_id)
 
     def on_delivery_route_ended_on_velide(self, order):
+        if self._persistence.recovery_store:
+            self._reconciliation.trigger_reconciliation()
+            return
         self._logger.info(f"Pedido ({order.internal_id}) foi entregue no Velide.")
         self._updater.mark_as_done(order)
 

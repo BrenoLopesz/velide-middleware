@@ -236,7 +236,6 @@ def build_services(app_config: Settings, upgrade=None, ownership=None) -> Servic
     velide_gateway.ownership = ownership
     auth_service = AuthService(app_config.auth, velide_gateway, token_path=app_config.token_path)
     delivery_repository = DeliveryRepository()
-    velide_action_handler = VelideActionHandler(delivery_repository)
     from services.sync_journal_service import SyncJournalService
     db_path = os.path.join(BUNDLE_DIR, app_config.sqlite_path)
     scope = app_config.api.velide_server + "|" + app_config.target_system.value
@@ -265,19 +264,28 @@ def build_services(app_config: Settings, upgrade=None, ownership=None) -> Servic
     if ownership is not None and app_config.target_system == TargetSystem.FARMAX:
         deliveries_service.delivery_acknowledged.connect(
             lambda internal, order: tracking_persistance_service.reserve_id(internal))
-    reconciliation_service = ReconciliationService(
-        gateway=velide_gateway,
-        tracking_service=tracking_persistance_service,
-        api_config=app_config.api,
-        target_system=app_config.target_system,
-        reconciliation_config=app_config.reconciliation
-    )
     if app_config.api.native:
         from services.native_reconciliation_service import NativeReconciliationService
         reconciliation_service = NativeReconciliationService(velide_gateway, journal, app_config.target_system)
         deliveries_service.set_recovery_service(reconciliation_service)
         reconciliation_service.order_restored.connect(deliveries_service._on_order_restored)
         reconciliation_service.order_state.connect(deliveries_service.on_native_state)
+    else:
+        reconciliation_service = ReconciliationService(
+            gateway=velide_gateway,
+            tracking_service=tracking_persistance_service,
+            api_config=app_config.api,
+            target_system=app_config.target_system,
+            reconciliation_config=app_config.reconciliation,
+        )
+        if reconciliation_service.store:
+            deliveries_service._dispatcher.import_staged.connect(
+                lambda _: reconciliation_service.trigger_reconciliation()
+            )
+    velide_action_handler = VelideActionHandler(
+        delivery_repository,
+        legacy_actions=not app_config.api.native and velide_gateway.recovery_store is None,
+    )
     native_farmax = app_config.api.native and app_config.target_system == TargetSystem.FARMAX
     websockets_service = VelideWebsocketsService(app_config.api, auth_service, journal.journal if native_farmax else None)
     if native_farmax:

@@ -138,10 +138,14 @@ class DeliveriesService(QObject):
             )
             return
         self._listening = True
-        if self._journal:
-            self._dispatcher.start()
-        if not self._api_config.native:
-            self._active_strategy.start_listening()
+        try:
+            if not self._api_config.native:
+                self._active_strategy.start_listening()
+            if self._journal:
+                self._dispatcher.start()
+        except Exception:
+            self._listening = False
+            raise
         self.listening_started.emit()
 
     # =========================================================================
@@ -396,14 +400,18 @@ class DeliveriesService(QObject):
     def _on_add_delivery_request_success(self, internal_id: str, external_id: str):
         """Called when Dispatcher successfully POSTs to Velide."""
 
-        # 1. Link IDs in Repository (Crucial for Websockets!)
-        self._repository.link_ids(internal_id, external_id)
-
-        # 2. Notify Strategy (Persistence handshake)
-        if self._active_strategy and hasattr(
-            self._active_strategy, "on_delivery_added"
-        ):
-            self._active_strategy.on_delivery_added(internal_id, external_id)
+        # Validate the durable mapping before exposing the identity to WebSockets.
+        # Rejections must be reported here, rather than escaping this Qt slot.
+        try:
+            if self._active_strategy and hasattr(
+                self._active_strategy, "on_delivery_added"
+            ):
+                self._active_strategy.on_delivery_added(internal_id, external_id)
+            self._repository.link_ids(internal_id, external_id)
+        except Exception as exc:
+            self.logger.exception("Falha ao confirmar a identidade da entrega %s.", internal_id)
+            self._on_delivery_request_failure(internal_id, str(exc))
+            return
 
         # 3. Update UI
         self.delivery_update.emit(internal_id, DeliveryRowStatus.ADDED)

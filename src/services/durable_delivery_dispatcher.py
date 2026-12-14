@@ -14,6 +14,7 @@ class DurableDeliveryDispatcher(QObject):
     task_failed = pyqtSignal(str, str)
     order_restored = pyqtSignal(Order, object)
     import_accepted = pyqtSignal(str, str)
+    import_staged = pyqtSignal(str)
     scope_ready = pyqtSignal()
     scope_invalidated = pyqtSignal()
     mutation_changed = pyqtSignal()
@@ -188,7 +189,8 @@ class DurableDeliveryDispatcher(QObject):
         self._busy = True
         ticket, gateway = self._ticket(), freeze_gateway(self.gateway)
         self._busy_ticket = ticket
-        self.journal.submit("claim", bool(self.native), success=lambda row: self._claimed(row, ticket, gateway),
+        self.journal.submit("claim", bool(self.native), lambda: self._current(ticket) and self._recovery_ready,
+                            success=lambda row: self._claimed(row, ticket, gateway),
                             failure=lambda error: self._storage_error(error, ticket))
 
     def _claimed(self, row, ticket, gateway):
@@ -204,6 +206,25 @@ class DurableDeliveryDispatcher(QObject):
             recovered = Order.model_validate(json.loads(row["payload"]))
             recovered.ui_status_hint = sync_row_status(row)
             self.order_restored.emit(recovered, row["external_id"])
+        store = getattr(gateway, "recovery_store", None)
+        if not self.native and row["operation"] == "ADD" and store is not None:
+            # The history worker owns both submission and polling after handoff.
+            from api.import_delivery import ImportDelivery
+            internal = row["internal_id"]
+
+            def stage():
+                if not self.journal.journal.dispatch_is_current(internal, row["attempts"], "ADD"):
+                    return False
+                store.modern_import_intent(
+                    internal, ImportDelivery.build_input(recovered, store.merchant_timezone),
+                    journal_claim=(self.journal.journal.scope, row["attempts"]),
+                )
+                return True
+
+            self.journal.submit(stage,
+                success=lambda staged: self._completed(ticket, staged, self.import_staged, internal),
+                failure=lambda error: self._failed(row, ticket, {"message": error, "retryable": False}))
+            return
         if row["operation"] == "ADD" and row["request"] is None:
             try:
                 client = gateway.get_client()
@@ -224,12 +245,12 @@ class DurableDeliveryDispatcher(QObject):
             self._send(row, ticket, gateway)
 
     def _send(self, row, ticket, gateway):
-        if not self._current(ticket) or not gateway.is_ready():
+        if not self._current(ticket) or not self._recovery_ready or not gateway.is_ready():
             self._release(ticket)
             return
         internal = row["internal_id"]
         self.mutation_changed.emit()
-        preflight = lambda: self._current(ticket) and self.journal.journal.dispatch_is_current(internal, row["attempts"], row["operation"])
+        preflight = lambda: self._current(ticket) and self._recovery_ready and self.journal.journal.dispatch_is_current(internal, row["attempts"], row["operation"])
         if not self.native:
             self._send_legacy(row, ticket, gateway, preflight)
             return
@@ -285,10 +306,10 @@ class DurableDeliveryDispatcher(QObject):
         worker.signals.failed.connect(lambda error: self._failed(row, ticket, error, gateway.config))
         QThreadPool.globalInstance().start(worker)
 
-    def _completed(self, ticket, accepted, signal, internal, external):
+    def _completed(self, ticket, accepted, signal, *args):
         if accepted and self._current(ticket):
             self.mutation_changed.emit()
-            signal.emit(internal, external)
+            signal.emit(*args)
         self._release(ticket)
 
     def _failed(self, row, ticket, error, config=None):

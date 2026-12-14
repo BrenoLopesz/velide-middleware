@@ -15,6 +15,7 @@ from sqlalchemy import text
 from connectors.farmax.identity import normalize_farmax_id
 from connectors.farmax.errors import FarmaxEvidenceError, FarmaxWaitingError, FarmaxMappingMissing
 from models.farmax_models import DeliveryLog, FarmaxDelivery, FarmaxDeliveryman, FarmaxSale
+from services.integration_recovery import RecoveryBlocked, digest, recorded_time
 
 
 def _record(row):
@@ -41,6 +42,72 @@ class FarmaxRepository:
         self._engine, self._journal = engine, journal
         self.log_available = log_available
         self._expected_branch = None
+
+    def apply_integration_effect(self, effect, driver_id=None):
+        """Atomic ERP receipt + writes; retry verifies an uncertain prior commit.
+
+        VELIDE_EFFECT_RECEIPTS must be installed by the deployment migration.
+        Do not infer receipt existence from the sale's current status.
+        """
+        if effect.get("origin") != "CONVENTIONAL":
+            raise RecoveryBlocked("Administrative outcomes cannot update Farmax")
+        if effect.get("type") not in ("START_ROUTE", "COMPLETE_DELIVERY"):
+            raise RecoveryBlocked("Unsupported Farmax effect")
+        if not all(effect.get(key) for key in (
+            "effectKey", "sourceEventId", "deliveryId", "routeId", "executionId",
+        )):
+            raise RecoveryBlocked("Missing canonical execution identity")
+        physical_time = recorded_time(effect["occurredAt"]).time()
+        payload_hash = digest(effect)
+        with self._engine.begin() as conn:
+            receipt = conn.execute(text(
+                "SELECT PAYLOAD_HASH FROM VELIDE_EFFECT_RECEIPTS WHERE EFFECT_KEY=:key"
+            ), {"key": effect["effectKey"]}).fetchone()
+            if receipt:
+                if receipt[0].strip() != payload_hash:
+                    raise RecoveryBlocked("ERP effect identity/payload mismatch")
+                return
+            # A duplicate concurrent transaction fails here, before business writes.
+            # Its retry observes the first transaction's committed receipt.
+            conn.execute(text(
+                "INSERT INTO VELIDE_EFFECT_RECEIPTS(EFFECT_KEY,PAYLOAD_HASH) "
+                "VALUES(:key,:payload)"
+            ), {"key": effect["effectKey"], "payload": payload_hash})
+            params = {"sale_id": effect["internalId"], "time": physical_time}
+            if effect["type"] == "START_ROUTE":
+                if driver_id is None:
+                    raise RecoveryBlocked("Missing local courier mapping")
+                params["driver"] = driver_id
+                result = conn.execute(text(
+                    "UPDATE ENTREGAS SET CD_ENTREGADOR=:driver,HORA_SAIDA=:time,"
+                    "STATUS='R' WHERE CD_VENDA=:sale_id"
+                ), params)
+                if result.rowcount != 1:
+                    raise RecoveryBlocked("Expected exactly one ENTREGAS identity")
+            else:
+                result = conn.execute(text(
+                    "UPDATE ENTREGAS SET HORA_CHEGADA=:time,STATUS='V' "
+                    "WHERE CD_VENDA=:sale_id"
+                ), params)
+                if result.rowcount != 1:
+                    raise RecoveryBlocked("Expected exactly one ENTREGAS identity")
+                result = conn.execute(text(
+                    "UPDATE VENDAS SET CONCLUIDO='S',STATUS='V',HORAFINAL=:time "
+                    "WHERE CD_VENDA=:sale_id"
+                ), params)
+                if result.rowcount < 1:
+                    raise RecoveryBlocked("Missing VENDAS rows; effect rolled back")
+
+    def verify_integration_effect(self, effect):
+        with self._engine.connect() as conn:
+            receipt = conn.execute(text(
+                "SELECT PAYLOAD_HASH FROM VELIDE_EFFECT_RECEIPTS WHERE EFFECT_KEY=:key"
+            ), {"key": effect["effectKey"]}).fetchone()
+        if not receipt:
+            return None
+        if receipt[0].strip() != digest(effect):
+            raise RecoveryBlocked("ERP receipt payload differs from legacy obligation")
+        return True
 
     def _build_in_clause_params(self, values):
         return ", ".join(":v{}".format(i) for i in range(len(values))), {"v{}".format(i): value for i, value in enumerate(values)}

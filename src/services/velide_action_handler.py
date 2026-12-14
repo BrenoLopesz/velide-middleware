@@ -19,8 +19,11 @@ class VelideActionHandler(QObject):
     delivery_delivered = pyqtSignal(Order)
     route_started = pyqtSignal(str)  # route_id
 
-    def __init__(self, repository: DeliveryRepository):
+    recovery_requested = pyqtSignal()
+
+    def __init__(self, repository: DeliveryRepository, *, legacy_actions=False):
         super().__init__()
+        self._legacy_actions = legacy_actions
         self._repository = repository
         self.logger = logging.getLogger(__name__)
 
@@ -30,6 +33,10 @@ class VelideActionHandler(QObject):
         """
         action_type = action.action_type
         self.logger.debug(f"Lidando com ação do Websocket: {action_type}")
+        if not self._legacy_actions:
+            # Scoped and native clients must recover authoritative execution facts.
+            self.recovery_requested.emit()
+            return
 
         if action_type == ActionType.DELETE_DELIVERY:
             self._handle_deletion(action)

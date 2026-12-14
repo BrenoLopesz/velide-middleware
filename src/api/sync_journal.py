@@ -327,7 +327,7 @@ class SyncJournal:
                          (encode(request), self.scope, internal_id))
             return self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=? AND internal_id=?", (internal_id,))[0]
 
-    def claim(self, native=False):
+    def claim(self, native=False, ready=None):
         self._drain_intake()
         with self._db() as db:
             conn = db._get_conn()
@@ -338,7 +338,9 @@ class SyncJournal:
                      OR (submission IN ('QUEUED','SUBMITTING','RETRY') AND payload IS NOT NULL AND source_review IS NULL))
                 ORDER BY rowid""", (time.time(), native))
             rows = self._owned_rows(rows, executable=True)
-            if not rows:
+            # The dispatcher can lose recovery readiness while queued behind
+            # another journal writer. Recheck under the lock before claiming.
+            if not rows or (ready is not None and not ready()):
                 return None
             row = rows[0]
             row["operation"] = "DELETE" if row["cancellation"] == "REQUESTED" and (row["external_id"] or native) else "ADD"

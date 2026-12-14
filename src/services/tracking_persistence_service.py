@@ -3,10 +3,10 @@ from typing import Dict, Set, Optional, List, Tuple, Any, Union
 from PyQt5.QtCore import QObject, pyqtSignal, pyqtSlot
 
 # Import your models/enums
-from api.sqlite_manager import DeliveryStatus
+from api.sqlite_manager import DeliveryStatus, SQLiteManager
 from services.daily_cleanup_service import DailyCleanupService
 from services.sqlite_service import SQLiteService
-from connectors.farmax.identity import normalize_farmax_id
+from services.integration_recovery import RecoveryBlocked, RecoveryStore, internal_identity
 
 RawID = Union[str, float, int]
 
@@ -36,6 +36,8 @@ class TrackingPersistenceService(QObject):
         super().__init__(parent)
         self.logger = logging.getLogger(__name__)
         self._sqlite = sqlite_service
+        self.recovery_store = None
+        self._ready = False
         self.journal = journal
         self._rollout_paused = False
         self._deferred_hydration = None
@@ -43,16 +45,14 @@ class TrackingPersistenceService(QObject):
             sqlite_service=self._sqlite, 
             days_retention=sqlite_days_retention
         )
-        # Start it once (e.g., when the main window shows)
-        # This will run a prune immediately, and then again every 24h.
-        # Upgrade/copy retained identities before any terminal-history pruning.
-        self.hydrated.connect(self._cleanup_service.start_routine)
+        self._sqlite.all_deliveries_found.connect(self._on_initial_data_loaded)
 
         # --- In-Memory Cache ---
 
         # Maps Normalized Internal ID ("623604") -> 
         # External ID (Velide UUID) (ACTIVE ONLY)
         self._status_cache: Dict[str, DeliveryStatus] = {}
+        self._all_statuses: Dict[str, DeliveryStatus] = {}
 
         # Set of Normalized Internal IDs that are finished/cancelled
         # Acts as a "Do Not Ingest" blocklist.
@@ -61,15 +61,17 @@ class TrackingPersistenceService(QObject):
         # Maps Normalized Internal ID ("623604") -> External ID (Velide UUID)
         self._id_map: Dict[str, str] = {}
 
-        # --- Connect Signals ---
-        self._sqlite.all_deliveries_found.connect(self._on_initial_data_loaded)
-
     def initialize(self):
         """Starts the hydration process."""
         self.logger.info("Buscando entregas armazenadas...")
 
-        # We need ALL deliveries to build both the active and the blocklist
-        self._sqlite.request_get_all_deliveries()
+        if self.journal and not self.recovery_store:
+            self._sqlite.request_get_all_deliveries()
+            return
+        # Hydrate once from a committed read before polling may admit new orders.
+        with SQLiteManager(self._sqlite.db_path) as db:
+            rows = db.get_all_deliveries()
+        self._on_initial_data_loaded(rows)
 
     # --- HELPER: ID NORMALIZATION ---
     def _normalize_id(self, raw_id: Any) -> str:
@@ -82,11 +84,7 @@ class TrackingPersistenceService(QObject):
           - "623604.0" (str) -> "623604"
           - 623604 (int)     -> "623604"
         """
-        try:
-            return normalize_farmax_id(raw_id)
-        except (ValueError, TypeError):
-            self.logger.error(f"Falha ao normalizar ID: {raw_id}. Usando string crua.")
-            return str(raw_id)
+        return internal_identity(raw_id)
 
     @pyqtSlot(list)
     def _on_initial_data_loaded(self, rows: List[Tuple[str, str, DeliveryStatus]]):
@@ -100,19 +98,32 @@ class TrackingPersistenceService(QObject):
             # queued before pause must not block the GUI behind a draining writer.
             self._deferred_hydration = rows
             return
+        if self.recovery_store or not self.journal:
+            identities = [self._normalize_id(row[1]) for row in rows]
+            if len(set(identities)) != len(identities):
+                self._ready = False
+                raise RecoveryBlocked("Ambiguous legacy internal identity")
+            self._status_cache.clear()
+            self._all_statuses.clear()
+            self._archived_ids.clear()
+            self._id_map.clear()
         count_active = 0
         # count_archived = 0
         ownership = self.journal.journal.__dict__.get("ownership") if self.journal else None
         owned = ownership.registry.owned_ids(ownership.name) if ownership else None
 
         for external_id, internal_id, status in rows:
-            if owned is not None and internal_id not in owned:
-                continue
             norm_id = self._normalize_id(internal_id)
+            if owned is not None and norm_id not in owned and internal_id not in owned:
+                continue
+            self._all_statuses[norm_id] = status
 
             is_terminal = (
                 status == DeliveryStatus.CANCELLED
                 or status == DeliveryStatus.DELIVERED
+                or (self.recovery_store and status in (DeliveryStatus.FAILED, DeliveryStatus.MISSING))
+                or status == DeliveryStatus.INDETERMINATE
+                or status == DeliveryStatus.RECONCILED_COMPLETED
             )
 
             if not is_terminal:
@@ -131,10 +142,29 @@ class TrackingPersistenceService(QObject):
         self.logger.info(
             f"Entregas recuperadas. {count_active} entregas carregadas na memória."
         )
-        if self.journal:
+        if self.journal and not self.recovery_store:
             self.journal.submit("restore", success=self._on_journal_loaded)
         else:
+            self._ready = True
             self.hydrated.emit()
+
+    def reload_committed(self):
+        """Explicitly reactivate existing mappings only from committed final state."""
+        reservations = {
+            key: status for key, status in self._status_cache.items()
+            if key not in self._id_map
+        }
+        with SQLiteManager(self._sqlite.db_path) as db:
+            rows = db.get_all_deliveries()
+        # Do not emit hydrated again: it starts polling/restoration on first load.
+        self.blockSignals(True)
+        try:
+            self._on_initial_data_loaded(rows)
+            for key, status in reservations.items():
+                if key not in self._id_map:
+                    self._status_cache[key] = status
+        finally:
+            self.blockSignals(False)
 
     def _on_journal_loaded(self, rows):
         for row in rows:
@@ -146,6 +176,8 @@ class TrackingPersistenceService(QObject):
                 self._status_cache.setdefault(key, DeliveryStatus.PENDING)
             if row["external_id"]:
                 self._id_map[key] = row["external_id"]
+        self._ready = True
+        self._cleanup_service.start_routine()
         self.hydrated.emit()
 
     def pause_for_rollout(self):
@@ -205,7 +237,9 @@ class TrackingPersistenceService(QObject):
         This stops the Ingestor from re-fetching old stuff.
         """
         norm_id = self._normalize_id(internal_id)
-        return (norm_id in self._status_cache) or (norm_id in self._archived_ids)
+        # Polling must wait for disk hydration before treating any order as new.
+        return (not self._ready or norm_id in self._status_cache
+                or norm_id in self._id_map or norm_id in self._archived_ids)
 
     def is_archived(self, internal_id: RawID) -> bool:
         return self._normalize_id(internal_id) in self._archived_ids
@@ -215,6 +249,8 @@ class TrackingPersistenceService(QObject):
         Returns the last known status or None if not found.
         """
         norm_id = self._normalize_id(internal_id)
+        if self.recovery_store:
+            return self._status_cache.get(norm_id, self._all_statuses.get(norm_id))
         return self._status_cache.get(norm_id)
 
     def get_active_cache_snapshot(self) -> List[Tuple[str, str, DeliveryStatus]]:
@@ -245,7 +281,9 @@ class TrackingPersistenceService(QObject):
         """
         norm_id = self._normalize_id(internal_id)
 
-        # RACE CONDITION FIX:
+        cached = self._id_map.get(norm_id)
+        if cached and cached != external_id:
+            raise ValueError("Cannot replace a stable delivery identity")
         # Check normalized ID in cache
         current_cached_status = self._status_cache.get(norm_id)
 
@@ -259,18 +297,37 @@ class TrackingPersistenceService(QObject):
                 f"'{final_status.name}' em vez do inicial."
             )
 
+        if self.journal and not self.recovery_store:
+            # The dispatcher committed the mapping before publishing this signal.
+            self._status_cache[norm_id] = final_status
+            self._id_map[norm_id] = external_id
+            return
+
+        # Resolve every numeric spelling under the same write lock as an insert.
+        # A cache hit cannot conceal a conflicting alias added since hydration.
+        with SQLiteManager(self._sqlite.db_path) as db:
+            conn = db._get_conn()
+            conn.execute("BEGIN IMMEDIATE")
+            existing = RecoveryStore.mapped_delivery(conn, norm_id)
+            if existing and existing[0] != external_id:
+                raise ValueError("Cannot replace a stable delivery identity")
+            if not existing:
+                if self.recovery_store:
+                    # Modern imports atomically persist identity and checkpoint
+                    # before signalling success. A UI callback cannot invent one.
+                    raise RecoveryBlocked("Import acknowledgement has no durable mapping")
+                if not db.add_delivery_mapping(external_id, norm_id, final_status):
+                    raise RuntimeError("Failed to persist imported delivery mapping")
+        if existing:
+            # Close the transaction before opening the committed reload, and keep
+            # pre-login callbacks from implicitly starting cache hydration.
+            if self._ready:
+                self.reload_committed()
+            return
         # 1. Update Memory
         self._status_cache[norm_id] = final_status
+        self._all_statuses[norm_id] = final_status
         self._id_map[norm_id] = external_id
-
-        if self.journal:
-            # Durable dispatcher has committed this mapping before its signal.
-            return
-        # TODO: Check if this was succesful. Rollback everything if not.
-        # 2. Async Persist to SQLite (Sending the CLEAN STRING ID)
-        self._sqlite.request_add_delivery_mapping(
-            external_id=external_id, internal_id=norm_id, status=final_status
-        )
 
     # Update the method signature to accept deliveryman_id
     def update_status(
@@ -283,6 +340,10 @@ class TrackingPersistenceService(QObject):
         Updates an existing delivery status.
         """
         norm_id = self._normalize_id(internal_id)
+        if self.recovery_store:
+            # Unordered notifications/polls cannot overwrite an archive projection.
+            self.logger.debug("Status notification requires authoritative catch-up")
+            return
 
         if norm_id not in self._status_cache:
             self.logger.warning(
@@ -292,6 +353,7 @@ class TrackingPersistenceService(QObject):
 
         # 1. Memory
         self._status_cache[norm_id] = new_status
+        self._all_statuses[norm_id] = new_status
 
         # 2. Async Persist
         ext_id = self._id_map.get(norm_id)
@@ -326,13 +388,13 @@ class TrackingPersistenceService(QObject):
         Moves an ID from Active Cache to Archive.
         """
         norm_id = self._normalize_id(internal_id)
+        if self.recovery_store:
+            return
 
         self._archived_ids.add(norm_id)
         if norm_id in self._status_cache:
             # Remove from Active
             del self._status_cache[norm_id]
-            # Add to Archive (so Ingestor doesn't pick it up again)
-            self._archived_ids.add(norm_id)
 
             self.logger.debug(f"ID {norm_id} movido para arquivo (Stop Tracking).")
 
@@ -345,6 +407,8 @@ class TrackingPersistenceService(QObject):
         terminal_states = (
             DeliveryStatus.DELIVERED,
             DeliveryStatus.CANCELLED,
+            DeliveryStatus.INDETERMINATE,
+            DeliveryStatus.RECONCILED_COMPLETED,
         )
 
         return [

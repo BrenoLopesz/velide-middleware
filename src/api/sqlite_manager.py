@@ -20,6 +20,8 @@ class DeliveryStatus(Enum):
     DELIVERED = "ENTREGUE"
     FAILED = "FALHA"
     CANCELLED = "CANCELADA"
+    INDETERMINATE = "INDETERMINADO"
+    RECONCILED_COMPLETED = "REALIZADO_RECONCILIADO"
 
 
 class SQLiteManager:
@@ -186,10 +188,40 @@ class SQLiteManager:
         """
 
         try:
+            conn.execute("SAVEPOINT mapping_schema_upgrade")
             conn.execute(create_deliverymen_table_query)
             conn.execute(create_delivery_table_query)
+            definition = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name = 'DeliveryMapping'"
+            ).fetchone()[0]
+            if "'INDETERMINADO'" not in definition:
+                # Rebuild the old CHECK while preserving every durable identity.
+                columns = [row[1] for row in conn.execute("PRAGMA table_info(DeliveryMapping)")]
+                supported = {"external_delivery_id", "internal_delivery_id", "status",
+                             "deliveryman_id", "create_at", "updated_at"}
+                if not set(columns) <= supported:
+                    raise sqlite3.DatabaseError("Unknown legacy mapping columns require reviewed migration")
+                copied = ",".join(columns)
+                # Some pre-journal schemas allowed NULL housekeeping timestamps.
+                # Use the new table's default only for missing values.
+                values = ",".join(
+                    f"COALESCE({name}, CURRENT_TIMESTAMP)"
+                    if name in ("create_at", "updated_at") else name
+                    for name in columns
+                )
+                conn.execute("DROP TRIGGER IF EXISTS update_delivery_mapping_timestamp")
+                conn.execute("ALTER TABLE DeliveryMapping RENAME TO DeliveryMapping_old")
+                conn.execute(create_delivery_table_query)
+                conn.execute(
+                    "INSERT INTO DeliveryMapping (" + copied + ") SELECT " + values
+                    + " FROM DeliveryMapping_old"
+                )
+                conn.execute("DROP TABLE DeliveryMapping_old")
             conn.execute(create_trigger_query)
+            conn.execute("RELEASE SAVEPOINT mapping_schema_upgrade")
         except sqlite3.Error:
+            conn.execute("ROLLBACK TO SAVEPOINT mapping_schema_upgrade")
+            conn.execute("RELEASE SAVEPOINT mapping_schema_upgrade")
             self.logger.exception("Falha ao criar tabelas ou trigger.")
             raise
 
@@ -644,6 +676,8 @@ class SQLiteManager:
             DeliveryStatus.FAILED.value,
             DeliveryStatus.CANCELLED.value,
             DeliveryStatus.MISSING.value,
+            DeliveryStatus.INDETERMINATE.value,
+            DeliveryStatus.RECONCILED_COMPLETED.value,
         )
 
         # Create placeholders for the query (?, ?, ?)
@@ -671,68 +705,6 @@ class SQLiteManager:
     # -----------------------------------------------------------------
 
     def prune_old_deliveries(self, days_retention: int = 90) -> int:
-        """
-        Deletes finished deliveries older than 'days_retention'.
-
-        This method is safe: it only removes deliveries in terminal states
-        (DELIVERED, FAILED, CANCELLED). Active deliveries are preserved
-        regardless of age.
-
-        Args:
-            days_retention (int): The number of days to keep data.
-
-        Returns:
-            int: The number of rows deleted.
-        """
-        conn = self._get_conn()
-
-        # 1. Define states that are safe to delete
-        # We generally do not want to delete 'PENDING' or 'IN_PROGRESS'
-        # even if they are old, as they might require manual review.
-        safe_to_delete_states = (
-            DeliveryStatus.DELIVERED.value,
-            DeliveryStatus.CANCELLED.value,
-        )
-
-        # 2. Prepare the query
-        # We construct the placeholders (?, ?, ?, ?) dynamically
-        placeholders = ", ".join("?" for _ in safe_to_delete_states)
-        
-        # SQLite 'date' function calculates the cutoff: date('now', '-90 days')
-        query = f"""
-            DELETE FROM DeliveryMapping 
-            WHERE status IN ({placeholders})
-            AND updated_at < date('now', ?)
-            AND NOT EXISTS (SELECT 1 FROM SyncOrders S
-                WHERE S.internal_id = DeliveryMapping.internal_delivery_id)
-        """
-
-        time_modifier = f"-{days_retention} days"
-        
-        # Combine the states list with the time modifier for the parameters
-        params = list(safe_to_delete_states)
-        params.append(time_modifier)
-
-        try:
-            self.logger.info(
-                "Iniciando limpeza de entregas finalizadas "
-                f"anteriores a {days_retention} dias..."
-            )
-            
-            cursor = conn.execute(query, params)
-            deleted_count = cursor.rowcount
-            
-            if deleted_count > 0:
-                self.logger.info(
-                    f"Limpeza concluída. {deleted_count} entregas antigas removidas."
-                )
-            else:
-                self.logger.debug("Nenhuma entrega antiga encontrada para remoção.")
-
-            return deleted_count
-
-        except sqlite3.Error:
-            self.logger.exception(
-                "Erro durante a limpeza periódica do banco de dados."
-            )
-            return 0
+        # These rows are identity/deduplication tombstones, not disposable UI history.
+        # A reopened delivery must reuse the same mapping, however old it is.
+        return 0

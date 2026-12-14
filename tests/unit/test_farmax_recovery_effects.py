@@ -1,0 +1,105 @@
+import sqlite3
+from datetime import time
+
+import pytest
+from sqlalchemy import create_engine, text
+
+from connectors.farmax.farmax_repository import FarmaxRepository
+from services.integration_recovery import RecoveryBlocked
+
+
+@pytest.fixture
+def repository():
+    # Isolated SQL contract test; never connects to a deployed Firebird/ERP.
+    sqlite3.register_adapter(time, lambda value: value.isoformat())
+    engine = create_engine("sqlite://")
+    with engine.begin() as db:
+        db.execute(text("CREATE TABLE VELIDE_EFFECT_RECEIPTS (EFFECT_KEY TEXT PRIMARY KEY, PAYLOAD_HASH TEXT)"))
+        db.execute(text("CREATE TABLE ENTREGAS (CD_VENDA TEXT PRIMARY KEY,CD_ENTREGADOR TEXT,HORA_SAIDA TEXT,HORA_CHEGADA TEXT,STATUS TEXT)"))
+        db.execute(text("CREATE TABLE VENDAS (CD_VENDA TEXT,CONCLUIDO TEXT,STATUS TEXT,HORAFINAL TEXT)"))
+        db.execute(text("INSERT INTO ENTREGAS(CD_VENDA) VALUES('1')"))
+        db.execute(text("INSERT INTO VENDAS(CD_VENDA) VALUES('1')"))
+    return FarmaxRepository(engine)
+
+
+def effect(kind="COMPLETE_DELIVERY"):
+    return dict(
+        origin="CONVENTIONAL", type=kind, effectKey=kind,
+        sourceEventId="source", deliveryId="delivery", internalId="1",
+        routeId="new-route", executionId="new-execution",
+        occurredAt="2026-10-01T14:35:00-03:00",
+    )
+
+
+def test_idempotent_erp_receipt_and_recorded_time(repository):
+    repository.apply_integration_effect(effect("START_ROUTE"), "driver")
+    repository.apply_integration_effect(effect())
+    repository.apply_integration_effect(effect("START_ROUTE"), "driver")
+    repository.apply_integration_effect(effect())
+    with repository._engine.connect() as db:
+        assert db.execute(text("SELECT HORA_SAIDA,HORA_CHEGADA,STATUS FROM ENTREGAS")).fetchone() == (
+            "14:35:00", "14:35:00", "V"
+        )
+        assert db.execute(text("SELECT count(*) FROM VELIDE_EFFECT_RECEIPTS")).scalar() == 2
+        assert db.execute(text("SELECT CONCLUIDO,STATUS,HORAFINAL FROM VENDAS")).fetchone() == (
+            "S", "V", "14:35:00"
+        )
+
+
+def test_missing_sale_rolls_back_business_write_and_receipt(repository):
+    with repository._engine.begin() as db:
+        db.execute(text("DELETE FROM VENDAS"))
+    with pytest.raises(RecoveryBlocked, match="VENDAS"):
+        repository.apply_integration_effect(effect())
+    with repository._engine.connect() as db:
+        assert db.execute(text("SELECT STATUS FROM ENTREGAS")).scalar() is None
+        assert db.execute(text("SELECT count(*) FROM VELIDE_EFFECT_RECEIPTS")).scalar() == 0
+
+
+def test_admin_and_missing_physical_time_never_write(repository):
+    for invalid in (
+        dict(effect(), origin="ADMINISTRATIVE"),
+        dict(effect(), occurredAt=None),
+        dict(effect(), occurredAt="2026-10-01T14:35:00"),
+    ):
+        with pytest.raises(RecoveryBlocked):
+            repository.apply_integration_effect(invalid)
+    with repository._engine.connect() as db:
+        assert db.execute(text("SELECT count(*) FROM VELIDE_EFFECT_RECEIPTS")).scalar() == 0
+
+
+def test_same_key_different_payload_is_not_an_idempotent_retry(repository):
+    repository.apply_integration_effect(effect())
+    with pytest.raises(RecoveryBlocked, match="mismatch"):
+        repository.apply_integration_effect(dict(effect(), occurredAt="2026-10-01T16:00:00-03:00"))
+
+
+def test_uncertain_legacy_effect_verification_is_read_only(repository):
+    assert repository.verify_integration_effect(effect()) is None
+    with repository._engine.connect() as db:
+        assert db.execute(text("SELECT STATUS FROM ENTREGAS")).scalar() is None
+    repository.apply_integration_effect(effect())
+    assert repository.verify_integration_effect(effect()) is True
+    with pytest.raises(RecoveryBlocked, match="differs"):
+        repository.verify_integration_effect(dict(effect(), occurredAt="2026-10-01T16:00:00-03:00"))
+
+
+def test_lost_dispatch_reply_can_be_confirmed_after_courier_mapping_removed(repository, tmp_path):
+    from api.sqlite_manager import SQLiteManager
+    from connectors.farmax.farmax_delivery_updater import FarmaxDeliveryUpdater
+
+    path = str(tmp_path / "mapping.db")
+    with SQLiteManager(path) as db:
+        db.add_mapping("courier", "driver")
+    dispatch = dict(effect("START_ROUTE"), courierId="courier")
+    updater = FarmaxDeliveryUpdater(repository, None, path)
+    updater.apply_effect(dispatch)  # ERP committed; caller crashes before local confirmation.
+    with SQLiteManager(path) as db:
+        db.delete_mapping_by_velide_id("courier")
+    # A restart only needs the committed receipt, not today's courier roster.
+    FarmaxDeliveryUpdater(repository, None, path).apply_effect(dispatch)
+    with repository._engine.connect() as db:
+        assert db.execute(text("SELECT count(*) FROM VELIDE_EFFECT_RECEIPTS")).scalar() == 1
+        assert db.execute(text("SELECT CD_ENTREGADOR,STATUS FROM ENTREGAS")).fetchone() == (
+            "driver", "R",
+        )
