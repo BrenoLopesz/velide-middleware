@@ -23,8 +23,11 @@ def test_freezer_and_inno_asset_allowlists_agree_and_reject_local_data(tmp_path)
     updater = {source.replace("\\", "/") for source, dest in entries if dest.startswith("{code:GetInstallerDestDir}\\resources")}
     assert main == set(release.MAIN_RESOURCES)
     assert updater == set(release.UPDATER_RESOURCES)
+    version = tmp_path / "version.txt"
+    version.write_text("4.4.0-rc1\n", encoding="utf-8")
     for is_updater, root in ((False, ROOT / "resources"), (True, RESOURCES)):
-        actual = release.resource_files(root, updater=is_updater)
+        actual = release.resource_files(root, updater=is_updater, version_resource=version)
+        assert ((str(version), "resources/version.txt") in actual) == is_updater
         assert all(Path(source).is_file() for source, _ in actual)
         assert not any(dest.endswith(("velide.db", "token.txt", "native-upgrade.json")) for _, dest in actual)
         assert (str(root / "config.yml"), "resources/config.yml") in actual if is_updater else all(dest != "resources/config.yml" for _, dest in actual)
@@ -101,7 +104,7 @@ def test_real_inno_compiler_keeps_runtime_dependencies_and_excludes_installation
                               str(script_dir / "installer.iss")], capture_output=True, text=True, errors="replace")
     log = process.stdout + process.stderr
     assert process.returncode == 0, log
-    for name in ("migrate-native.exe", "sqlite3.dll", "_sqlite3.pyd", "dbapi2.pyc", "library.zip",
+    for name in ("version.txt", "migrate-native.exe", "sqlite3.dll", "_sqlite3.pyd", "dbapi2.pyc", "library.zip",
                  "nested-runtime-resource.bin", "runtime-tz-proof", "qaxcontainer.py", "config_example.yml", "private_public.pem"):
         assert name.lower() in log.lower(), log
     for name in ("velide.db", "legacy.db", "native.db", "token.txt", "native-upgrade.json", "must-not-ship"):

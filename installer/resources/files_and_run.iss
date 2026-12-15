@@ -66,6 +66,7 @@ Source: "..\PyQt5.uic.widget-plugins\*"; DestDir: "{code:GetInstallerDestDir}\Py
 ; The updater's own config.yml and verification key ARE required runtime assets.
 ; Keep synchronized with UPDATER_RESOURCES in release_resources.py.
 Source: "config.yml"; DestDir: "{code:GetInstallerDestDir}\resources"; Flags: ignoreversion
+Source: "version.txt"; DestDir: "{code:GetInstallerDestDir}\resources"; Flags: ignoreversion
 Source: "private_public.pem"; DestDir: "{code:GetInstallerDestDir}\resources"; Flags: ignoreversion
 Source: "apply_update.bat"; DestDir: "{code:GetInstallerDestDir}\resources"; Flags: ignoreversion
 Source: "installer.iss"; DestDir: "{code:GetInstallerDestDir}\resources"; Flags: ignoreversion

@@ -16,7 +16,7 @@ SERVICE_RESOURCE = "middleware-service.json"
 SERVICE_URL_ENV = "MIDDLEWARE_SERVICE_BASE_URL"
 MAIN_RESOURCES = ("config_example.yml", SERVICE_RESOURCE) + UI_RESOURCES
 UPDATER_RESOURCES = (
-    "config.yml", "private_public.pem", "apply_update.bat", "installer.iss",
+    "config.yml", "version.txt", "private_public.pem", "apply_update.bat", "installer.iss",
     "files_and_run.iss", "logic.pas", "settings.iss",
 ) + UI_RESOURCES
 
@@ -75,7 +75,14 @@ def generate_service_resource(destination):
     return destination
 
 
-def resource_files(directory, updater=False, service_resource=None):
+def release_version():
+    version = os.environ.get("MIDDLEWARE_RELEASE_VERSION", "")
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-rc[1-9][0-9]*)?", version):
+        raise ValueError("MIDDLEWARE_RELEASE_VERSION must be X.Y.Z or X.Y.Z-rcN")
+    return version
+
+
+def resource_files(directory, updater=False, service_resource=None, version_resource=None):
     root = Path(directory)
     assets = UPDATER_RESOURCES if updater else MAIN_RESOURCES
     result = []
@@ -83,6 +90,8 @@ def resource_files(directory, updater=False, service_resource=None):
         source = (Path(service_resource)
                   if name == SERVICE_RESOURCE and service_resource is not None
                   else root / name)
+        if name == "version.txt" and version_resource is not None:
+            source = Path(version_resource)
         if not source.is_file():
             raise FileNotFoundError("Required release asset is missing: " + str(source))
         result.append((str(source), "resources/" + name))
@@ -116,7 +125,10 @@ def check_frozen_resources(directory, updater=False):
     for name in executables:
         if not (root / name).is_file():
             raise FileNotFoundError("Required frozen executable is missing: " + name)
-    if not updater:
+    if updater:
+        if (root / "resources/version.txt").read_text(encoding="utf-8").strip() != release_version():
+            raise ValueError("Frozen updater version does not match release version")
+    else:
         document = json.loads(
             (root / "resources" / SERVICE_RESOURCE).read_text(encoding="utf-8")
         )

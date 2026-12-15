@@ -15,8 +15,10 @@ jobs:
     permissions:
       contents: write
     env:
-      # Required repository/organization Actions variable; no production fallback.
-      MIDDLEWARE_SERVICE_BASE_URL: ${{ vars.MIDDLEWARE_SERVICE_BASE_URL }}
+      # Select the variable name first: a missing staging URL must never fall back to production.
+      MIDDLEWARE_SERVICE_BASE_URL: ${{ vars[contains(github.ref_name, '-') && 'MIDDLEWARE_STAGING_SERVICE_BASE_URL' || 'MIDDLEWARE_SERVICE_BASE_URL'] }}
+      MIDDLEWARE_RELEASE_VERSION: ${{ github.ref_name }}
+      PYTHONUTF8: "1"
 
     steps:
       - name: "01. Checkout code"
@@ -34,7 +36,7 @@ jobs:
         # --frozen ensures we use the EXACT versions from uv.lock
         run: uv sync --frozen
 
-      - name: "Validate deployment setting and release packaging"
+      - name: "04. Validate deployment setting and release packaging"
         shell: pwsh
         run: |
           uv run python installer/src/cli/release_resources.py generate output/release-resources/middleware-service.json
@@ -42,12 +44,7 @@ jobs:
           uv run pytest tests/unit/test_rollout_packaging.py tests/integration/test_upgrade_installer_resources.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: "04. Create version.txt file"
-        # Saves version to a file. The 'shell: bash' is needed for this syntax.
-        run: echo "${{ github.ref_name }}" > installer/resources/version.txt
-        shell: bash
-
-      - name: "05. Build Python executables"
+      - name: "05. Build Python executables and embed the release version"
         # We use 'uv run' to execute commands inside the environment created by 'uv sync'
         shell: pwsh
         run: |
@@ -67,15 +64,19 @@ jobs:
           TARGET_DIR="output/installer/resources"
 
           # Download 64-bit Redistributable (for x64 installer)
-          curl -L -o "$TARGET_DIR/vc_redist.x64.exe" https://aka.ms/vc14/vc_redist.x64.exe
+          curl -fL --retry 3 -o "$TARGET_DIR/vc_redist.x64.exe" https://aka.ms/vc14/vc_redist.x64.exe
 
           # Download 32-bit Redistributable (for x86 installer)
-          curl -L -o "$TARGET_DIR/vc_redist.x86.exe" https://aka.ms/vc14/vc_redist.x86.exe
+          if [[ "$MIDDLEWARE_RELEASE_VERSION" != *-rc* ]]; then
+            curl -fL --retry 3 -o "$TARGET_DIR/vc_redist.x86.exe" https://aka.ms/vc14/vc_redist.x86.exe
+          fi
 
           # Verify files exist (optional but good for debugging)
           ls -lh "$TARGET_DIR"
 
       - name: "07. Compile 32-bit Inno Setup Installer"
+        # Pilot builds target x64 only: the frozen Python runtime is 64-bit.
+        if: ${{ !contains(github.ref_name, '-') }}
         uses: Minionguyjpro/Inno-Setup-Action@v1.2.7
         with:
           path: "output/installer/resources/installer.iss"
@@ -113,9 +114,22 @@ jobs:
             Remove-Item -Path "private_key.pem" -ErrorAction SilentlyContinue
           }
 
-      - name: "11. Create Release and Upload Assets"
-        uses: softprops/action-gh-release@v1
+      - name: "11. Stage a signed x64 candidate (maintainers only)"
+        if: ${{ contains(github.ref_name, '-') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          gh release create "$env:MIDDLEWARE_RELEASE_VERSION" --verify-tag --draft --prerelease `
+            --title "Homologação $env:MIDDLEWARE_RELEASE_VERSION (x64)" `
+            --notes "Teste isolado em homologação. Instalação manual. Não promover este pacote para produção." `
+            output/velide_install_x64.exe output/manifest.json output/manifest.sig
+
+      - name: "11. Publish stable release"
+        if: ${{ !contains(github.ref_name, '-') }}
+        uses: softprops/action-gh-release@v2
         with:
+          fail_on_unmatched_files: true
           # The release name will be the tag name
           name: "Atualização ${{ github.ref_name }}"
           body: |

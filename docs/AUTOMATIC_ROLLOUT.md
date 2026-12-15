@@ -2,11 +2,35 @@
 
 ## Release configuration
 
-Set the GitHub repository (or inherited organization) Actions variable
-**`MIDDLEWARE_SERVICE_BASE_URL`** to the deployment's complete HTTPS URL ending
-in **`/api/middleware/v1`**. The release workflow forwards it under the same
-environment-variable name. There is no inferred production host, dotenv lookup,
-or fallback to legacy endpoints.
+The release workflow uses separate GitHub Actions variables for each channel:
+
+| Tag | Actions variable | GitHub release |
+| --- | --- | --- |
+| `X.Y.Z-rcN` (e.g. `4.4.0-rc1`) | `MIDDLEWARE_STAGING_SERVICE_BASE_URL` | Draft prerelease, manual x64 install only |
+| `X.Y.Z` (e.g. `4.4.0`) | `MIDDLEWARE_SERVICE_BASE_URL` | Stable, offered by customer updaters |
+
+Set the relevant variable to the complete HTTPS URL ending in
+**`/api/middleware/v1`**. The build receives the selected value as
+`MIDDLEWARE_SERVICE_BASE_URL` and the tag as `MIDDLEWARE_RELEASE_VERSION`.
+There is no fallback between environments. The updater embeds the tag as
+`installer/resources/version.txt` in the installed application. Missing or
+unrecognized versions fail the build. Only tag commits containing this workflow;
+older workflows do not distinguish candidates from stable releases.
+
+For an isolated pilot, verify `GET <base_url>/bootstrap` returns HTTP 200 and
+protocol version 1 with the expected device-login settings. Install manually in
+a clean Windows VM with a test ERP and test merchant. The installer shares the
+stable AppId: running it on an existing store computer can update that installation.
+Use a staging device-flow client, not a web client. Existing-installation discovery
+uses the original issuer. The service can verify it separately and bind the
+installation to an explicitly mapped native account in another tenant.
+A clean installation uses only the native grant. Exercise import, courier mapping,
+departure/completion, cancellation, restart recovery and duplicate prevention.
+
+To promote, **build a new stable tag** with the intended stable variable. Do not
+toggle the prerelease checkbox on a candidate: its embedded URL and version
+would still be the candidate's. Switching the installer URL is not a migration
+of already-provisioned orders, connections or account identities.
 
 `installer/src/cli/setup.py` requires this setting on every invocation and
 generates `output/release-resources/middleware-service.json`:
@@ -30,6 +54,35 @@ The service's public `/bootstrap` supplies native public auth configuration.
 Release assets contain no merchant, connection, installation ID, credentials,
 inventory, or migration package. Loopback HTTP is a runtime test capability, not
 an allowed release setting.
+
+## Existing Farmax installation: future orders only
+
+1. Check `/bootstrap` and the device login client. With the app stopped, back up
+   the complete installation and data directory together, including the database,
+   token cache, config and ownership files. Use one middleware instance per source.
+2. Install the matching candidate over the existing installation. Keep the legacy
+   session available. Authenticated discovery is disabled by default until the
+   operator enables this specific installation with `--future-only`, an empty
+   native Farmax connection, its merchant and an explicit account mapping for
+   different issuers. No customer file edits are needed.
+3. In **Configuração / atualização do novo Velide**, confirm the new-orders-only
+   message, choose **Entrar no novo Velide** with the mapped account, then
+   **Concluir atualização**. A short writer pause protects the snapshot. The
+   service receives bindings and fingerprints without historical order payloads,
+   courier mappings or events. It returns a ready package without a transfer
+   manifest. Local publication creates a fresh native journal and token cache.
+4. **Novos pedidos: legado** remains selected. Use **Abrir conexão: novo Velide**
+   to confirm login and map couriers. Let pending legacy intake drain before
+   switching. The boundary is first durable observation of an ERP reference,
+   not its creation timestamp. Select **Novos pedidos: novo Velide** when ready.
+5. To switch back choose **Novos pedidos: legado**. The selection persists
+   through restart. Both connections continue processing their own work, including
+   real ERP effects. Keep native available for native-owned orders. Restoring
+   a pre-pilot backup or downgrading would lose newer ownership decisions.
+
+`FUTURE_ONLY` is distinct from full migration (`ENABLED`). Old clients reject
+the new state. Verification and package application reject mode changes. CDS
+and full history transfer continue to use the normal migration path below.
 
 ## Fresh installation interface
 
@@ -188,6 +241,7 @@ New-Item -ItemType Directory -Force $env:TEMP | Out-Null
 $python = 'C:\Users\Breno\Dev\velide-middleware\.venv38\Scripts\python.exe'
 # Supply the actual release setting explicitly; do not copy the .invalid resource.
 $env:MIDDLEWARE_SERVICE_BASE_URL = '<deployment HTTPS URL>/api/middleware/v1'
+$env:MIDDLEWARE_RELEASE_VERSION = '4.4.0-rc1'
 & $python -m pytest tests/unit/test_rollout_packaging.py `
   tests/integration/test_upgrade_installer_resources.py `
   --basetemp D:\velide-middleware-lab\packaging-pytest

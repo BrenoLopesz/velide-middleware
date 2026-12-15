@@ -33,6 +33,7 @@ class Graph:
 
 class Server:
     allow_loopback = False
+    future_only = False
 
     def __init__(self, config, database, adopted):
         self.config, self.database, self.adopted = config, database, adopted
@@ -46,22 +47,27 @@ class Server:
 
     def discover(self, token, installation, source, identity):
         self.calls.append(("discover", token))
-        return dict(installation_id=installation, state="ENABLED", target=self.target, retry_after_seconds=30)
+        return dict(installation_id=installation, state="FUTURE_ONLY" if self.future_only else "ENABLED",
+                    target=self.target, retry_after_seconds=30)
 
     def verify(self, token, installation, merchant, connection):
         self.calls.append(("verify", token))
-        return dict(authorized=True, target=self.target)
+        return dict(authorized=True, target=self.target, future_only=self.future_only)
 
     def submit_inventory(self, token, installation, attempt, inventory_json, pause_seconds):
         self.inventory = json.loads(inventory_json)
         self.inventory_hash = sha256_text(inventory_json)
         self.attempt, self.installation = attempt, installation
         self.package_doc = package_for(self.config, self.database, self.adopted)
+        if self.future_only:
+            del self.package_doc["manifest"]
+            self.package_doc.update(future_only=True, authority={
+                "kind": "future-only", "attempt_id": attempt, "inventory_sha256": self.inventory_hash})
         self.package_doc["configuration"] = deepcopy(self.target)
         self.package_doc["inventory_state_sha256"] = self.inventory["state_sha256"]
         self.package_json = json.dumps(self.package_doc, ensure_ascii=False, indent=2)
         self.package_hash = sha256_text(self.package_json)
-        return self.status(token, installation, attempt, "WAITING")
+        return self.status(token, installation, attempt, "READY" if self.future_only else "WAITING")
 
     def status(self, token, installation, attempt, state="READY"):
         return dict(attempt_id=attempt, state=state, inventory_sha256=self.inventory_hash,
@@ -119,6 +125,66 @@ def test_full_real_inventory_consumer_and_native_token_survive(rollout):
     assert read_token_from_file(result.settings.for_backend("native").token_path)["access_token"] == bundle["access_token"]
     assert not coordinator.prepared_path.exists()
     assert recover_local_rollout(coordinator.config_path, coordinator.bundle_dir)["state"] == "APPLIED"
+
+
+def test_farmax_pilot_retains_legacy_and_switches_only_new_receipts_across_restart(rollout):
+    from backend_profiles import prepare_profile_state, select_backend
+    coordinator, server, graph, bundle, legacy = rollout
+    path, root = coordinator.config_path, coordinator.bundle_dir
+    server.future_only = server.fail_ack = True
+    coordinator.discover()
+    coordinator.prepare(bundle)
+    assert coordinator.begin()["state"] == "READY"
+    assert server.inventory["future_only"] is True
+    assert not server.inventory["orders"] and not server.inventory["couriers"]
+    assert "old-delivery" not in json.dumps(server.inventory)
+    result = coordinator.poll()
+    assert result.native_applied and not graph.resumed
+    assert coordinator.state["state"] == "ACK_PENDING"
+    assert result.settings.active_backend == "legacy"
+    assert rows(legacy, "SELECT internal_id,external_id FROM SyncOrders") == [("123", "old-delivery")]
+    assert rows(legacy, "SELECT velide_id FROM DeliverymenMapping") == [("old-courier",)]
+    registry, profiles = prepare_profile_state(result.settings, root)
+    native = profiles["native"]
+    assert read_token_from_file(native.token_path)["access_token"] == bundle["access_token"]
+    assert profiles["legacy"].auth.domain != native.auth.domain
+    for table in ("SyncOrders", "DeliveryMapping", "DeliverymenMapping", "SyncEffects"):
+        assert rows(native.sqlite_path, "SELECT * FROM " + table) == []
+    assert registry.selected() == registry.owner("123") == "legacy"
+    select_backend(path, root, "native")
+    assert registry.intake("123", {}) == "legacy"
+    assert registry.intake("124", {}) == "native"
+    first_restart = upgrade_installation(path, root)
+    assert first_restart.settings.active_backend == "native"
+    select_backend(path, root, "legacy")
+    second_restart = upgrade_installation(path, root)
+    registry, _ = prepare_profile_state(second_restart.settings, root)
+    assert registry.intake("124", {}) == "native"
+    assert registry.intake("125", {}) == "legacy"
+    assert registry.owner("123") == "legacy"
+    server.fail_ack = False
+    retry = RolloutCoordinator(path, root, server, "legacy-access", Graph())
+    assert retry.acknowledge()["state"] == "APPLIED"
+    assert registry.selected() == "legacy"
+
+
+def test_pilot_rejects_mode_drift_before_pause_and_manifest_before_commit(rollout):
+    coordinator, server, graph, bundle, _ = rollout
+    raw = coordinator.config_path.read_bytes()
+    server.future_only = True
+    with pytest.raises(MiddlewareError, match="changed"):
+        coordinator.begin()
+    assert not graph.paused
+    coordinator.discover()
+    coordinator.prepare(bundle)
+    coordinator.begin()
+    server.package_doc["manifest"] = {"deliveries": [{"internal_id": "123"}]}
+    server.package_json = json.dumps(server.package_doc)
+    server.package_hash = sha256_text(server.package_json)
+    with pytest.raises(MiddlewareError, match="transfer manifest"):
+        coordinator.poll()
+    assert graph.resumed == 1
+    assert coordinator.config_path.read_bytes() == raw
 
 
 @pytest.mark.parametrize("field", ["attempt_id", "installation_id", "inventory_sha256", "package_sha256", "package_json"])

@@ -95,6 +95,13 @@ class RolloutController(QObject):
             provider = lambda: legacy.services.auth._bundle_access_token if legacy else None
             self.coordinator = RolloutCoordinator(config_path, bundle_dir, self.transport, provider,
                                                  GraphQuiescence(runtime.runtimes), notify=self.show_state)
+            state = self.coordinator.state
+            if state["state"] in {"AWAITING_LOGIN", "PREPARED"}:
+                # A restarted controller owns no live device-flow worker.
+                self.show_state(dict(state, state="AWAITING_LOGIN"))
+                self.login.setEnabled(True)
+            elif state["state"] in {"APPLIED", "ACK_PENDING"}:
+                self.show_state(state)
             if hasattr(getattr(self.coordinator.graph, "resumed", None), "connect"):
                 self.coordinator.graph.resumed.connect(self._resumed)
         except (ValueError, OSError) as error:
@@ -217,6 +224,15 @@ class RolloutController(QObject):
             "APPLIED": "Nova conexão ativa.",
             "INVALIDATED": "Tentativa encerrada. A conexão legada pode continuar; verifique novamente para uma nova tentativa.",
         }
+        if state.get("future_only"):
+            labels.update(
+                AWAITING_LOGIN="Teste somente com novos pedidos. Os pedidos existentes continuam no legado. Entre no novo Velide.",
+                PREPARED="Ao concluir, a conexão será adicionada sem transferir pedidos. O legado continuará selecionado. "
+                         "Configure os entregadores antes de escolher “Novos pedidos: novo Velide” no menu.",
+                ACK_PENDING="Conexão adicionada sem transferir pedidos. A confirmação será reenviada automaticamente.",
+                APPLIED="Conexão adicionada. Use “Abrir conexão: novo Velide” para configurar os entregadores "
+                        "e “Novos pedidos” para escolher a conexão. Os pedidos anteriores mantêm sua conexão.",
+            )
         self.message.setText(labels.get(state["state"], state["state"]))
 
     def start_login(self):

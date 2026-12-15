@@ -88,7 +88,7 @@ def inventory_state_fingerprint(conn):
     return hashlib.sha256(json.dumps(state, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def export_upgrade_inventory(config_path, bundle_dir=None):
+def export_upgrade_inventory(config_path, bundle_dir=None, *, future_only=False):
     from config import Settings
 
     config_path = Path(config_path).resolve()
@@ -114,6 +114,23 @@ def export_upgrade_inventory(config_path, bundle_dir=None):
         try:
             conn.execute("BEGIN")
             bound = conn.execute("SELECT source_timezone,farmax_branch FROM SyncScope WHERE id=1").fetchone()
+            if future_only:
+                if settings.target_system.value != "Farmax" or settings.backend_profiles:
+                    raise ValueError("Future-only setup requires a single legacy Farmax profile")
+                if conn.execute("SELECT 1 FROM SyncEffects WHERE state='PENDING' LIMIT 1").fetchone():
+                    raise ValueError("Aguardando confirmação das alterações pendentes no ERP")
+                # Keep the frozen state fingerprint, not legacy customers, courier
+                # mappings, order payloads or event evidence, on the staging server.
+                binding = installation_binding(config_path, database)
+                if config_path.read_bytes() != raw:
+                    raise ValueError("Configuration changed during inventory export")
+                return {
+                    "version": 1, "kind": "velide-upgrade-inventory", "future_only": True,
+                    "exported_at": datetime.now(timezone.utc).isoformat(),
+                    "binding": binding, "state_sha256": inventory_state_fingerprint(conn),
+                    "source": {"target_system": "Farmax", "timezone": bound[0], "farmax_branch": bound[1]},
+                    "orders": [], "couriers": [], "cds_files": [], "pending_effects": [],
+                }
             password = settings.farmax.password if settings.farmax else None
             mappings = {row["internal_delivery_id"]: row for row in _rows(conn, "SELECT * FROM DeliveryMapping")}
             orders = []

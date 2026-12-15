@@ -134,6 +134,10 @@ def make_frozen(root, monkeypatch, updater=False):
     for name in assets:
         path = root / "resources" / name
         path.parent.mkdir(parents=True, exist_ok=True)
+        if name == "version.txt":
+            monkeypatch.setenv("MIDDLEWARE_RELEASE_VERSION", "4.4.0-rc1")
+            path.write_text(release.release_version() + "\n", encoding="utf-8")
+            continue
         source = (INSTALLER if updater else ROOT / "resources") / name
         path.write_bytes(source.read_bytes())
     (root / "main.exe").write_bytes(b"compile fixture")
@@ -217,12 +221,34 @@ def test_installer_captures_freshness_before_copy_and_guards_manual_repairs():
     assert 'Source: "..\\*";' not in files
 
 
+@pytest.mark.parametrize("tag", ["", "4.4", "test", "4.4.0-preview", "4.4.0-rc0"])
+def test_release_rejects_unrecognized_tags(monkeypatch, tag):
+    monkeypatch.setenv("MIDDLEWARE_RELEASE_VERSION", tag)
+    with pytest.raises(ValueError, match="MIDDLEWARE_RELEASE_VERSION"):
+        release.release_version()
+
+
+def test_updater_rejects_missing_or_stale_version(tmp_path, monkeypatch):
+    make_frozen(tmp_path, monkeypatch, updater=True)
+    release.check_frozen_resources(tmp_path, updater=True)
+    monkeypatch.setenv("MIDDLEWARE_RELEASE_VERSION", "4.4.0")
+    with pytest.raises(ValueError, match="version"):
+        release.check_frozen_resources(tmp_path, updater=True)
+    (tmp_path / "resources/version.txt").unlink()
+    with pytest.raises(ValueError, match="allowlist"):
+        release.check_frozen_resources(tmp_path, updater=True)
+
+
 def test_workflow_requires_release_variable_and_checks_before_compile():
     workflow = (ROOT / ".github" / "workflows" / "create-release.yml").read_text()
-    assert (
-        "MIDDLEWARE_SERVICE_BASE_URL: ${{ vars.MIDDLEWARE_SERVICE_BASE_URL }}"
-        in workflow
-    )
+    assert "vars[contains(github.ref_name, '-') && 'MIDDLEWARE_STAGING_SERVICE_BASE_URL' || 'MIDDLEWARE_SERVICE_BASE_URL']" in workflow
+    steps = yaml.safe_load(workflow)["jobs"]["build-and-release"]["steps"]
+    candidate = next(step for step in steps if "gh release create" in step.get("run", ""))
+    stable = next(step for step in steps if "action-gh-release" in step.get("uses", ""))
+    assert candidate["if"] == "${{ contains(github.ref_name, '-') }}"
+    assert "--draft --prerelease" in candidate["run"]
+    assert stable["if"] == "${{ !contains(github.ref_name, '-') }}"
+    assert "MIDDLEWARE_RELEASE_VERSION: ${{ github.ref_name }}" in workflow
     assert workflow.index("release_resources.py generate") < workflow.index(
         "setup.py build"
     )
