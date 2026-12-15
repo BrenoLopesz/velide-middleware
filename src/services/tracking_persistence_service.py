@@ -107,8 +107,6 @@ class TrackingPersistenceService(QObject):
             self._all_statuses.clear()
             self._archived_ids.clear()
             self._id_map.clear()
-        count_active = 0
-        # count_archived = 0
         ownership = self.journal.journal.__dict__.get("ownership") if self.journal else None
         owned = ownership.registry.owned_ids(ownership.name) if ownership else None
 
@@ -130,23 +128,17 @@ class TrackingPersistenceService(QObject):
                 # ACTIVE: Goes to Cache (UI + Polling)
                 self._status_cache[norm_id] = status
                 self._id_map[norm_id] = external_id
-                count_active += 1
             else:
                 # TERMINAL: Goes to Archive (Blocklist only)
                 self._archived_ids.add(norm_id)
                 # We also map external ID just in case we need to reference it later
                 # (Optional, depending on if you need to delete archived items)
                 self._id_map[norm_id] = external_id
-                # count_archived += 1
 
-        self.logger.info(
-            f"Entregas recuperadas. {count_active} entregas carregadas na memória."
-        )
         if self.journal and not self.recovery_store:
             self.journal.submit("restore", success=self._on_journal_loaded)
         else:
-            self._ready = True
-            self.hydrated.emit()
+            self._finish_hydration()
 
     def reload_committed(self):
         """Explicitly reactivate existing mappings only from committed final state."""
@@ -169,15 +161,30 @@ class TrackingPersistenceService(QObject):
     def _on_journal_loaded(self, rows):
         for row in rows:
             key = self._normalize_id(row["internal_id"])
-            if row["submission"] == "TERMINAL" or row["cancellation"] == "ACKNOWLEDGED":
+            # 4.3.1 stopped tracking AUSENTE/FALHA. Importing their IDs into
+            # SyncOrders (including on an earlier RC2 run) is not a new sale.
+            # Keep the mapping for deduplication without asserting a remote
+            # outcome or suppressing live journal work.
+            dormant = (
+                self._all_statuses.get(key) in (DeliveryStatus.MISSING, DeliveryStatus.FAILED)
+                and row["scope"].split("|")[1:] == ["Farmax"]
+                and row["submission"] == "IMPORTED" and row["payload"] is None
+                and row["cancellation"] == "NONE" and not row["effect_authority"]
+                and not row["source_review"] and not row["last_error"]
+            )
+            if dormant or row["submission"] == "TERMINAL" or row["cancellation"] == "ACKNOWLEDGED":
                 self._archived_ids.add(key)
                 self._status_cache.pop(key, None)
             else:
                 self._status_cache.setdefault(key, DeliveryStatus.PENDING)
             if row["external_id"]:
                 self._id_map[key] = row["external_id"]
-        self._ready = True
         self._cleanup_service.start_routine()
+        self._finish_hydration()
+
+    def _finish_hydration(self):
+        self.logger.info("Entregas recuperadas. %s entregas carregadas na memória.", len(self._status_cache))
+        self._ready = True
         self.hydrated.emit()
 
     def pause_for_rollout(self):

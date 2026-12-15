@@ -207,6 +207,8 @@ class ReconciliationService(QObject):
 
         # 1. Get the "Source of Truth" from the Tracking Service
         local_active_items = self.tracking_service.get_active_cache_snapshot()
+        missing_count = 0
+        missing_sample = []
 
         for internal_id, velide_id, local_status in local_active_items:
             # --- CHECK 1: COOLDOWN ---
@@ -216,14 +218,11 @@ class ReconciliationService(QObject):
             if last_ws and (current_time - last_ws < cooldown):
                 continue
 
-            # --- CHECK 2: ZOMBIE ---
+            # An incomplete board is not proof of delivery or cancellation.
             if velide_id not in snapshot_map:
-                # Still just logging, as per strategy
-                self.logger.warning(
-                    f"Entrega {velide_id} ausente da lista ativa. "
-                    "Sincronização pendente de confirmação do estado remoto."
-                )
-                # Emit signal to update UI
+                missing_count += 1
+                if len(missing_sample) < 3:
+                    missing_sample.append(str(velide_id))
                 self.delivery_missing.emit(internal_id)
                 updates_count += 1
                 continue
@@ -261,6 +260,11 @@ class ReconciliationService(QObject):
 
                 updates_count += 1
 
+        if missing_count:
+            self.logger.warning(
+                "Entregas ausentes da lista ativa: %d (%s%s). Aguardando confirmação do Velide.",
+                missing_count, ", ".join(missing_sample), "…" if missing_count > len(missing_sample) else "",
+            )
         self._cleanup_cooldowns(current_time)
         self.logger.debug(f"Ciclo finalizado. {updates_count} correções aplicadas.")
         self.sync_finished.emit(updates_count)

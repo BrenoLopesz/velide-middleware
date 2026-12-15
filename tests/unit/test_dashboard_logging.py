@@ -158,6 +158,28 @@ def test_actual_log_table_accepts_qhandler_signal_from_background_thread(qtbot, 
     handler.close()
 
 
+def test_dashboard_batches_warning_bursts_and_keeps_latest_rows(qtbot, monkeypatch):
+    from PyQt5.QtGui import QFont
+    from visual.components.log_table import LogTable
+    monkeypatch.setattr("visual.components.log_table.get_fonts", lambda: {"regular_small": QFont()})
+    table = LogTable()
+    qtbot.addWidget(table)
+    table.show()
+    model = table.model()
+    batches = []
+    model.rowsInserted.connect(lambda parent, start, end: batches.append((start, end)))
+    for i in range(2000):
+        table.add_row("12:00", "Aviso", f"Pedido {i}")
+    qtbot.waitUntil(lambda: model.data(model.index(model.rowCount() - 1, 2)) == "Pedido 1999")
+    assert len(batches) == 1
+    assert 0 < model.rowCount() < 2000
+    retained = model.rowCount()
+    table.add_row("12:01", "Erro", "Último erro")
+    qtbot.waitUntil(lambda: model.data(model.index(retained - 1, 2)) == "Último erro")
+    assert model.rowCount() == retained
+    assert model.data(model.index(0, 2)) == f"Pedido {2001 - retained}"
+
+
 def test_translated_signal_is_not_wrapped_again_on_its_way_to_dashboard(configured_logs):
     logger, handler, receiver, folder = configured_logs
     explanation = humanize_error("Source payload conflicts with an already accepted order")
