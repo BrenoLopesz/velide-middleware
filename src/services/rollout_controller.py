@@ -62,6 +62,7 @@ class RolloutController(QObject):
         self._retired_auth = []
         self.dialog = QDialog()
         self.dialog.setWindowTitle("Atualização para o novo Velide")
+        self.dialog.setMinimumWidth(370)
         layout = QVBoxLayout(self.dialog)
         self.message = QLabel("Verificando disponibilidade da nova conexão…")
         self.message.setWordWrap(True)
@@ -213,7 +214,8 @@ class RolloutController(QObject):
 
     def show_state(self, state):
         labels = {
-            "DISABLED": "A conexão legada está ativa. A atualização ainda não foi habilitada.",
+            "DISABLED": "A conexão legada está ativa. A atualização ainda não foi habilitada. "
+                        "O login ficará disponível após a liberação pelo servidor.",
             "AWAITING_LOGIN": "Entre no novo Velide para preparar a atualização. A conexão legada continua funcionando.",
             "PREPARED": "Nova conexão autorizada. Clique em concluir para sincronizar o inventário final.",
             "PAUSING": "Preparando a atualização e aguardando as operações em andamento…",

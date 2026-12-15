@@ -39,6 +39,10 @@ QPushButton#neutral:hover {
 QPushButton::pressed {
     background-color: #1d4ed8;
 }
+QPushButton:disabled, QPushButton:disabled:hover {
+    background-color: #e2e8f0;
+    color: #526175;
+}
 QLabel#error {
     color: #b91c1c;
 }

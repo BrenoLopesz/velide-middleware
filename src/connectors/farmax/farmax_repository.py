@@ -539,11 +539,19 @@ class FarmaxRepository:
 
     def fetch_deliveries_by_id(self, cd_vendas, pending_only=True):
         valid = []
+        since = self._journal.farmax_since if pending_only and self._journal else None
         with self._engine.connect() as conn:
             for sale_id in cd_vendas:
                 try:
                     delivery, sales, context = self._snapshot(conn, sale_id)
                     if pending_only:
+                        # Also fence old SyncSource retries and overlapping log
+                        # pages. Restoration of an existing mapping is separate.
+                        if since and datetime.combine(
+                                min(_day(context["delivery_date"]), _day(context["sale_date"])),
+                                _clock(context["sale_time"])) < since:
+                            self._journal.resolve_source("farmax:" + normalize_farmax_id(sale_id))
+                            continue
                         if delivery["status"] != "S":
                             raise FarmaxEvidenceError("Source delivery is no longer pending")
                         self._ordinary_sale(sales)
@@ -562,12 +570,20 @@ class FarmaxRepository:
                     if not self._journal:
                         raise
                     self._journal.resolve_source("farmax:" + normalize_farmax_id(sale_id), str(error))
-                    self.logger.error("Farmax source %s requires review: %s", sale_id, error)
+                    reason = {
+                        "Sale has no active delivery items; reconcile cancellation":
+                            "Venda sem itens ativos para entrega. Confira o cancelamento no Farmax.",
+                        "Source delivery is no longer pending": "A entrega não está mais pendente no Farmax.",
+                    }.get(str(error), str(error))
+                    self.logger.error("Confira o pedido %s no Farmax: %s", normalize_farmax_id(sale_id), reason)
         return valid
 
     def _read_logs(self, predicate, params):
         if not self.log_available:
             return []
+        if self._journal and self._journal.farmax_since:
+            predicate += " AND LOGDATE >= :intake_start"
+            params["intake_start"] = self._journal.farmax_since
         with self._engine.connect() as conn:
             rows = [_record(row) for row in conn.execute(self._bounded_log_query(predicate), params)]
         valid = []
@@ -600,9 +616,16 @@ class FarmaxRepository:
     def fetch_pending_ids(self, after_id=0):
         prefix = "FIRST 100 " if self._engine.dialect.name.startswith("firebird") else ""
         suffix = "" if prefix else " LIMIT 100"
+        params = {"after_id": after_id}
+        predicate = "STATUS='S' AND CD_VENDA>:after_id"
+        if self._journal and self._journal.farmax_since:
+            predicate += " AND DATA>=:intake_start"
+            params["intake_start"] = self._journal.farmax_since.date()
         with self._engine.connect() as conn:
             self._branch(conn)
-            return [row[0] for row in conn.execute(text("SELECT " + prefix + "DISTINCT CD_VENDA FROM ENTREGAS WHERE STATUS='S' AND CD_VENDA>:after_id ORDER BY CD_VENDA" + suffix), {"after_id": after_id})]
+            query = text("SELECT " + prefix + "DISTINCT CD_VENDA FROM ENTREGAS WHERE "
+                         + predicate + " ORDER BY CD_VENDA" + suffix)
+            return [row[0] for row in conn.execute(query, params)]
 
     def fetch_deliverymen(self):
         with self._engine.connect() as conn:

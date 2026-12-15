@@ -172,7 +172,8 @@ class TrackingPersistenceService(QObject):
                 and row["cancellation"] == "NONE" and not row["effect_authority"]
                 and not row["source_review"] and not row["last_error"]
             )
-            if dormant or row["submission"] == "TERMINAL" or row["cancellation"] == "ACKNOWLEDGED":
+            if (dormant or row.get("historical_hold") or row["submission"] == "TERMINAL"
+                    or row["cancellation"] == "ACKNOWLEDGED"):
                 self._archived_ids.add(key)
                 self._status_cache.pop(key, None)
             else:
