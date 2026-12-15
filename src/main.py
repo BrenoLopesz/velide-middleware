@@ -247,6 +247,8 @@ def build_services(app_config: Settings, upgrade=None, ownership=None) -> Servic
                                  ownership)
     if upgrade:
         journal.cds_baseline_path = upgrade.cds_baseline_path
+        if app_config.target_system == TargetSystem.FARMAX:
+            journal.journal.prepare_farmax_intake()
     deliveries_service = DeliveriesService(
         gateway=velide_gateway,
         api_config=app_config.api,

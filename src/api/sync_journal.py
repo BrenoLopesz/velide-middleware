@@ -4,6 +4,7 @@ import time
 import logging
 import os
 import uuid
+from datetime import datetime, timezone
 from hashlib import sha256
 from threading import RLock, Lock
 from contextlib import contextmanager
@@ -42,14 +43,73 @@ class SyncJournal:
         self.source_timezone = source_timezone
         self.ownership = ownership
         self._effect_lock = _source_lock(path)
+        self.farmax_since = None
+        self._farmax_holds = set()
+
+    def prepare_farmax_intake(self):
+        """Before starting any worker, fence discovery and pre-fix legacy receipts.
+
+        The installed database records adoption in UTC. Use the Farmax local
+        time of that first start, never the time of a subsequent restart: orders
+        received during downtime must remain recoverable.
+        """
+        import pytz
+        zone = pytz.timezone(self.source_timezone)
+        with self._db() as db:
+            row = db._get_conn().execute(
+                "SELECT adopted_at FROM UpgradeInstallation WHERE id=1 AND scope=?", (self.scope,)
+            ).fetchone()
+            if not row or not row[0]:
+                raise ValueError("Não foi possível determinar a data de início da integração Farmax.")
+            adopted = datetime.fromisoformat(row[0]).replace(tzinfo=timezone.utc)
+            self.farmax_since = adopted.astimezone(zone).replace(tzinfo=None)
+        if len(self.scope.split("|")) != 2:
+            return  # Native history is recovered by its authoritative feed.
+
+        # Include a crash between the ownership and journal commits. Never
+        # erase a request, infer that it failed or cancel a remote delivery.
+        self._drain_intake()
+        with self._db() as db:
+            rows = self._rows(db._get_conn(), """SELECT internal_id,payload,external_id,add_attempts
+                FROM SyncOrders WHERE scope=? AND payload IS NOT NULL AND submission<>'TERMINAL'""")
+        linked = attempted = 0
+        for row in rows:
+            payload = json.loads(row["payload"])
+            context = payload.get("source_context") or {}
+            # Original 4.3.1 mappings have no payload. Only examine Farmax
+            # receipts, including RC2/RC3 queue entries that have no mapping.
+            if not context and row["external_id"]:
+                continue
+            try:
+                instant = datetime.fromisoformat(payload["createdAt"].replace("Z", "+00:00"))
+                local = instant.astimezone(zone).replace(tzinfo=None) if instant.tzinfo else instant
+                if local >= self.farmax_since and all(
+                    datetime.fromisoformat(context[field]).date() >= self.farmax_since.date()
+                    for field in ("delivery_date", "sale_date") if context.get(field)
+                ):
+                    continue
+            except (KeyError, TypeError, ValueError, AttributeError):
+                pass  # Unverifiable queued receipt: hold for review.
+            self._farmax_holds.add(row["internal_id"])
+            linked += int(bool(row["external_id"]))
+            attempted += int(not row["external_id"] and bool(row["add_attempts"]))
+        if self._farmax_holds:
+            logging.getLogger(__name__).warning(
+                "Farmax: %d pedidos antigos ou sem data em revisão. %d com vínculo no Velide; "
+                "%d com tentativa sem confirmação. Confira o legado antes de reenviar.",
+                len(self._farmax_holds), linked, attempted,
+            )
 
     def owns(self, internal):
         return self.ownership is None or self.ownership.owns(internal)
 
     def _executable(self, internal):
-        return self.ownership is None or self.ownership.executable(internal)
+        return internal not in self._farmax_holds and (
+            self.ownership is None or self.ownership.executable(internal))
 
     def _owned_rows(self, rows, executable=False):
+        if executable and self._farmax_holds:
+            rows = [row for row in rows if row["internal_id"] not in self._farmax_holds]
         if self.ownership is None:
             return rows
         owned = self.ownership.registry.owned_ids(self.ownership.name, executable)
@@ -143,7 +203,11 @@ class SyncJournal:
                 conn.execute("""INSERT OR IGNORE INTO SyncOrders
                     (scope, internal_id, external_id, submission) VALUES (?, ?, ?, ?)""",
                              (self.scope, internal, external, state))
-            return self._owned_rows(self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=?"))
+            rows = self._owned_rows(self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=?"))
+            for row in rows:
+                if row["internal_id"] in self._farmax_holds:
+                    row["historical_hold"] = True
+            return rows
 
     def accept(self, internal_id, payload, source_file=None):
         conflict = False
