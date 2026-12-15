@@ -58,6 +58,35 @@ def test_t2_both_publication_signals_keep_source_hold_visible(stack,status):
     assert table._data[0].status == DeliveryRowStatus.ERROR
 
 
+def test_native_poll_repeats_error_status_but_not_notifications(stack):
+    journal, service, reconciler, table, _ = stack
+    failed = []
+    service.delivery_failed.connect(lambda *args: failed.append(args))
+    state = dict(externalOrderId="cds-1", found=True, jobId="job", importStatus="FAILED",
+                 deliveryId=None, deliveryStatus=None, deleted=False, cancellation="NONE",
+                 error="Mais de um destino corresponde ao endereço.", code="AMBIGUOUS_ADDRESS")
+    for revision in ("1", "2", "3"):
+        state["revision"] = revision
+        reconciler._publish([state], journal.journal.native_states([state], farmax=False))
+        assert table._data[0].status == DeliveryRowStatus.ERROR
+    assert failed == [("cds-1", state["error"])]
+    service.on_native_state(dict(state, error=None, code=None, importStatus="PROCESSING"))
+    service.on_native_state(state)
+    service.on_native_state(dict(state, jobId="new-job"))
+    assert len(failed) == 3
+
+
+def test_global_and_mapping_only_failures_do_not_emit_phantom_status_updates(stack):
+    _, service, _, _, _ = stack
+    failed, updates = [], []
+    service.delivery_failed.connect(lambda *args: failed.append(args))
+    service.delivery_update.connect(lambda *args: updates.append(args))
+    service._on_delivery_request_failure("", "Sessão expirada")
+    service._on_delivery_request_failure("missing", "Confira o pedido")
+    service.on_reconciliation_misses_delivery("missing")
+    assert len(failed) == 2 and not updates
+
+
 def test_t1_hold_blocks_retry_before_any_worker_is_created(stack,qtbot,monkeypatch):
     journal,service,_,_,_ = stack
     hold(journal)

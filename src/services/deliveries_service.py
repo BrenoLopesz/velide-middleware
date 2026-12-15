@@ -49,6 +49,7 @@ class DeliveriesService(QObject):
         self._target_system = target_system
         self._active_strategy: Optional[IConnectableStrategy] = None
         self._cancellation_intents = set()
+        self._native_notices = {}
         self._listening = False
         self._rollout_paused = False
         self._recovery = None
@@ -290,7 +291,8 @@ class DeliveriesService(QObject):
         self.on_delivery_route_started_in_velide(order, deliveryman_external_id)
 
     def on_reconciliation_misses_delivery(self, internal_id: str):
-        self.delivery_update.emit(internal_id, DeliveryRowStatus.MISSING)
+        if self.get_order(internal_id):
+            self.delivery_update.emit(internal_id, DeliveryRowStatus.MISSING)
 
     def on_reconciliation_route_fact(self, internal_id, courier_id, facts):
         order = self.get_order(internal_id)
@@ -300,13 +302,15 @@ class DeliveriesService(QObject):
 
     def on_native_state(self, state):
         internal_id = state["externalOrderId"]
+        if not (state.get("_sync_review") or state.get("error") or state.get("code") == "UNRESOLVED_HISTORY"):
+            self._native_notices.pop(internal_id, None)
         if state.get("cancellation") == "SUPERSEDED" or (
                 state.get("deliveryId") and not state.get("deleted")
                 and state.get("deliveryStatus") in ("PENDING", "IN_TRANSIT", "COMPLETED")
                 and state.get("cancellation") == "NONE"):
             self._cancellation_intents.discard(internal_id)
         if state.get("_sync_review"):
-            self._on_delivery_request_failure(internal_id,state["_sync_review"].get("message") or "Source review is required")
+            self._native_failure(state, state["_sync_review"].get("message") or "Source review is required")
             return
         if state.get("retainedOutcome") in ("COMPLETED", "CANCELLED"):
             if self.get_order(internal_id):
@@ -328,7 +332,7 @@ class DeliveriesService(QObject):
         if state.get("deliveryStatus") == "CANCELLED" or state["deleted"] or (state["cancellation"] == "ACKNOWLEDGED" and not state.get("deliveryId")):
             self._on_deletion_request_success(internal_id, state.get("deliveryId") or "")
         elif state.get("error") or state.get("code") == "UNRESOLVED_HISTORY":
-            self._on_delivery_request_failure(internal_id, state.get("error") or state["code"])
+            self._native_failure(state, state.get("error") or state["code"])
         elif state.get("deliveryStatus") == "IN_TRANSIT":
             self.delivery_update.emit(internal_id, DeliveryRowStatus.IN_PROGRESS)
         elif state.get("deliveryStatus") == "COMPLETED":
@@ -336,8 +340,20 @@ class DeliveriesService(QObject):
         elif not state.get("deliveryId"):
             self.delivery_update.emit(internal_id, DeliveryRowStatus.PROCESSING)
 
+    def _native_failure(self, state, message):
+        # Reconciliation can return the same rejection at newer snapshot
+        # revisions. Keep projecting the status, but notify once per failure.
+        key = state["externalOrderId"]
+        notice = (state.get("jobId"), state.get("code"), message)
+        if self._native_notices.get(key) != notice:
+            self._native_notices[key] = notice
+            self._on_delivery_request_failure(key, message)
+        elif self.get_order(key):
+            self.delivery_update.emit(key, DeliveryRowStatus.ERROR)
+
     def stop_listening(self):
         self._listening = False
+        self._native_notices.clear()
         if self._journal:
             self._dispatcher.stop()
         if self._active_strategy:
@@ -373,6 +389,7 @@ class DeliveriesService(QObject):
             if not self._dispatcher._current(ticket):
                 return
             log_operation(self.logger, "retry_scheduled", internal_id)
+            self._native_notices.pop(internal_id, None)
             if row["retry_operation"] != "JOB":
                 self._dispatcher._pump()
                 return
@@ -438,7 +455,8 @@ class DeliveriesService(QObject):
             self._on_delivery_request_failure(internal_id,json.loads(row["source_review"]).get("message") or "Source review is required")
             return
         log_operation(self.logger, "cancellation_confirmed", internal_id)
-        self.delivery_update.emit(internal_id, DeliveryRowStatus.CANCELLED)
+        if self.get_order(internal_id):
+            self.delivery_update.emit(internal_id, DeliveryRowStatus.CANCELLED)
         self._repository.remove(internal_id)
         self._acknowledge_cancellation(internal_id)
 
@@ -451,10 +469,9 @@ class DeliveriesService(QObject):
         """Called when Dispatcher encounters an error."""
         log_sync_error(self.logger, error_msg, internal_id)
         self.delivery_failed.emit(internal_id, error_msg)
-        self.delivery_update.emit(internal_id, DeliveryRowStatus.ERROR)
-        # Original code removed it on failure. Depending on 
-        # retry logic, you might want to keep it.
-        # self._repository.remove(internal_id)
+        # Scope/storage errors and mapping-only restorations have no UI row.
+        if internal_id and self.get_order(internal_id):
+            self.delivery_update.emit(internal_id, DeliveryRowStatus.ERROR)
 
     def on_delivery_deleted_in_velide(self, order: Order):
         self.logger.debug("Solicitando strategy para lidar com a entrega deletada.")

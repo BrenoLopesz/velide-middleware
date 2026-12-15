@@ -569,7 +569,8 @@ class FarmaxRepository:
                 except (ValueError, TypeError) as error:
                     if not self._journal:
                         raise
-                    self._journal.resolve_source("farmax:" + normalize_farmax_id(sale_id), str(error))
+                    if pending_only and not self._journal.resolve_source("farmax:" + normalize_farmax_id(sale_id), str(error)):
+                        continue
                     reason = {
                         "Sale has no active delivery items; reconcile cancellation":
                             "Venda sem itens ativos para entrega. Confira o cancelamento no Farmax.",

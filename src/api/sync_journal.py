@@ -70,9 +70,18 @@ class SyncJournal:
         # erase a request, infer that it failed or cancel a remote delivery.
         self._drain_intake()
         with self._db() as db:
+            # RC2 could queue a deletion while polling a mapping already
+            # retired by 4.3.1. Do not resume that mutation on upgrade.
+            dormant = self._rows(db._get_conn(), """SELECT o.internal_id FROM SyncOrders o
+                JOIN DeliveryMapping m ON m.internal_delivery_id=o.internal_id
+                    AND m.external_delivery_id=o.external_id
+                WHERE o.scope=? AND o.payload IS NULL AND o.submission='IMPORTED'
+                AND o.cancellation IN ('REQUESTED','CONFLICT') AND o.effect_authority IS NULL
+                AND m.status IN (?,?)""", (DeliveryStatus.MISSING.value, DeliveryStatus.FAILED.value))
+            self._farmax_holds.update(row["internal_id"] for row in dormant)
             rows = self._rows(db._get_conn(), """SELECT internal_id,payload,external_id,add_attempts
                 FROM SyncOrders WHERE scope=? AND payload IS NOT NULL AND submission<>'TERMINAL'""")
-        linked = attempted = 0
+        linked, attempted = len(dormant), 0
         for row in rows:
             payload = json.loads(row["payload"])
             context = payload.get("source_context") or {}
@@ -873,16 +882,22 @@ class SyncJournal:
                 (time.time()+30, self.scope, internal_id, attempt))
             return result.rowcount == 1
 
-    def observe_source(self, observations, cursor=None):
+    def observe_source(self, observations, cursor=None, reserve_new=False):
+        # The pending scan and the overlapping log window can see the same
+        # sale on every tick. Only source_state may reissue existing receipts.
+        inserted = []
         with self._db() as db:
             conn = db._get_conn()
             for source_id, payload in observations:
-                conn.execute("INSERT OR IGNORE INTO SyncSource(scope,source_id,payload) VALUES(?,?,?)",
-                             (self.scope, source_id, encode(payload)))
+                result = conn.execute("""INSERT OR IGNORE INTO SyncSource(scope,source_id,payload,attempts,retry_at)
+                    VALUES(?,?,?,?,?)""", (self.scope, source_id, encode(payload),
+                                           int(reserve_new), time.time()+30 if reserve_new else 0))
+                if result.rowcount:
+                    inserted.append((source_id, payload))
             if cursor is not None:
                 conn.execute("""INSERT INTO SyncCheckpoints(scope,cursor) VALUES(?,?)
                     ON CONFLICT(scope) DO UPDATE SET cursor=MAX(cursor,excluded.cursor)""", (self.scope, cursor))
-        return observations
+        return inserted if reserve_new else observations
 
     def source_state(self):
         with self._db() as db:
@@ -903,14 +918,19 @@ class SyncJournal:
             # Reserve a bounded retry turn, even if a worker crashes or the ERP
             # returns no detail rows. An unresolved prefix cannot starve later IDs.
             for row in pending:
+                delay = min(900, 30 * 2 ** min(row["attempts"], 5))
                 conn.execute("UPDATE SyncSource SET attempts=attempts+1,retry_at=?,last_error=COALESCE(last_error,?) WHERE scope=? AND source_id=?",
-                             (time.time()+30, "Source detail has not been resolved", self.scope, row["source_id"]))
+                             (time.time()+delay, "Os detalhes do pedido ainda não foram confirmados.", self.scope, row["source_id"]))
             return {"cursor": checkpoint[0] if checkpoint else None, "pending": pending}
 
     def resolve_source(self, source_id, error=None):
         with self._db() as db:
-            db._get_conn().execute("UPDATE SyncSource SET resolved=?,last_error=? WHERE scope=? AND source_id=?",
-                                  (0 if error else 1, error, self.scope, source_id))
+            conn = db._get_conn()
+            previous = conn.execute("SELECT last_error FROM SyncSource WHERE scope=? AND source_id=?",
+                                    (self.scope, source_id)).fetchone()
+            conn.execute("UPDATE SyncSource SET resolved=?,last_error=? WHERE scope=? AND source_id=?",
+                         (0 if error else 1, error, self.scope, source_id))
+            return not previous or previous[0] != error
 
     def enqueue_effect(self, internal_id, key, operation, payload, remote_state=None):
         if not self._executable(internal_id):
