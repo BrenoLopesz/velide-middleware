@@ -248,14 +248,21 @@ def _native_cutover(config_path, raw, document, database, package, result, befor
             conn.close()
     if result.settings.api.native:
         raise ValueError("Native-to-native scope changes need a separate migration")
-    manifest = package["manifest"]
-    # The package may NOT smuggle baseline declarations bypassing the byte-bound inventory.
-    if manifest.get("processed_cds_files"):
+    pilot = package.get("future_only") is True
+    if pilot:
+        if (before_commit is None or result.settings.target_system.value != "Farmax"
+                or result.settings.backend_profiles or set(package) != {
+                    "version", "authority", "binding", "inventory_state_sha256", "configuration", "future_only"}):
+            raise ValueError("Future-only setup requires a live Farmax rollout without a transfer manifest")
+    elif package["manifest"].get("processed_cds_files"):
         raise ValueError("Automatic packages must resolve inventoried CDS files by sha256")
     staged = _new_path(database.parent, database.stem + ".native-" + identity[:12] + "-", ".db")
     try:
-        _copy_database(database, staged)
-        _publish_native_copy(config_path, raw, document, package, result, identity, staged, before_commit)
+        if pilot:
+            _prepare_pilot(config_path, raw, document, package, result, identity, staged, before_commit)
+        else:
+            _copy_database(database, staged)
+            _publish_native_copy(config_path, raw, document, package, result, identity, staged, before_commit)
     except BaseException:
         # Ordinary rejected packages should not accumulate full database copies
         # on every launch. If publication might have happened, keep the copy.
@@ -264,6 +271,37 @@ def _native_cutover(config_path, raw, document, database, package, result, befor
                 path.unlink()
             result.backups = [path for path in result.backups if Path(path).exists()]
         raise
+
+
+def _prepare_pilot(config_path, raw, document, package, result, identity, staged, before_commit):
+    """Build an empty native journal. The original DB and every owner stay legacy."""
+    from config import Settings, native_upgrade_document
+    proposed = native_upgrade_document(document, package["configuration"], staged)
+    proposed["installation_id"] = result.installation_id
+    native = Settings.model_validate(proposed)
+    if configured_source_identity(native) != configured_source_identity(result.settings):
+        raise ValueError("Pilot cannot change the source")
+    legacy = _connect(result.database_path, readonly=True)
+    try:
+        zone, branch = legacy.execute("SELECT source_timezone,farmax_branch FROM SyncScope WHERE id=1").fetchone()
+        if zone and zone != configured_source_timezone(native):
+            raise ValueError("Pilot cannot reinterpret source timestamps")
+        if legacy.execute("SELECT 1 FROM SyncEffects WHERE state='PENDING' LIMIT 1").fetchone():
+            raise ValueError("Pending ERP effects must finish before pilot activation")
+    finally:
+        legacy.close()
+    # No copied mappings, historical events, queued imports or legacy receipts.
+    fresh = UpgradeResult(native, str(staged), result.installation_id)
+    _adopt(staged, native, fresh)
+    for backup in fresh.backups:  # _adopt backed up only the empty mkstemp file.
+        Path(backup).unlink()
+    conn = _connect(staged)
+    try:
+        conn.execute("UPDATE SyncScope SET farmax_branch=? WHERE id=1", (branch,))
+        conn.commit()
+    finally:
+        conn.close()
+    _publish_profiles(config_path, raw, document, package, result, identity, staged, before_commit, proposed)
 
 
 def _publish_native_copy(config_path, raw, document, package, result, identity, staged, before_commit=None):
@@ -329,6 +367,16 @@ def _publish_native_copy(config_path, raw, document, package, result, identity, 
         # The first live Farmax branch observation may happen after installer cutover.
         conn.execute("UPDATE UpgradeInstallation SET scope=? WHERE id=1", (manifest["new_scope"],))
         conn.execute("UPDATE SyncScope SET source_timezone=? WHERE id=1", (configured_source_timezone(new_settings),))
+        conn.commit()
+    finally:
+        conn.close()
+    _publish_profiles(config_path, raw, document, package, result, identity, staged, before_commit, proposed)
+
+
+def _publish_profiles(config_path, raw, document, package, result, identity, staged, before_commit, proposed):
+    from config import Settings
+    conn = _connect(staged)
+    try:
         conn.execute("CREATE TABLE IF NOT EXISTS UpgradePackages(identity TEXT PRIMARY KEY, authority TEXT NOT NULL, applied_at TEXT DEFAULT CURRENT_TIMESTAMP)")
         conn.execute("INSERT INTO UpgradePackages(identity,authority) VALUES(?,?)", (identity, json.dumps(package["authority"])))
         conn.commit()
@@ -340,6 +388,10 @@ def _publish_native_copy(config_path, raw, document, package, result, identity, 
     from backend_profiles import add_provisioned_profiles, configurations
     from api.backend_ownership import BackendOwnership
     proposed = add_provisioned_profiles(document, proposed, result.bundle_dir, staged)
+    if package.get("future_only") is True:
+        # Give the operator time to configure couriers and check the connection.
+        proposed.update(proposed["backend_profiles"]["legacy"])
+        proposed["active_backend"] = "legacy"
     ownership_path = Path(str(staged) + ".ownership.db")
     _copy_database(result.ownership_path, ownership_path)
     registry = BackendOwnership(ownership_path, configured_source_identity(result.settings))
@@ -351,8 +403,9 @@ def _publish_native_copy(config_path, raw, document, package, result, identity, 
         registry.register(name, configured_scope(profile), profile.sqlite_path)
     # The package is the explicit authority for an EXISTING-order transfer.
     # Later backend selection never repeats this transfer.
-    registry.transfer([entry["internal_id"] for entry in manifest["deliveries"]], "legacy", "native")
-    registry.select("native")
+    if package.get("future_only") is not True:
+        registry.transfer([entry["internal_id"] for entry in package["manifest"]["deliveries"]], "legacy", "native")
+    registry.select(new_settings.active_backend)
     # All supporting files must exist before publishing the native config.
     _cds_observation_options(UpgradeResult(new_settings, str(staged), result.installation_id))
     # Ensure the complete old configuration remains available, including unknown keys.
@@ -380,7 +433,7 @@ def _publish_native_copy(config_path, raw, document, package, result, identity, 
         if candidate.exists():
             candidate.unlink()
     result.settings = new_settings
-    result.database_path = str(staged)
+    result.database_path = new_settings.sqlite_path
     result.native_applied = True
     result.ownership_path = str(ownership_path)
     result.token_path = new_settings.token_path

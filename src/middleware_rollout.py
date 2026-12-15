@@ -168,9 +168,11 @@ class RolloutCoordinator:
         result = self.transport.discover(self._bootstrap(), binding["installation_id"],
                                          settings.target_system.value, binding["source_identity"])
         target = result.get("target")
-        if result["state"] == "ENABLED" and target is None:
+        enabled = result["state"] in ("ENABLED", "FUTURE_ONLY")
+        if enabled and target is None:
             raise MiddlewareError("INVALID_TARGET", "Enabled rollout has no target")
-        self._save("AWAITING_LOGIN" if result["state"] == "ENABLED" else result["state"],
+        self._save("AWAITING_LOGIN" if enabled else result["state"],
+                   future_only=result["state"] == "FUTURE_ONLY",
                    installation_id=binding["installation_id"], target=target,
                    retry_after_seconds=result.get("retry_after_seconds", 30))
         return result
@@ -179,7 +181,8 @@ class RolloutCoordinator:
         native = self.state["target"]["api"]["native"]
         result = self.transport.verify(token, self.state["installation_id"],
                                        native["merchant_id"], native["connection_id"])
-        if result["target"] != self.state["target"]:
+        if (result["target"] != self.state["target"] or
+                result.get("future_only", False) is not self.state.get("future_only", False)):
             raise MiddlewareError("TARGET_CHANGED", "Native target changed; discover and authenticate again")
 
     def prepare(self, bundle):
@@ -244,7 +247,8 @@ class RolloutCoordinator:
             self._locks.enter_context(FileLock(str(self.config_path) + ".rollout.lock", timeout=0))
             self._locks.enter_context(FileLock(str(self.config_path) + ".upgrade.lock", timeout=0, is_singleton=True))
             from upgrade_inventory import export_upgrade_inventory
-            inventory = export_upgrade_inventory(self.config_path, self.bundle_dir)
+            inventory = export_upgrade_inventory(self.config_path, self.bundle_dir,
+                                                 future_only=self.state.get("future_only", False))
             if inventory["pending_effects"]:
                 raise MiddlewareError("ERP_EFFECTS_PENDING", "Aguardando confirmação das alterações pendentes no ERP", True)
             if inventory["binding"]["installation_id"] != self.state["installation_id"]:
@@ -308,6 +312,12 @@ class RolloutCoordinator:
             if sha256_text(text) != envelope["package_sha256"]:
                 raise MiddlewareError("PACKAGE_DIGEST", "Package UTF-8 digest does not match")
             package = json.loads(text)
+            if package.get("future_only", False) is not self.state.get("future_only", False):
+                raise MiddlewareError("PACKAGE_BINDING", "Rollout mode changed during activation")
+            if self.state.get("future_only") and package.get("authority") != {
+                    "kind": "future-only", "attempt_id": self.state["attempt_id"],
+                    "inventory_sha256": self.state["inventory_sha256"]}:
+                raise MiddlewareError("PACKAGE_BINDING", "Pilot package belongs to another attempt")
             if (package.get("binding") != self.state["inventory_binding"] or
                     package.get("inventory_state_sha256") != self.state["inventory_state_sha256"]):
                 raise MiddlewareError("PACKAGE_BINDING", "Package does not match the final installed state")

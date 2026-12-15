@@ -22,8 +22,9 @@ protocol version 1 with the expected device-login settings. Install manually in
 a clean Windows VM with a test ERP and test merchant. The installer shares the
 stable AppId: running it on an existing store computer can update that installation.
 Use a staging device-flow client, not a web client. Existing-installation discovery
-requires the original issuer namespace; a clean installation can use the staging
-tenant without presenting a production token. Exercise import, courier mapping,
+uses the original issuer. The service can verify it separately and bind the
+installation to an explicitly mapped native account in another tenant.
+A clean installation uses only the native grant. Exercise import, courier mapping,
 departure/completion, cancellation, restart recovery and duplicate prevention.
 
 To promote, **build a new stable tag** with the intended stable variable. Do not
@@ -53,6 +54,35 @@ The service's public `/bootstrap` supplies native public auth configuration.
 Release assets contain no merchant, connection, installation ID, credentials,
 inventory, or migration package. Loopback HTTP is a runtime test capability, not
 an allowed release setting.
+
+## Existing Farmax installation: future orders only
+
+1. Check `/bootstrap` and the device login client. With the app stopped, back up
+   the complete installation and data directory together, including the database,
+   token cache, config and ownership files. Use one middleware instance per source.
+2. Install the matching candidate over the existing installation. Keep the legacy
+   session available. Authenticated discovery is disabled by default until the
+   operator enables this specific installation with `--future-only`, an empty
+   native Farmax connection, its merchant and an explicit account mapping for
+   different issuers. No customer file edits are needed.
+3. In **Configuração / atualização do novo Velide**, confirm the new-orders-only
+   message, choose **Entrar no novo Velide** with the mapped account, then
+   **Concluir atualização**. A short writer pause protects the snapshot. The
+   service receives bindings and fingerprints without historical order payloads,
+   courier mappings or events. It returns a ready package without a transfer
+   manifest. Local publication creates a fresh native journal and token cache.
+4. **Novos pedidos: legado** remains selected. Use **Abrir conexão: novo Velide**
+   to confirm login and map couriers. Let pending legacy intake drain before
+   switching. The boundary is first durable observation of an ERP reference,
+   not its creation timestamp. Select **Novos pedidos: novo Velide** when ready.
+5. To switch back choose **Novos pedidos: legado**. The selection persists
+   through restart. Both connections continue processing their own work, including
+   real ERP effects. Keep native available for native-owned orders. Restoring
+   a pre-pilot backup or downgrading would lose newer ownership decisions.
+
+`FUTURE_ONLY` is distinct from full migration (`ENABLED`). Old clients reject
+the new state. Verification and package application reject mode changes. CDS
+and full history transfer continue to use the normal migration path below.
 
 ## Fresh installation interface
 

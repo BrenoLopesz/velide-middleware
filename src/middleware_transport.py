@@ -245,7 +245,7 @@ class MiddlewareTransport:
     def discover(self, bootstrap_token, installation_id, source, source_identity):
         result = self.request("POST", "/rollouts/discover", bootstrap_token,
                               dict(installation_id=uuid_text(installation_id), source=source, source_identity=source_identity))
-        if result.get("installation_id") != installation_id or result.get("state") not in ("DISABLED", "ENABLED", "APPLIED"):
+        if result.get("installation_id") != installation_id or result.get("state") not in ("DISABLED", "ENABLED", "FUTURE_ONLY", "APPLIED"):
             raise MiddlewareError("INVALID_RESPONSE", "Invalid rollout discovery response")
         if result.get("target") is not None:
             validate_target(result["target"], self.allow_loopback)

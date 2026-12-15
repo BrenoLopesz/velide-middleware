@@ -42,6 +42,19 @@ def controllers(qtbot, monkeypatch):
         controller.shutdown()
 
 
+def test_restarted_pilot_requires_login_before_finish_and_explains_intake(rollout, controllers):
+    coordinator, server, _, bundle, _ = rollout
+    server.future_only = True
+    coordinator.discover()
+    coordinator.prepare(bundle)
+    controller, _, _ = controllers(coordinator, server, "legacy", "legacy-access")
+    assert controller.login.isEnabled() and not controller.finish.isEnabled()
+    assert "pedidos existentes continuam no legado" in controller.message.text()
+    controller._perform(lambda: controller.coordinator.prepare(bundle))
+    assert "legado continuará selecionado" in controller.message.text()
+    assert controller.finish.isEnabled()
+
+
 @pytest.mark.parametrize("failure", ["offline", "receipt_write"])
 def test_active_native_ack_failures_retry_without_rebuilding(rollout, controllers, monkeypatch, failure):
     coordinator, server, _, bundle, _ = rollout
