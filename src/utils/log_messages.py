@@ -79,6 +79,8 @@ def _known_error(error):
 
 def humanize_error(error):
     """Explain a failure; unknown causes remain visible instead of disappearing."""
+    if isinstance(error, dict) and error.get("code") == "INVALID_ADDRESS" and error.get("message"):
+        return error["message"]
     message = _known_error(error)
     if message:
         return message

@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Any, List, Optional, Union
-from pydantic import BaseModel, Field, field_validator, ConfigDict
+from pydantic import BaseModel, Field, field_validator, model_validator, ConfigDict
 import httpx
 
 
@@ -160,7 +160,7 @@ class GetDeliverymenData(BaseModel):
 
 
 class DeleteDeliveryData(BaseModel):
-    deleteDelivery: bool
+    deleteDelivery: bool = Field(strict=True)
 
 
 class GlobalSnapshotData(BaseModel):
@@ -185,14 +185,13 @@ class GraphQLResponse(BaseModel):
         ]
     ] = None
 
-    errors: Optional[list] = None
+    errors: Optional[List[dict]] = None
 
-    @field_validator("data")
-    @classmethod
-    def validate_data_present(cls, v, info):
-        if v is None and info.data.get("errors") is None:
+    @model_validator(mode="after")
+    def validate_data_present(self):
+        if self.data is None and not self.errors:
             raise ValueError("Response must contain either data or errors")
-        return v
+        return self
 
 
 # Custom Exceptions
@@ -216,7 +215,13 @@ class GraphQLRequestError(GraphQLError):
 class GraphQLResponseError(GraphQLError):
     """Raised when GraphQL response is invalid"""
 
-    pass
+    def __init__(self, message, *, errors=None):
+        super().__init__(message)
+        self.errors = errors
+
+
+class LegacyAddressRejected(GraphQLResponseError):
+    """The legacy ADD resolver explicitly rejected this address."""
 
 
 class GraphQLParseError(GraphQLError):

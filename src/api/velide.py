@@ -15,6 +15,7 @@ from models.velide_delivery_models import (
     GraphQLRequestError,
     GraphQLResponse,
     GraphQLResponseError,
+    LegacyAddressRejected,
     MetadataInput,
     Order,
 )
@@ -507,13 +508,26 @@ class Velide:
             graphql_response = GraphQLResponse.model_validate(response_json)
         except Exception as e:
             raise GraphQLResponseError(
-                f"Unexpected response structure: {response_json}"
+                "O Velide retornou uma resposta com formato inesperado."
             ) from e
 
         # 3. Check for GraphQL errors
         if graphql_response.errors:
+            errors = graphql_response.errors
+            # The legacy resolver also uses INTERNAL_SERVER_ERROR for outages.
+            # Partial data, mixed errors and unrelated operations are ambiguous.
+            if (data_key == "addDeliveryFromIntegration" and graphql_response.data is None
+                    and len(errors) == 1 and errors[0].get("path") == [data_key]
+                    and errors[0].get("message") == "Não foi possível encontrar um endereço válido."
+                    and isinstance(errors[0].get("extensions"), dict)
+                    and errors[0]["extensions"].get("code") == "INTERNAL_SERVER_ERROR"
+                    and not errors[0]["extensions"].get("retryable")):
+                raise LegacyAddressRejected(
+                    "Não foi possível encontrar um endereço válido. Confira o endereço do pedido "
+                    "no sistema de origem e no Velide antes de tentar novamente.", errors=errors)
             raise GraphQLResponseError(
-                f"GraphQL returned errors: {graphql_response.errors}"
+                "O Velide não confirmou a operação. Confira a sincronização antes de reenviar.",
+                errors=errors,
             )
 
         # 4. Check for 'data' field

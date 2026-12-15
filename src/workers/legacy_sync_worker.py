@@ -7,7 +7,9 @@ from PyQt5.QtCore import QObject, QRunnable, pyqtSignal
 from pydantic import ValidationError
 
 from api.velide_gateway import freeze_gateway
-from models.velide_delivery_models import GraphQLRequestError, GraphQLResponseError, GraphQLParseError
+from models.velide_delivery_models import (
+    GraphQLRequestError, GraphQLResponseError, GraphQLParseError, LegacyAddressRejected,
+)
 from utils.log_messages import humanize_error
 
 
@@ -38,11 +40,15 @@ class LegacySyncWorker(QRunnable):
             elif isinstance(error, GraphQLRequestError):
                 code = "HTTP_{}".format(error.status_code)
                 retryable = error.status_code in (401, 408, 429) or error.status_code >= 500
+            elif isinstance(error, LegacyAddressRejected):
+                code, retryable = "INVALID_ADDRESS", False
+            elif isinstance(error, GraphQLResponseError) and error.errors:
+                code, retryable = "GRAPHQL_ERROR", True
             elif isinstance(error, (httpx.RequestError, GraphQLParseError, GraphQLResponseError)):
                 code, retryable = "TRANSPORT_ERROR", True
             else:
                 code, retryable = "INVALID_REQUEST", not isinstance(error, (ValueError, ValidationError, TypeError))
-            if code != "LOCAL_PRECONDITION":
+            if code not in ("LOCAL_PRECONDITION", "INVALID_ADDRESS", "CANCEL_NOT_CONFIRMED"):
                 logging.getLogger(__name__).exception("Legacy %s failed: %s", self.operation, error,
                     extra={"user_message": humanize_error(error)})
             self.signals.failed.emit({"message": str(error), "code": code, "retryable": retryable})
@@ -65,6 +71,8 @@ class LegacySyncWorker(QRunnable):
                 if not self.argument:
                     raise LegacySyncError("O cancelamento ainda não tem identificação da entrega no Velide.", "MISSING_DELIVERY_ID", False)
                 if await client.delete_delivery(self.argument, retry=False) is not True:
-                    raise LegacySyncError("O Velide ainda não confirmou o cancelamento da entrega.", "CANCEL_NOT_CONFIRMED", True)
+                    raise LegacySyncError(
+                        "O Velide não confirmou o cancelamento. Confira a entrega e a loja antes de tentar novamente.",
+                        "CANCEL_NOT_CONFIRMED", False)
                 return self.argument
             raise ValueError("Operação legada desconhecida: " + self.operation)
