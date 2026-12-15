@@ -204,6 +204,22 @@ def test_firebird_atomic_receipts_reverse_owned_items_and_keep_native_trigger_ef
         assert conn.execute(text("SELECT COUNT(*) FROM VELIDE_PROJECTION_APPLY")).scalar() == 2
 
 
+def test_farmax_cancellation_does_not_replay_rejected_legacy_address(tmp_path, farmax_stack):
+    from connectors.farmax.cancellation import cancellation_progress
+    repo, engine = farmax_stack
+    journal = seeded(tmp_path, repo, "legacy|Farmax")
+    attempt = journal.claim()["attempts"]
+    journal.freeze_request("123", {"idempotencyKey": "123"})
+    journal.needs_review("123", "ADD", "Endereço inválido", attempt, "INVALID_ADDRESS")
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE VENDAS SET STATUS='C'"))
+    progress = cancellation_progress(repo.fetch_sales_statuses_by_id((123,)))
+    for _ in range(2):
+        assert not journal.record_farmax_progress("123", progress)["request_cancel"]
+        assert journal.get_order("123")["cancellation"] == "CONFLICT"
+        assert journal.claim() is None
+
+
 def test_same_source_cancellation_evidence_cannot_recancel_restored_order(tmp_path, farmax_stack, remote_state):
     from connectors.farmax.cancellation import cancellation_progress
     repo, engine = farmax_stack

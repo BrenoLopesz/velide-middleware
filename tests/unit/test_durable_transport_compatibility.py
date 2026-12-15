@@ -9,6 +9,7 @@ from api.velide_gateway import VelideGateway
 from config import ApiConfig, NativeApiConfig, TargetSystem
 from models.velide_delivery_models import Order
 from services.durable_delivery_dispatcher import DurableDeliveryDispatcher
+from utils.log_messages import humanize_error
 from workers.legacy_sync_worker import LegacySyncWorker
 from workers.native_api_worker import NativeApiWorker
 
@@ -80,6 +81,92 @@ def transport(monkeypatch, handle):
 def add_response(external="remote-123"):
     return httpx.Response(200, json={"data": {"addDeliveryFromIntegration": {
         "id": external, "createdAt": "2026-11-13T15:00:00Z"}}})
+
+
+ADDRESS_ERROR = {
+    "message": "Não foi possível encontrar um endereço válido.",
+    "locations": [{"line": 12, "column": 13}],
+    "path": ["addDeliveryFromIntegration"],
+    "extensions": {"code": "INTERNAL_SERVER_ERROR"},
+}
+
+
+@pytest.mark.parametrize("body", [{"errors": [ADDRESS_ERROR], "data": None}, {"errors": [ADDRESS_ERROR]}])
+def test_legacy_address_rejection_waits_for_explicit_retry_across_restart(stack, monkeypatch, body):
+    _, journal, pool, create = stack
+    requests, failures = [], []
+
+    def handle(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json=body) if len(requests) == 1 else add_response()
+
+    transport(monkeypatch, handle)
+    dispatcher = create()
+    dispatcher.task_failed.connect(lambda *args: failures.append(args))
+    dispatcher.start()
+    dispatcher.queue_add("order-123", source())
+    pool.run_next()
+    row = journal.journal.get_order("order-123")
+    assert row["submission"] == "NEEDS_REVIEW" and row["attempts"] == 1
+    assert failures == [("order-123", humanize_error(row["last_error"]))]
+    assert failures[0][1].startswith(ADDRESS_ERROR["message"])
+    assert not row["external_id"] and row["cancellation"] == "NONE"
+    dispatcher.stop()
+    journal.journal = SyncJournal(journal.journal.path, journal.journal.scope)
+    restarted = create()
+    restarted.start()
+    restarted._pump()
+    assert not pool.jobs and len(requests) == 1
+    journal.journal.retry_work("order-123")
+    restarted._pump()
+    pool.run_next()
+    assert len(requests) == 2 and requests[1] == requests[0]
+    assert journal.journal.get_order("order-123")["external_id"] == "remote-123"
+
+
+def test_cancelling_a_rejected_address_never_creates_a_delivery(stack, monkeypatch):
+    _, journal, pool, create = stack
+    transport(monkeypatch, lambda _: httpx.Response(200, json={"errors": [ADDRESS_ERROR], "data": None}))
+    dispatcher = create()
+    dispatcher.start()
+    dispatcher.queue_add("order-123", source())
+    pool.run_next()
+    dispatcher.request_cancel("order-123")
+    row = journal.journal.get_order("order-123")
+    assert row["cancellation"] == "CONFLICT" and row["attempts"] == 1
+    with pytest.raises(ValueError, match="cancelamento"):
+        journal.journal.retry_work("order-123")
+    assert not pool.jobs
+
+
+@pytest.mark.parametrize("body", [
+    {"errors": [dict(ADDRESS_ERROR, message="Service unavailable")], "data": None},
+    {"errors": [dict(ADDRESS_ERROR, path=["deleteDelivery"])], "data": None},
+    {"errors": [dict(ADDRESS_ERROR, extensions=dict(ADDRESS_ERROR["extensions"], retryable=True))]},
+    {"errors": [ADDRESS_ERROR, {"message": "Timeout"}], "data": None},
+    {"errors": [ADDRESS_ERROR], "data": add_response().json()["data"]},
+    {"errors": [], "data": None}, {"errors": [None]}, {},
+])
+def test_ambiguous_graphql_response_retries_frozen_request(stack, monkeypatch, body):
+    _, journal, pool, create = stack
+    requests = []
+
+    def handle(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json=body) if len(requests) == 1 else add_response()
+
+    transport(monkeypatch, handle)
+    dispatcher = create()
+    dispatcher.start()
+    dispatcher.queue_add("order-123", source())
+    pool.run_next()
+    row = journal.journal.get_order("order-123")
+    assert row["submission"] == "RETRY" and row["external_id"] is None
+    monkeypatch.setattr("api.sync_journal.time.time", lambda: row["retry_at"] + 1)
+    dispatcher._pump()
+    pool.run_next()
+    assert len(requests) == 2 and requests[0] == requests[1]
+    assert journal.journal.get_order("order-123")["submission"] == "IMPORTED"
 
 
 def test_legacy_import_is_automatic_and_mapping_commits_before_success(stack, monkeypatch):
@@ -250,6 +337,31 @@ def test_cancellation_recovers_an_exhausted_uncertain_legacy_submission(stack, m
     pool.run_next()
     assert calls[0] == calls[1]
     assert journal.journal.get_order("order-123")["cancellation"] == "ACKNOWLEDGED"
+
+
+@pytest.mark.parametrize("reply,expected", [(False, "CONFLICT"), (None, "REQUESTED"), ("false", "REQUESTED")])
+def test_only_explicit_false_parks_legacy_cancel_for_review(stack, monkeypatch, reply, expected):
+    _, journal, pool, create = stack
+    calls = []
+    transport(monkeypatch, lambda req: calls.append(req) or httpx.Response(200, json={"data": {"deleteDelivery": reply}}))
+    dispatcher = create()
+    deleted = []
+    dispatcher.deletion_success.connect(lambda *args: deleted.append(args))
+    dispatcher.start()
+    dispatcher.request_cancel("order-123", "remote-123")
+    pool.run_next()
+    row = journal.journal.get_order("order-123")
+    assert row["cancellation"] == expected and row["external_id"] == "remote-123"
+    assert not deleted
+    if reply is False:
+        dispatcher.stop()
+        restarted = create()
+        restarted.start()
+        restarted.request_cancel("order-123", "remote-123")
+        assert not pool.jobs and len(calls) == 1
+        journal.journal.retry_work("order-123")
+        restarted._pump()
+        assert pool.jobs[0].operation == "DELETE"
 
 
 def test_active_route_deferral_keeps_intent_without_exhausting_transport_budget(stack):

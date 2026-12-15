@@ -167,6 +167,8 @@ class DurableDeliveryDispatcher(QObject):
         def accepted(row):
             if self._current(ticket) and row and row["cancellation"] == "ACKNOWLEDGED":
                 self.deletion_success.emit(internal_id, row["external_id"] or "")
+            elif self._current(ticket) and row and row["cancellation"] == "CONFLICT":
+                self.task_failed.emit(internal_id, "O cancelamento precisa ser conferido no Velide antes de continuar.")
             self._pump()
         self.journal.submit("cancel", internal_id, external_id, request_id, evidence, success=accepted,
                             failure=lambda error: self.task_failed.emit(internal_id, error))
@@ -336,6 +338,8 @@ class DurableDeliveryDispatcher(QObject):
                 self.task_failed.emit(row["internal_id"], error["message"])
             self._release(ticket)
         args = (row["internal_id"], row["operation"], error["message"], row["attempts"])
+        if not self.native and error.get("code") == "INVALID_ADDRESS" and not error["retryable"]:
+            args += ("INVALID_ADDRESS",)
         if error["retryable"]:
             config = config or self.gateway.config
             args += (max(1, config.add_delivery_max_retries), config.add_delivery_initial_delay, config.add_delivery_backoff_factor)

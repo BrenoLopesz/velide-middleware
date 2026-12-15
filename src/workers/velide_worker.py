@@ -13,6 +13,7 @@ from models.velide_delivery_models import (
     GraphQLRequestError,
     GraphQLParseError,
     GraphQLResponseError,
+    LegacyAddressRejected,
     # Add 'GraphQLError' here if it's a separate base exception you wish to catch
 )
 
@@ -127,6 +128,8 @@ class VelideWorker(QRunnable):
             )
             self.signals.error.emit(error_message)
 
+        except LegacyAddressRejected as error:
+            self.signals.error.emit(str(error))
         except GraphQLResponseError:
             error_message = (
                 "A API Velide recusou a operação. Tente novamente ou "
