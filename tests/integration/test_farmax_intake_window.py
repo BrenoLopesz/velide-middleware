@@ -74,6 +74,61 @@ def test_previous_rc_queue_and_interrupted_ownership_receipt_do_not_replay(start
         assert journal.claim() is None
 
 
+@pytest.mark.parametrize("status", ["AUSENTE", "FALHA", "EM_ANDAMENTO"])
+def test_preexisting_rc_cancellation_only_resumes_for_active_mappings(startup, status):
+    previous, start = startup
+    with sqlite3.connect(previous.path) as conn:
+        conn.execute("UPDATE DeliveryMapping SET status=? WHERE internal_delivery_id='123'", (status,))
+    previous.restore()
+    intent = previous.cancel("123", "old-delivery")
+    for _ in range(2):
+        journal = start()
+        row = journal.get_order("123")
+        assert row["cancellation_request_id"] == intent["cancellation_request_id"]
+        assert row["external_id"] == "old-delivery" and row["cancellation"] == "REQUESTED"
+        if status == "EM_ANDAMENTO":
+            assert journal.claim()["operation"] == "DELETE"
+            break
+        assert journal.claim() is None
+        assert not journal.dispatch_is_current("123", row["attempts"], "DELETE")
+        with pytest.raises(ValueError):
+            journal.retry_work("123")
+
+
+def test_detail_review_respects_backoff_despite_repeated_scans_logs_and_restart(
+        tmp_path, farmax_stack, monkeypatch, caplog):
+    _, engine = farmax_stack
+    journal = SyncJournal(str(tmp_path / "source.db"), "legacy|Farmax")
+    repo = FarmaxRepository(engine, journal=journal)
+    now = [1000.]
+    monkeypatch.setattr("api.sync_journal.time.time", lambda: now[0])
+    observations = [("farmax:123", {"sale_id": "123"})]
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE ENTREGAS SET STATUS='S'"))
+        conn.execute(text("UPDATE VENDAS SET STATUS='C'"))
+    assert journal.observe_source(observations, None, True) == observations
+    assert journal.observe_source(observations, 501, True) == []
+    assert not repo.fetch_deliveries_by_id((123,))
+    restarted = SyncJournal(journal.path, journal.scope)
+    assert restarted.source_state() == {"cursor": 501, "pending": []}
+    now[0] += 31
+    assert len(restarted.source_state()["pending"]) == 1
+    assert not repo.fetch_deliveries_by_id((123,))
+    assert caplog.text.count("Venda sem itens ativos") == 1
+    now[0] += 31
+    assert restarted.observe_source(observations, 502, True) == []
+    assert not restarted.source_state()["pending"]
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE VENDAS SET STATUS='S'"))
+    now[0] += 30
+    assert len(restarted.source_state()["pending"]) == 1
+    assert repo.fetch_deliveries_by_id((123,))[0].sale_id == 123
+    restarted.resolve_source("farmax:123")
+    now[0] += 1000
+    assert restarted.observe_source(observations, 503, True) == []
+    assert restarted.source_state() == {"cursor": 503, "pending": []}
+
+
 def test_pending_scan_overlap_and_saved_retries_cannot_revive_history(startup, farmax_stack):
     previous, start = startup
     _, engine = farmax_stack

@@ -161,6 +161,7 @@ def test_race_condition_during_retry_wait(ingestor, mock_deps, mocker):
     # 1. Fail Step 2 (Trigger Retry Logic)
     # This stops the main timer and starts the retry timer.
     mock_worker_details.signals.error.emit("Network Error")
+    assert not ingestor._watchdog_timer.isActive()
 
     # 2. Simulate Main Timer Misfire
     # Even though the worker thread finished (failed), 
@@ -173,3 +174,9 @@ def test_race_condition_during_retry_wait(ingestor, mock_deps, mocker):
     assert mock_deps["pool"].start.call_count == 2, (
         "Race Condition: Polled new logs while retrying old batch!"
     )
+    ingestor._retry_timer.timeout.emit()
+    assert ingestor._watchdog_timer.isActive()
+    ingestor._emergency_release_lock()
+    assert not ingestor._is_processing_cycle and ingestor._retry_count == 0
+    mock_worker_details.signals.success.emit([])
+    assert ingestor._cursor.last_log_id is None

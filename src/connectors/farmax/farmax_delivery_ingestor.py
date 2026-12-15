@@ -199,10 +199,13 @@ class FarmaxDeliveryIngestor(QObject):
     def _on_pending_scan(self, ids):
         self._scan_cursor = max(ids) if len(ids) == 100 else 0
         unknown = [sale_id for sale_id in ids if not self._known_source_id(sale_id)]
-        self._pending_sale_ids = sorted(set(self._pending_sale_ids + unknown))
         observations = [("farmax:" + normalize_farmax_id(sale_id),
                          {"sale_id": normalize_farmax_id(sale_id)}) for sale_id in unknown]
-        self._journal.submit("observe_source", observations, success=self._guard(lambda _: self._poll_logs()),
+        def recorded(inserted):
+            self._pending_sale_ids.extend(int(payload["sale_id"]) for _, payload in inserted)
+            self._poll_logs()
+
+        self._journal.submit("observe_source", observations, None, True, success=self._guard(recorded),
                              failure=self._guard(self._on_poll_error))
 
     def _known_source_id(self, sale_id):
@@ -288,9 +291,8 @@ class FarmaxDeliveryIngestor(QObject):
             observations = [("farmax:" + normalize_farmax_id(sale_id),
                              {"sale_id": normalize_farmax_id(sale_id)})
                             for sale_id in ids_to_fetch]
-            ids = tuple(sorted(set(ids_to_fetch).union(self._pending_sale_ids)))
-            self._journal.submit("observe_source", observations, max(log.id for log in logs),
-                                 success=self._guard(lambda _: self._source_recorded(ids)),
+            self._journal.submit("observe_source", observations, max(log.id for log in logs), True,
+                                 success=self._guard(self._source_recorded),
                                  failure=self._guard(self._on_poll_error))
             return
 
@@ -315,8 +317,9 @@ class FarmaxDeliveryIngestor(QObject):
 
     # --- Step 2: Fetching Details (With Retry) ---
 
-    def _source_recorded(self, ids):
+    def _source_recorded(self, inserted):
         self._cursor.commit()
+        ids = tuple(sorted(set(self._pending_sale_ids).union(int(payload["sale_id"]) for _, payload in inserted)))
         if self._is_running and ids:
             self._fetch_details_payload(ids)
         else:
@@ -326,6 +329,7 @@ class FarmaxDeliveryIngestor(QObject):
         """Initiates the worker to fetch full order details."""
         if not self._is_running:
             return
+        self._watchdog_timer.start(120000)
         worker = FarmaxWorker.for_fetch_deliveries_by_id(
             self._repository, cd_vendas=sale_ids
         )
@@ -424,6 +428,7 @@ class FarmaxDeliveryIngestor(QObject):
             self._retry_timer.timeout.connect(
                 self._guard(partial(self._fetch_details_payload, sale_ids=payload))
             )
+            self._watchdog_timer.stop()  # Scheduled backoff is not a stuck worker.
             self._retry_timer.start(delay)
         else:
             # We gave up. NOW we release the lock.
@@ -462,6 +467,8 @@ class FarmaxDeliveryIngestor(QObject):
             remaining[0] -= 1
             if remaining[0] == 0:
                 self._finish_cycle()
+            else:
+                self._watchdog_timer.start(120000)
 
         def accepted(order, row):
             if self._is_running and row["submission"] != "TERMINAL" and row["cancellation"] != "ACKNOWLEDGED":
@@ -508,10 +515,12 @@ class FarmaxDeliveryIngestor(QObject):
         """Emergency watchdog to release stuck processing lock."""
         if self._is_processing_cycle:
             self._logger.warning(
-                "Liberando lock de processamento preso."
+                "O Farmax não concluiu a consulta em dois minutos. A sincronização será retomada."
             )
             self._is_processing_cycle = False
             self._cycle += 1
+            self._retry_count = 0
+            self._cursor.rollback()
             self._retry_timer.stop()
             if self._is_running and not self._poll_timer.isActive():
                 self._poll_timer.start(self._config.poll_interval_ms)
