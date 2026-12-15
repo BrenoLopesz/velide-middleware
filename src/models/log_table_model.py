@@ -28,6 +28,9 @@ class LogTableModel(QAbstractTableModel):
     A model to hold log data for the LogTable QTableView.
     """
 
+    # The dashboard is a live tail. The rotating files retain the full log.
+    MAX_ROWS = 500
+
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._headers = ["Horário", "Tipo", "Mensagem"]
@@ -62,6 +65,9 @@ class LogTableModel(QAbstractTableModel):
         if role == Qt.ForegroundRole:
             return self._font_data(index)
 
+        if role == Qt.ToolTipRole and index.column() == 2:
+            return self._data[index.row()].message
+
         if role != Qt.DisplayRole:
             return None
 
@@ -84,12 +90,19 @@ class LogTableModel(QAbstractTableModel):
         return None
 
     def add_log_entry(self, timestamp: str, level: str, message: str) -> None:
-        """Adds a new log entry to the end of the model."""
-        row_position = self.rowCount()
-        self.beginInsertRows(QModelIndex(), row_position, row_position)
+        self.add_log_entries([(timestamp, level, message)])
 
-        new_entry = LogRowModel(timestamp=timestamp, level=level, message=message)
-
-        self._data.append(new_entry)
-
+    def add_log_entries(self, entries) -> None:
+        rows = [LogRowModel(timestamp=t, level=level, message=msg) for t, level, msg in entries]
+        if not rows:
+            return
+        rows = rows[-self.MAX_ROWS:]
+        overflow = self.rowCount() + len(rows) - self.MAX_ROWS
+        if overflow > 0:
+            self.beginRemoveRows(QModelIndex(), 0, overflow - 1)
+            del self._data[:overflow]
+            self.endRemoveRows()
+        start = self.rowCount()
+        self.beginInsertRows(QModelIndex(), start, start + len(rows) - 1)
+        self._data.extend(rows)
         self.endInsertRows()

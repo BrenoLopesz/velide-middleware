@@ -84,6 +84,75 @@ def test_reconciled_departure_emits_effect_and_missing_stays_active(qtbot):
     tracking.mark_as_missing.assert_not_called()
 
 
+def test_legacy_farmax_restart_keeps_old_mappings_out_of_polling(persistence_stack, qtbot):
+    from services.sync_journal_service import SyncJournalService
+    from services.tracking_persistence_service import TrackingPersistenceService
+
+    old = [("old-" + str(i), str(i), DeliveryStatus.MISSING if i % 2 else DeliveryStatus.FAILED)
+           for i in range(1, 1001)]
+    with persistence_stack["db_manager"] as db:
+        assert db.add_many_delivery_mappings(old + [
+            ("active", "1001", DeliveryStatus.ADDED),
+            ("route", "1002", DeliveryStatus.IN_PROGRESS),
+        ]) == 1002
+    service = SyncJournalService(persistence_stack["db_path"], "https://legacy.invalid/|Farmax")
+    journal = service.journal
+    journal.restore()  # RC2 has already populated SyncOrders on this installation.
+    tracking = TrackingPersistenceService(persistence_stack["sqlite"], journal=service)
+    with qtbot.waitSignal(tracking.hydrated, timeout=5000):
+        tracking.initialize()
+    tracking._cleanup_service.stop_routine()
+
+    assert sorted(tracking.get_tracked_ids()) == [1001, 1002]
+    assert sorted(tracking.get_active_monitored_ids()) == [1001, 1002]
+    assert len(tracking.get_active_cache_snapshot()) == 2
+    for external, internal, _ in old:
+        assert tracking.get_external_id(internal) == external
+        assert not tracking.reserve_id(internal)
+    assert journal.claim() is None
+    assert journal.get_order("1")["submission"] == "IMPORTED"
+    with persistence_stack["db_manager"] as db:
+        assert set(old).issubset(db.get_all_deliveries())
+
+
+def test_legacy_inactive_status_cannot_hide_pending_work(persistence_stack, qtbot):
+    from services.sync_journal_service import SyncJournalService
+    from services.tracking_persistence_service import TrackingPersistenceService
+
+    with persistence_stack["db_manager"] as db:
+        assert db.add_delivery_mapping("remote", "123", DeliveryStatus.MISSING)
+        assert db.add_delivery_mapping("second", "124", DeliveryStatus.FAILED)
+    service = SyncJournalService(persistence_stack["db_path"], "https://legacy.invalid/|Farmax")
+    journal = service.journal
+    journal.restore()
+    journal.cancel("123", "remote")
+    journal.enqueue_effect("124", "route", "IN_ROUTE", {
+        "execution_id": "trip", "occurred_at": "2026-11-11T15:00:00Z", "courier": "courier",
+    })
+    tracking = TrackingPersistenceService(persistence_stack["sqlite"], journal=service)
+    with qtbot.waitSignal(tracking.hydrated, timeout=5000):
+        tracking.initialize()
+    tracking._cleanup_service.stop_routine()
+    assert sorted(tracking.get_tracked_ids()) == [123, 124]
+    assert journal.claim()["operation"] == "DELETE"
+    assert journal.next_effect()["internal_id"] == "124"
+
+
+def test_large_partial_snapshot_summarizes_missing_without_archiving(qtbot, caplog):
+    tracking = MagicMock()
+    tracking.get_active_cache_snapshot.return_value = [
+        (str(i), "remote-" + str(i), DeliveryStatus.ADDED) for i in range(500)
+    ]
+    service = ReconciliationService(MagicMock(), tracking, api_config(), TargetSystem.FARMAX)
+    missing = []
+    service.delivery_missing.connect(missing.append)
+    service._handle_snapshot_results({})
+    assert len(missing) == 500
+    assert len(caplog.messages) == 1 and "500" in caplog.messages[0]
+    tracking.mark_as_missing.assert_not_called()
+    tracking.update_status.assert_not_called()
+
+
 def test_unavailable_client_emits_error_before_finished(qtbot):
     gateway = MagicMock()
     gateway.get_client.return_value = None
@@ -110,7 +179,7 @@ def test_presenter_uses_only_fsm_business_signal(qtbot):
     services = MagicMock()
     services.websockets = Socket()
     fsm = WebSocketFSM(services)
-    presenter = DashboardPresenter(MagicMock(), services,
+    _presenter = DashboardPresenter(MagicMock(), services,
                                   SimpleNamespace(websockets_state=fsm,
                                                   logged_in_state=MagicMock()),
                                   MagicMock(capabilities=set()))
