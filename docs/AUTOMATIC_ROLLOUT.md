@@ -2,11 +2,34 @@
 
 ## Release configuration
 
-Set the GitHub repository (or inherited organization) Actions variable
-**`MIDDLEWARE_SERVICE_BASE_URL`** to the deployment's complete HTTPS URL ending
-in **`/api/middleware/v1`**. The release workflow forwards it under the same
-environment-variable name. There is no inferred production host, dotenv lookup,
-or fallback to legacy endpoints.
+The release workflow uses separate GitHub Actions variables for each channel:
+
+| Tag | Actions variable | GitHub release |
+| --- | --- | --- |
+| `X.Y.Z-rcN` (e.g. `4.4.0-rc1`) | `MIDDLEWARE_STAGING_SERVICE_BASE_URL` | Draft prerelease, manual x64 install only |
+| `X.Y.Z` (e.g. `4.4.0`) | `MIDDLEWARE_SERVICE_BASE_URL` | Stable, offered by customer updaters |
+
+Set the relevant variable to the complete HTTPS URL ending in
+**`/api/middleware/v1`**. The build receives the selected value as
+`MIDDLEWARE_SERVICE_BASE_URL` and the tag as `MIDDLEWARE_RELEASE_VERSION`.
+There is no fallback between environments. The updater embeds the tag as
+`installer/resources/version.txt` in the installed application. Missing or
+unrecognized versions fail the build. Only tag commits containing this workflow;
+older workflows do not distinguish candidates from stable releases.
+
+For an isolated pilot, verify `GET <base_url>/bootstrap` returns HTTP 200 and
+protocol version 1 with the expected device-login settings. Install manually in
+a clean Windows VM with a test ERP and test merchant. The installer shares the
+stable AppId: running it on an existing store computer can update that installation.
+Use a staging device-flow client, not a web client. Existing-installation discovery
+requires the original issuer namespace; a clean installation can use the staging
+tenant without presenting a production token. Exercise import, courier mapping,
+departure/completion, cancellation, restart recovery and duplicate prevention.
+
+To promote, **build a new stable tag** with the intended stable variable. Do not
+toggle the prerelease checkbox on a candidate: its embedded URL and version
+would still be the candidate's. Switching the installer URL is not a migration
+of already-provisioned orders, connections or account identities.
 
 `installer/src/cli/setup.py` requires this setting on every invocation and
 generates `output/release-resources/middleware-service.json`:
@@ -188,6 +211,7 @@ New-Item -ItemType Directory -Force $env:TEMP | Out-Null
 $python = 'C:\Users\Breno\Dev\velide-middleware\.venv38\Scripts\python.exe'
 # Supply the actual release setting explicitly; do not copy the .invalid resource.
 $env:MIDDLEWARE_SERVICE_BASE_URL = '<deployment HTTPS URL>/api/middleware/v1'
+$env:MIDDLEWARE_RELEASE_VERSION = '4.4.0-rc1'
 & $python -m pytest tests/unit/test_rollout_packaging.py `
   tests/integration/test_upgrade_installer_resources.py `
   --basetemp D:\velide-middleware-lab\packaging-pytest
