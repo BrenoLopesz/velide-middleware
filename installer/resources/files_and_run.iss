@@ -92,6 +92,9 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 ; Desktop Shortcut (Optional, controlled by 'desktopicon' task)
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
+; Refresh the existing login shortcut only when automatic startup is selected.
+Name: "{autostartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: startup
+
 [Run]
 ; --- RUNTIME PREREQUISITES ---
 ; Install Visual C++ Redistributable only if the Pascal check (VCSupportNeeded) confirms it is missing.

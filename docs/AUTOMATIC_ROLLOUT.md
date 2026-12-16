@@ -126,6 +126,11 @@ cancellation. The retained Farmax delivery and cashier records are not edited.
 `--inspect-farmax` reports up to three recent changed observations, newest
 first, without addresses or customer details.
 
+When updating a cashier that already starts Velide at Windows sign-in, select
+**Iniciar o Velide Middleware automaticamente** to refresh the login shortcut
+to the installation being updated. Leaving the task unchecked does not remove
+an existing shortcut. Check pinned shortcuts separately after changing paths.
+
 ## Fresh installation interface
 
 The actual installer template is **`resources/config_example.yml`**:
