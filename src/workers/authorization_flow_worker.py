@@ -59,6 +59,7 @@ class AuthorizationFlowWorker(QRunnable):
         "Por favor, verifique sua conexão com a internet."
     )
     ERROR_CODE_EXPIRED = "Código do dispositivo expirado."
+    ERROR_ACCESS_DENIED = "Acesso negado."
     ERROR_UNEXPECTED = "Ocorreu um erro inesperado."
     MISSING_REFRESH_TOKEN = "Erro: Token de atualização não recebido."
 
@@ -160,13 +161,8 @@ class AuthorizationFlowWorker(QRunnable):
                     # Server is asking us to poll less frequently
                     interval += 5  # Increase the interval
                     self.logger.warning("Servidor solicitou para ir devagar.")
-                elif e.error_code in ["access_denied", "expired_token"]:
-                    # These are terminal errors, stop polling.
-                    self.logger.error(f"Erro terminal de autenticação: {e.error_code}")
-                    raise e  # Re-raise to be caught by the main run() method
                 else:
-                    # Unknown OAuth error
-                    raise e  # Let the main 'run' method handle it
+                    raise
 
             except (NetworkError, ApiError) as e:
                 # Handle connection or unexpected server errors
@@ -230,6 +226,12 @@ class AuthorizationFlowWorker(QRunnable):
                     self._emit_error(self.ERROR_CODE_EXPIRED)
                 # If 'self._is_running' is false, we just finish silently
 
+        except TokenPollingError as e:
+            # Treat provider expiry like our own deadline. Provider descriptions
+            # are diagnostics, not instructions to display in the login dialog.
+            message = {"expired_token": self.ERROR_CODE_EXPIRED,
+                       "access_denied": self.ERROR_ACCESS_DENIED}.get(e.error_code, self.ERROR_UNEXPECTED)
+            self._emit_error(message)
         except NetworkError as e:
             # Specific handling for network issues
             self._emit_error(self.ERROR_NETWORK, e)

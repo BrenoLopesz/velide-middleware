@@ -146,8 +146,10 @@ class RolloutController(QObject):
         self.retry.setEnabled(False)
         self.login.setEnabled(False)
         self.finish.setEnabled(False)
+        succeeded = False
         try:
             result = operation()
+            succeeded = True
             self._handoff_if_committed(result)
             return result
         except Exception as error:
@@ -166,7 +168,9 @@ class RolloutController(QObject):
                 self.retry.setEnabled(state not in {"PAUSING", "WAITING", "READY", "APPLYING"} and
                                       getattr(self.coordinator.graph, "state", "running") == "running")
                 self.login.setEnabled(state in {"AWAITING_LOGIN", "PREPARED"})
-                self.finish.setEnabled(state == "PREPARED")
+                # PREPARED may be a receipt from a previous session, even
+                # when verification of the replacement login just failed.
+                self.finish.setEnabled(succeeded and state == "PREPARED")
 
     def discover(self):
         if self._retired:
@@ -238,7 +242,7 @@ class RolloutController(QObject):
         self.message.setText(labels.get(state["state"], state["state"]))
 
     def start_login(self):
-        if self._retired or self.busy or not self.coordinator:
+        if self._retired or self.busy or not self.coordinator or not self.login.isEnabled():
             return
         self.timer.stop()
         if self.native_auth:
@@ -249,21 +253,48 @@ class RolloutController(QObject):
                                        token_path=str(self.coordinator.prepared_path))
         self.native_auth._thread_pool = self._auth_pool
         self.native_auth.device_code.connect(self.display_code)
-        self.native_auth.error.connect(lambda title, message: self.message.setText(title + ": " + message))
+        self.native_auth.error.connect(self._login_failed)
         self.native_auth.access_token.connect(self.prepared)
-        self.native_auth.load_device_flow()
         self.login.setEnabled(False)
+        self.finish.setEnabled(False)
+        self.retry.setEnabled(False)
+        self.message.setText("Preparando o acesso ao novo Velide…")
+        self.native_auth.load_device_flow()
+
+    def _login_failed(self, title, _diagnostics):
+        if self._retired or self.busy or self.sender() is not self.native_auth:
+            return
+        if self.coordinator.state["state"] not in {"AWAITING_LOGIN", "PREPARED"}:
+            return
+        self.message.setText(title + " Clique em “Entrar no novo Velide” para gerar outro código.")
+        self.finish.setEnabled(False)
+        self.login.setEnabled(True)
+        self.retry.setEnabled(True)
 
     def display_code(self, code):
         import html
+        if self._retired or self.sender() is not self.native_auth:
+            return
         url = html.escape(code.get("verification_uri_complete") or code.get("verification_uri", ""), quote=True)
         self.message.setText('Entre no novo Velide: <a href="{}">{}</a><br>Código: {}'.format(
             url, url, html.escape(code.get("user_code", ""))))
 
     def prepared(self, token):
-        if self._retired or self.busy or not self.native_auth:
+        if self._retired or self.busy or not self.native_auth or self.sender() is not self.native_auth:
             return
-        self._perform(lambda: self.coordinator.prepare(read_token_from_file(self.coordinator.prepared_path)))
+        self._perform(self._prepare_native)
+
+    def _prepare_native(self):
+        try:
+            self.coordinator.prepare(read_token_from_file(self.coordinator.prepared_path))
+        except MiddlewareError as error:
+            if error.code in {"OFFLINE", "TIMEOUT"}:
+                reason = "Não foi possível conectar ao novo Velide. Verifique a conexão e tente novamente."
+            elif error.code == "TARGET_CHANGED":
+                reason = "A configuração mudou. Clique em “Verificar novamente” antes de entrar."
+            else:
+                reason = "Não foi possível confirmar o acesso. Entre novamente com a conta autorizada para esta loja."
+            raise MiddlewareError(error.code, reason, error.retryable, error.status) from error
 
     def _freeze_native_auth(self):
         if not self.native_auth:
@@ -282,7 +313,7 @@ class RolloutController(QObject):
             loop.exec_()
         self.native_auth._refresh_timer.stop()
         self.native_auth.invalidate_session()
-        self.coordinator.prepare(read_token_from_file(self.coordinator.prepared_path))
+        self._prepare_native()
 
     def begin(self):
         def run():

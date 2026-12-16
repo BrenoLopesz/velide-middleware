@@ -7,7 +7,11 @@ from PyQt5.QtWidgets import QMenu
 
 import middleware_rollout
 import test_middleware_rollout as rollout_fixtures
+from middleware_transport import MiddlewareError
+from models.exceptions import NetworkError, TokenPollingError
 from services.rollout_controller import RolloutController
+from utils.access_token import AccessToken
+from utils.device_code import DeviceCode
 
 
 rollout = rollout_fixtures.rollout
@@ -53,6 +57,72 @@ def test_restarted_pilot_requires_login_before_finish_and_explains_intake(rollou
     controller._perform(lambda: controller.coordinator.prepare(bundle))
     assert "legado continuará selecionado" in controller.message.text()
     assert controller.finish.isEnabled()
+
+
+@pytest.mark.parametrize("failure,reason", [
+    ("deadline", "expirado"),
+    ("expired_token", "expirado"),
+    ("access_denied", "negado"),
+    ("network", "conectar"),
+])
+def test_pilot_device_login_can_retry_without_rediscovery_or_stale_grant(
+        rollout, controllers, monkeypatch, qtbot, failure, reason):
+    coordinator, server, _, bundle, _ = rollout
+    server.future_only = True
+    coordinator.discover()
+    coordinator.prepare(bundle)
+    controller, graph, legacy = controllers(coordinator, server, "legacy", "legacy-access")
+    calls = len(server.calls)
+    codes = iter(["FIRST", "SECOND"])
+
+    def request_code(_):
+        code = next(codes)
+        expired = failure == "deadline" and code == "FIRST"
+        return dict(user_code=code, device_code=code, expires_in=0 if expired else 60, interval=1,
+                    verification_uri="https://native-auth.invalid/activate")
+
+    def poll(client):
+        if client.data["device_code"] == "FIRST":
+            if failure == "network":
+                raise NetworkError("provider diagnostic")
+            raise TokenPollingError(failure, "provider diagnostic")
+        return dict(bundle)
+
+    monkeypatch.setattr(DeviceCode, "request", request_code)
+    monkeypatch.setattr(AccessToken, "request", poll)
+    controller.login.click()
+    assert not controller.retry.isEnabled() and not controller.finish.isEnabled()
+    qtbot.waitUntil(controller.login.isEnabled)
+    assert controller.retry.isEnabled() and not controller.finish.isEnabled()
+    assert reason in controller.message.text() and "Entrar no novo Velide" in controller.message.text()
+    assert not any(text in controller.message.text() for text in ("FIRST", "Traceback", "provider diagnostic"))
+    assert len(server.calls) == calls and not graph.paused
+
+    controller.login.click()
+    qtbot.waitUntil(controller.finish.isEnabled)
+    assert server.calls[calls:] == [("verify", bundle["access_token"])]
+    assert "legado continuará selecionado" in controller.message.text()
+    assert legacy._bundle_access_token == "legacy-access" and not graph.paused
+
+
+def test_refused_replacement_cannot_finish_previous_preparation(rollout, controllers, monkeypatch, qtbot):
+    coordinator, server, _, bundle, _ = rollout
+    controller, graph, _ = controllers(coordinator, server, "legacy", "legacy-access")
+    controller._perform(lambda: controller.coordinator.prepare(bundle))
+    assert controller.finish.isEnabled()
+
+    def forbidden(*args):
+        raise MiddlewareError("FORBIDDEN", "provider diagnostic")
+
+    monkeypatch.setattr(DeviceCode, "request", lambda _: dict(user_code="TEST", device_code="device",
+        expires_in=60, interval=1, verification_uri="https://native-auth.invalid/activate"))
+    monkeypatch.setattr(AccessToken, "request", lambda _: dict(bundle))
+    monkeypatch.setattr(server, "verify", forbidden)
+    controller.login.click()
+    assert not controller.finish.isEnabled()
+    qtbot.waitUntil(controller.login.isEnabled)
+    assert not controller.finish.isEnabled() and not graph.paused
+    assert "conta" in controller.message.text() and "provider diagnostic" not in controller.message.text()
 
 
 @pytest.mark.parametrize("failure", ["offline", "receipt_write"])
