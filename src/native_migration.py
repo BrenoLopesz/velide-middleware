@@ -240,6 +240,8 @@ def main():
     parser.add_argument("database", nargs="?")
     parser.add_argument("manifest", nargs="?")
     parser.add_argument("--automatic", action="store_true", help="Automatic local adoption and optional provisioned native cutover")
+    parser.add_argument("--inspect-farmax", metavar="CD_VENDA",
+                        help="Consultar uma venda e sua sincronização local em modo somente leitura")
     parser.add_argument("--select-backend", choices=("legacy", "native"),
                         help="Select NEW-order intake only; keep existing orders with their owner (application must be stopped)")
     parser.add_argument("--export-upgrade-inventory", action="store_true", help="Export credential-free retained work for centralized native migration; never applies a package")
@@ -250,6 +252,26 @@ def main():
     parser.add_argument("--apply", action="store_true", help="Commit the validated migration; default is read-only validation")
     parser.add_argument("--prepare", action="store_true", help="Prepare the legacy schema/baseline offline, without starting integration")
     args = parser.parse_args()
+    if args.inspect_farmax is not None:
+        if not args.config or any(value is not None for value in (
+                args.database, args.manifest, args.output, args.package, args.select_backend
+        )) or args.automatic or args.export_upgrade_inventory or args.apply or args.prepare:
+            parser.error("Use --inspect-farmax apenas com --config e, se necessário, --bundle-dir.")
+        sale = args.inspect_farmax
+        if not sale.isascii() or not sale.isdigit() or len(sale) > 16 or not 0 < int(sale) < 2**53:
+            parser.error("Informe um código de venda válido.")
+        os.environ["VELIDE_CONFIG_PATH"] = os.path.abspath(args.config)
+        try:
+            from config import Settings
+            from connectors.farmax.inspection import inspect_sale
+            root = Path(args.bundle_dir) if args.bundle_dir else Path(args.config).resolve().parent.parent
+            report = inspect_sale(Settings.from_yaml(args.config), root, int(sale))
+        except Exception as error:
+            # Driver and config errors can include credentials. Never print them.
+            print(json.dumps({"erro": "Falha na consulta somente leitura.", "tipo": type(error).__name__}))
+            return 1
+        print(json.dumps(report, default=str, ensure_ascii=True))
+        return 0
     if args.output and not args.export_upgrade_inventory:
         parser.error("--output is only valid with --export-upgrade-inventory")
     if args.automatic or args.export_upgrade_inventory or args.select_backend:
