@@ -84,6 +84,22 @@ an allowed release setting.
 the new state. Verification and package application reject mode changes. CDS
 and full history transfer continue to use the normal migration path below.
 
+### Inspect one Farmax reference before restarting intake
+
+With the middleware stopped, run from the installed application directory:
+
+```powershell
+.\migrate-native.exe --inspect-farmax 123 --config .\resources\config.yml
+```
+
+The command reads the installed ownership ledger and journals in SQLite
+read-only mode, and reads the sale flags and up to two matching delivery rows
+in one read-only Firebird snapshot. Two rows already establish ambiguity.
+It does not initialize a database, start synchronization or read a token.
+`entrada` is the selected connection; `proprietario` is the recorded owner.
+An unresolved `origem` without `pedido` is a source retry, not proof of a
+remote submission. Let pending legacy intake drain before switching.
+
 ## Fresh installation interface
 
 The actual installer template is **`resources/config_example.yml`**:
