@@ -100,6 +100,12 @@ It does not initialize a database, start synchronization or read a token.
 An unresolved `origem` without `pedido` is a source retry, not proof of a
 remote submission. Let pending legacy intake drain before switching.
 
+For open Farmax sales, `VENDAS.STATUS='E'` qualifies with `CONCLUIDO='N'`
+and `TIPO_VENDA='V'`; `P` qualifies with `N` and type `V/P/R/M`. Intake
+also requires one matching local `ENTREGAS` row with `STATUS='S'` inside
+the intake window. An open item alone never creates a delivery. Departure
+can precede checkout; completion waits for Farmax to close the pré-venda.
+
 ## Fresh installation interface
 
 The actual installer template is **`resources/config_example.yml`**:
