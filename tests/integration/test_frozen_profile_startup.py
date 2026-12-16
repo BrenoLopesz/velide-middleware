@@ -38,6 +38,11 @@ def test_frozen_application_keeps_legacy_offline_intake_and_native_recovery_gate
         except QtTimeoutError:
             pass  # Report ownership and captured diagnostics after cleanup.
         running = process.poll() is None
+        if running and registry.owner(internal) == "legacy":
+            # Reopening via the installed shortcut must exit before invoking
+            # the updater, without replacing the process which owns intake.
+            reopen = subprocess.run([executable], env=environment, capture_output=True, timeout=45)
+            assert reopen.returncode == 0 and process.poll() is None
     finally:
         if process.poll() is None:
             process.terminate()
