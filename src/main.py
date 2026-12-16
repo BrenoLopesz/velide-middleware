@@ -34,7 +34,8 @@ from utils.log_handler import PackageFilter, QLogHandler
 from utils.logger import setup_logging
 from utils.bundle_dir import BUNDLE_DIR
 from utils.fix_asyncio import apply_asyncio_fix
-from utils.instance_lock import acquire_lock
+from utils import instance_lock
+from utils.instance_activation import listen_for_reopen, request_reopen
 from visual.fonts import load_fonts
 
 # --- Startup Helpers ---
@@ -92,7 +93,7 @@ def handle_startup_error(e: Exception):
 def perform_pre_boot_checks():
     """Handles tasks that must run before QApplication is initialized."""
     apply_asyncio_fix()
-    acquire_lock()  # Ensures only one instance is running
+    instance_lock.acquire_lock(on_busy=request_reopen)
 
 
 def handle_updates() -> bool:
@@ -410,6 +411,8 @@ def main():
         attach(runtime)
         runtime.start()
     attach(runtime)
+    # Resolve the current runtime after a live handoff, not the retired tray.
+    listen_for_reopen(app, instance_lock.LOCK_FILE_PATH, lambda: runtime.show_selected())
     runtime.start()
 
     # Run the application event loop

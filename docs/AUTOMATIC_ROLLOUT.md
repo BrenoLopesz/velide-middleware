@@ -65,7 +65,8 @@ an allowed release setting.
    operator enables this specific installation with `--future-only`, an empty
    native Farmax connection, its merchant and an explicit account mapping for
    different issuers. No customer file edits are needed.
-3. In **Configuração / atualização do novo Velide**, confirm the new-orders-only
+3. Pilot discovery runs silently. Open **Configuração / atualização do novo Velide**
+   from the tray, confirm the new-orders-only
    message, choose **Entrar no novo Velide** with the mapped account, then
    **Concluir atualização**. A short writer pause protects the snapshot. The
    service receives bindings and fingerprints without historical order payloads,
@@ -79,6 +80,12 @@ an allowed release setting.
    through restart. Both connections continue processing their own work, including
    real ERP effects. Keep native available for native-owned orders. Restoring
    a pre-pilot backup or downgrading would lose newer ownership decisions.
+
+Closing the dashboard keeps synchronization in the tray. Launching the same
+installation's shortcut again in the same Windows session reopens the selected
+dashboard. Maintenance commands still require the application to be stopped.
+After a side-by-side rehearsal, check that normal shortcuts and startup entries
+point to the active installation: separate folders have separate locks.
 
 `FUTURE_ONLY` is distinct from full migration (`ENABLED`). Old clients reject
 the new state. Verification and package application reject mode changes. CDS

@@ -8,15 +8,15 @@ LOCK_FILE_PATH = os.path.join(BUNDLE_DIR, "resources", "velide.lock")
 _lock_file_handle = None
 
 
-def acquire_lock():
+def acquire_lock(on_busy=None):
     """
     Attempts to acquire an exclusive lock on the lock file.
 
     If the lock is acquired successfully, it registers a cleanup function
     to release the lock on exit.
 
-    If the lock cannot be acquired (another instance is running), it shows
-    an error message and exits the application.
+    On contention only the GUI may request reopening the owner. Maintenance
+    commands must exit with an error instead of looking like they succeeded.
     """
     global _lock_file_handle
     try:
@@ -34,9 +34,12 @@ def acquire_lock():
         # If locking fails (errno 13: Permission denied, often means locked)
         # or any other IOError occurs during locking attempt
         if e.errno == 13 or isinstance(e, BlockingIOError):
-            show_already_running_message()
             if _lock_file_handle is not None:
                 os.close(_lock_file_handle)
+                _lock_file_handle = None
+            if on_busy is not None and on_busy(LOCK_FILE_PATH):
+                sys.exit(0)
+            print("O Velide Middleware já está em execução. Abra-o pelo ícone ao lado do relógio.")
             sys.exit(1)  # Exit indicating an error
         else:
             # Handle other potential IOErrors during file open/lock
@@ -75,24 +78,3 @@ def release_lock():
         except Exception as e:
             # Log error during release if necessary
             print(f"Error releasing lock: {e}")
-
-
-def show_already_running_message():
-    """
-    Displays a simple message box informing the user that another instance
-    is already running. Requires QApplication to be initialized if used
-    after app creation, but we aim to call acquire_lock *before* it.
-    If called before QApplication, it might not display correctly or at all.
-    Consider a simpler print statement or a platform-specific message box
-    if QApplication isn't guaranteed.
-    """
-    # Using QMessageBox might be problematic if QApplication isn't initialized.
-    # A simple print might be more reliable if called very early.
-    print("Error: Another instance of vel2farmax is already running.")
-    # TODO: Add this message box
-    # msgBox = QMessageBox()
-    # msgBox.setIcon(QMessageBox.Warning)
-    # msgBox.setWindowTitle("Application Already Running")
-    # msgBox.setText("Another instance of vel2farmax is already running.")
-    # msgBox.setStandardButtons(QMessageBox.Ok)
-    # msgBox.exec_()

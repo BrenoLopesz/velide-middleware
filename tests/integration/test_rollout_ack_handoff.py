@@ -61,6 +61,24 @@ def test_restarted_pilot_requires_login_before_finish_and_explains_intake(rollou
     assert controller.finish.isEnabled()
 
 
+@pytest.mark.parametrize("pilot", [True, False])
+def test_background_discovery_and_cancel_do_not_interrupt_pilot_cashier(rollout, controllers, pilot):
+    coordinator, server, _, _, _ = rollout
+    coordinator.cancel()
+    server.future_only = pilot
+    controller, graph, _ = controllers(coordinator, server, "legacy", "legacy-access")
+    controller.tick()
+    assert controller.dialog.isVisible() == (not pilot)
+    controller.action.trigger()
+    assert controller.dialog.isVisible() and controller.login.isEnabled()
+    controller.dialog.close()
+    assert not controller.dialog.isVisible()
+    controller.tick()
+    assert controller.dialog.isVisible() == (not pilot)
+    assert controller.coordinator.state["state"] == "AWAITING_LOGIN"
+    assert not graph.paused and not controller.finish.isEnabled()
+
+
 @pytest.mark.parametrize("failure,reason", [
     ("deadline", "expirado"),
     ("expired_token", "expirado"),

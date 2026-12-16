@@ -176,8 +176,12 @@ class RolloutController(QObject):
         if self._retired:
             return
         self._perform(self.coordinator.discover if self.coordinator else lambda: None)
-        if self.coordinator and self.coordinator.state["state"] in {"AWAITING_LOGIN", "PREPARED"}:
-            self.dialog.show()
+        if self.coordinator:
+            state = self.coordinator.state
+            # Operators open the pilot from the tray. Background discovery,
+            # including the retry after closing it, must not interrupt a sale.
+            if not state.get("future_only") and state["state"] in {"AWAITING_LOGIN", "PREPARED"}:
+                self.dialog.show()
         self.schedule()
 
     def schedule(self):
