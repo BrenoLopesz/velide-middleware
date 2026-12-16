@@ -38,6 +38,9 @@ class FarmaxSale(BaseModel):
     concluded: Optional[str] = Field(default=None, alias="concluido")
     delivery_exists: Optional[bool] = None
     delivery_deleted: bool = False
+    # Only the full repository snapshot can establish this. Never infer it
+    # from delivery_exists, including when reading pre-upgrade snapshots.
+    pending_delivery: Optional[bool] = None
 
 
 class FarmaxDelivery(BaseModel):

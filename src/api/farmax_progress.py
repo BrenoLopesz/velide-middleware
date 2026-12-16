@@ -3,6 +3,41 @@ from connectors.farmax.identity import normalize_farmax_id
 from connectors.farmax.sale_status import KNOWN, item_status
 
 
+def _whole_presale(snapshot, status, concluded):
+    items = snapshot.get("items") or []
+    ledger = snapshot.get("ledger") or []
+    return (snapshot.get("accepted") and snapshot.get("snapshot_complete") and bool(items)
+            and len(items) == len(ledger) and all(entry["status"] == status for entry in ledger)
+            and all(item.get("status") == status and item.get("concluded") == concluded
+                    and item.get("sale_type") == "V" and item.get("delivery_exists") is True
+                    and not item.get("delivery_deleted") for item in items))
+
+
+def retained_presale_void(current, history):
+    """The cashier's Del can leave ENTREGAS intact. I/S alone is ambiguous.
+
+    History is newest first, bounded to the two preceding changed snapshots.
+    RC7–9 can already have recorded the final I/S as unresolved. Only cross
+    that one identical state, never search backwards for a convenient E.
+    """
+    if not _whole_presale(current, "I", "S") or not all(
+            item.get("pending_delivery") is True for item in current["items"]):
+        return False
+    if not history or history[0].get("source_context") != current["source_context"]:
+        return False
+    prior = history[0]
+    if prior.get("decision") == "UNRESOLVED":
+        if (len(history) < 2 or not _whole_presale(prior, "I", "S")
+                or prior["ledger"] != current["ledger"]
+                or any("pending_delivery" in item for item in prior["items"])):
+            return False
+        prior = history[1]
+    return (prior.get("decision") == "ACTIVE" and _whole_presale(prior, "E", "N")
+            and prior.get("source_context") == current["source_context"]
+            and [entry["key"] for entry in prior["ledger"]] == [entry["key"] for entry in current["ledger"]]
+            and all(item.get("pending_delivery", True) is True for item in prior["items"]))
+
+
 def correlate_progress(internal, expected, previous, progress, adopted=False):
     previous = previous or {}
     result = dict(progress, accepted=False)

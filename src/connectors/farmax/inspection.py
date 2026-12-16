@@ -1,5 +1,6 @@
 """Offline, one-reference diagnosis. No schema setup, token reads or sync workers."""
 from contextlib import closing
+import json
 from pathlib import Path
 import sqlite3
 
@@ -30,8 +31,15 @@ def _journal(profile, key, identity):
             source_review IS NOT NULL AS revisao FROM SyncOrders WHERE scope=? AND internal_id=?""",
                            (scope, key)).fetchone()
         mapped = db.execute("SELECT 1 FROM DeliveryMapping WHERE internal_delivery_id=?", (key,)).fetchone()
+        observations = []
+        for row in db.execute("""SELECT evidence FROM SyncFarmaxEvents WHERE scope=? AND internal_id=?
+                ORDER BY sequence DESC LIMIT 3""", (scope, key)):
+            event = json.loads(row[0])
+            observations.append(dict(aceita=event.get("accepted"), decisao=event.get("decision"),
+                                     itens=event.get("total_items"), pre_venda_cancelada=bool(event.get("presale_void")),
+                                     situacoes=sorted({entry["status"] for entry in event.get("ledger", [])})))
         return {"origem": dict(receipt) if receipt else None, "pedido": dict(order) if order else None,
-                "mapeado": bool(mapped)}
+                "mapeado": bool(mapped), "ultimas_leituras": observations}
 
 
 def _farmax(source, sale):
@@ -42,8 +50,10 @@ def _farmax(source, sale):
             cursor = db.cursor()
             cursor.execute("SELECT FIRST 2 CD_FILIAL FROM PARAMETROS")
             branches = [row[0] for row in cursor.fetchall()]
-            cursor.execute("SELECT FIRST 2 CD_FILIAL, STATUS, DATA FROM ENTREGAS WHERE CD_VENDA=?", (sale,))
-            deliveries = [dict(filial=row[0], status=row[1], data=row[2]) for row in cursor.fetchall()]
+            cursor.execute("""SELECT FIRST 2 CD_FILIAL, STATUS, DATA, HORA_SAIDA, HORA_CHEGADA
+                FROM ENTREGAS WHERE CD_VENDA=?""", (sale,))
+            deliveries = [dict(filial=row[0], status=row[1], data=row[2], com_saida=row[3] is not None,
+                               com_chegada=row[4] is not None) for row in cursor.fetchall()]
             cursor.execute("""SELECT CD_FILIAL, STATUS, CONCLUIDO, ENTREGA, TIPO_VENDA, DATA_CAIXA, HORA, COUNT(*)
                 FROM VENDAS WHERE CD_VENDA=? GROUP BY 1,2,3,4,5,6,7""", (sale,))
             items = [dict(filial=row[0], status=row[1], concluido=row[2], entrega=row[3], tipo_venda=row[4],

@@ -538,10 +538,13 @@ class FarmaxRepository:
                                    and sum(row.get("id") == latest.id for row in logs) == 1)
                     except (ValueError, TypeError):
                         pass
+                pending = (complete and len(delivery_rows) == 1 and delivery_rows[0]["status"] == "S"
+                           and delivery_rows[0]["hora_saida"] is None and delivery_rows[0]["hora_chegada"] is None)
                 for row in items or [{"cd_venda": sale_id, "status": None, "item_present": False}]:
                     try:
                         result.append(FarmaxSale.model_validate(dict(row, delivery_exists=bool(delivery_rows),
-                            delivery_deleted=deleted, evidence_complete=complete, removal_evidence=logs,
+                            delivery_deleted=deleted, pending_delivery=pending and row.get("entrega") == "S",
+                            evidence_complete=complete, removal_evidence=logs,
                             source_context=context, snapshot_item_count=len(items))))
                     except ValidationError:
                         # Keep an invalid sentinel in this sale's complete group;

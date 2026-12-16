@@ -162,8 +162,9 @@ def test_pilot_two_pollers_restart_switch_back_and_route_original_owner(
             assert conn.execute(text("SELECT COUNT(*) FROM ENTREGAS WHERE STATUS='S'")).scalar() == 3
 
 
+@pytest.mark.parametrize("retain_delivery", [False, True])
 def test_delivery_presale_reaches_native_api_once_before_checkout_and_can_be_removed(
-        firebird, tmp_path, monkeypatch, qtbot, worker_event_loop_policy):  # noqa: F811
+        firebird, tmp_path, monkeypatch, qtbot, worker_event_loop_policy, retain_delivery):  # noqa: F811
     repo, engine = firebird
     with engine.begin() as conn:
         conn.execute(text("DELETE FROM CAIXA"))
@@ -214,15 +215,21 @@ def test_delivery_presale_reaches_native_api_once_before_checkout_and_can_be_rem
         session.wait(lambda: not poller._is_processing_cycle and not session.dispatcher._busy)
         poller.stop()
         assert len(imports) == 1
+        opened = cancellation_progress(repo.fetch_sales_statuses_by_id((123,)))
+        assert session.journal.record_farmax_progress("123", opened)["decision"] == "ACTIVE"
         with engine.begin() as conn:
             conn.execute(text("UPDATE VENDAS SET STATUS='I',CONCLUIDO='S'"))
-            conn.execute(text("DELETE FROM ENTREGAS"))
+            if not retain_delivery:
+                conn.execute(text("DELETE FROM ENTREGAS"))
         evidence = cancellation_progress(repo.fetch_sales_statuses_by_id((123,)))
-        assert evidence["decision"] == "CANCEL"
+        assert evidence["decision"] == ("UNRESOLVED" if retain_delivery else "CANCEL")
         session.strategy._source_progress("123", evidence)
         session.assert_cancel_waiting_for_server()
         session.release_and_assert_ack()
         assert len(imports) == len(server.cancellations) == 1
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT STATUS FROM ENTREGAS")).all() == ([("S",)] if retain_delivery else [])
+            assert not conn.execute(text("SELECT 1 FROM CAIXA")).all()
     finally:
         poller.stop()
         session.close()

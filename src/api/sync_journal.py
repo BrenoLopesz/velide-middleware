@@ -641,6 +641,37 @@ class SyncJournal:
             return False
         return conn.execute("SELECT 1 FROM UpgradeInstallation WHERE id=1 AND scope=? AND legacy_adopted=1", (self.scope,)).fetchone() is not None
 
+    def _presale_void(self, conn, row, evidence, previous):
+        from api.farmax_progress import retained_presale_void
+
+        if not (evidence["accepted"] and evidence["decision"] == "UNRESOLVED"
+                and row["payload"] and not row["source_review"] and previous
+                and all(item.get("pending_delivery") is True and item.get("status") == "I"
+                        for item in evidence["items"])):
+            return False
+        if previous.get("presale_void") and previous["items"] == evidence["items"]:
+            return True
+        if previous == evidence:
+            return False
+        internal = row["internal_id"]
+        if (row["cancellation"] != "NONE" or row["submission"] == "TERMINAL"
+                or row["authority_conflict_revision"] or not self._executable(internal)):
+            return False
+        if row["effect_authority"]:
+            authority = json.loads(row["effect_authority"])
+            facts = authority.get("facts") or {}
+            if (authority.get("blocked") or facts.get("deliveryStatus") != "PENDING"
+                    or facts.get("execution") or facts.get("heldAt") or facts.get("retainedOutcome")):
+                return False
+        if row["external_id"] and not conn.execute("""SELECT 1 FROM DeliveryMapping
+                WHERE internal_delivery_id=? AND external_delivery_id=? AND status=?""",
+                (internal, row["external_id"], DeliveryStatus.ADDED.value)).fetchone():
+            return False
+        events = conn.execute("""SELECT evidence FROM SyncFarmaxEvents WHERE scope=? AND internal_id=?
+            ORDER BY sequence DESC LIMIT 2""", (self.scope, internal))
+        history = [json.loads(event[0]) for event in events]
+        return bool(history and history[0] == previous and retained_presale_void(evidence, history))
+
     def record_farmax_progress(self, internal, progress):
         from api.farmax_progress import correlate_progress
         internal = normalize_farmax_id(internal)
@@ -654,6 +685,9 @@ class SyncJournal:
             previous = json.loads(row["farmax_progress"] or "{}")
             expected = json.loads(row["source_context"]) if row["source_context"] else payload.get("source_context")
             evidence = correlate_progress(internal, expected, previous, progress, self._legacy_adopted(conn))
+            if self._presale_void(conn, row, evidence, previous):
+                evidence.update(decision="CANCEL", presale_void=True,
+                                reason="Pré-venda de entrega cancelada no Farmax antes da saída.")
             changed = encode(evidence) != encode(previous)
             if changed:
                 conn.execute("INSERT INTO SyncFarmaxEvents(scope,internal_id,evidence) VALUES(?,?,?)", (self.scope, internal, encode(evidence)))
@@ -702,7 +736,9 @@ class SyncJournal:
                 FROM SyncOrders WHERE scope=? AND internal_id=?""", (self.scope, internal)).fetchone()
         if changed:
             logger = logging.getLogger(__name__)
-            if evidence["accepted"] and evidence.get("cancelled_items"):
+            if evidence.get("presale_void"):
+                logger.info("Pedido %s: %s", internal, evidence["reason"])
+            elif evidence["accepted"] and evidence.get("cancelled_items"):
                 logger.info("Pedido %s: %s/%s itens cancelados (%.1f%%). %s", internal,
                             evidence["cancelled_items"], evidence["total_items"], evidence["percentage"],
                             "Cancelamento identificado no Farmax." if evidence["decision"] == "CANCEL" else "A entrega permanece ativa.")
