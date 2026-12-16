@@ -125,6 +125,117 @@ def test_presale_removal_requires_correlated_delete_and_final_item_evidence(tmp_
     assert journal.claim()["operation"] == "DELETE"
 
 
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_retained_pending_delivery_needs_same_open_e_presale_through_restart(tmp_path, presale, upgrade):
+    repo, engine = presale
+    journal = seeded(tmp_path, repo, scope="legacy|Farmax")
+    assert journal.claim()["operation"] == "ADD" and journal.imported("123", "remote")
+
+    def observe(old=False):
+        evidence = cancellation_progress(repo.fetch_sales_statuses_by_id((123,)))
+        if old:
+            for item in evidence["items"]:
+                del item["pending_delivery"]
+        return journal.record_farmax_progress("123", evidence)
+
+    opened = observe(upgrade)
+    assert opened["decision"] == "ACTIVE"
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE VENDAS SET STATUS='I',CONCLUIDO='S'"))
+    if upgrade:
+        assert observe(True)["decision"] == "UNRESOLVED"
+        assert journal.claim() is None
+    journal = SyncJournal(journal.path, journal.scope)
+    result = observe()
+    if opened["ledger"][0]["status"] == "P":
+        assert result["decision"] == "UNRESOLVED" and journal.claim() is None
+        return
+    assert result["request_cancel"] and result["presale_void"]
+    assert not observe()["changed"]
+    claim = journal.claim()
+    assert (claim["operation"], claim["external_id"]) == ("DELETE", "remote")
+    assert journal.cancelled("123", claim["attempts"], claim["cancellation_request_id"])
+    assert not observe()["request_cancel"] and journal.claim() is None
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT STATUS FROM ENTREGAS")).one() == ("S",)
+        assert not conn.execute(text("SELECT * FROM CAIXA")).all()
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE VENDAS SET STATUS='S',CONCLUIDO='S'",
+    "UPDATE VENDAS SET ID_PRODUTO=999 WHERE ORDEM=2",
+    "DELETE FROM VENDAS WHERE ORDEM=1",
+    "UPDATE VENDAS SET CD_FILIAL=2",
+    "UPDATE VENDAS SET ENTREGA='N' WHERE ORDEM=2",
+    "UPDATE VENDAS SET TIPO_VENDA='P'",
+    "UPDATE ENTREGAS SET STATUS='R'",
+    "UPDATE ENTREGAS SET HORA_SAIDA='11:01:00'",
+    "UPDATE ENTREGAS SET HORA_CHEGADA='11:02:00'",
+    "INSERT INTO ENTREGAS SELECT * FROM ENTREGAS",
+    "DELETE FROM ENTREGAS",
+    None,
+])
+def test_inactive_items_cannot_cancel_from_ambiguous_evidence(tmp_path, farmax_stack, change):
+    repo, engine = farmax_stack
+    pending(engine)
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE VENDAS SET STATUS='E',CONCLUIDO='N'"))
+    journal = seeded(tmp_path, repo, scope="legacy|Farmax")
+    assert journal.claim()["operation"] == "ADD" and journal.imported("123", "remote")
+
+    def observe():
+        return journal.record_farmax_progress("123", cancellation_progress(repo.fetch_sales_statuses_by_id((123,))))
+
+    if change:
+        assert observe()["decision"] == "ACTIVE"
+        with engine.begin() as conn:
+            conn.execute(text(change))
+        if "STATUS='S'" in change:
+            assert observe()["decision"] == "ACTIVE"
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE VENDAS SET STATUS='I',CONCLUIDO='S'"))
+    for _ in range(2):
+        assert not observe()["request_cancel"]
+        assert journal.claim() is None
+
+
+@pytest.mark.parametrize("barrier", ["departure", "identity", "rejected", "review", "historical", "partial"])
+def test_retained_delivery_void_does_not_override_conflicting_history(tmp_path, farmax_stack, barrier):
+    repo, engine = farmax_stack
+    pending(engine)
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE VENDAS SET STATUS='E',CONCLUIDO='N'"))
+    journal = seeded(tmp_path, repo, scope="legacy|Farmax")
+    assert journal.claim()["operation"] == "ADD" and journal.imported("123", "remote")
+
+    def observe():
+        return journal.record_farmax_progress("123", cancellation_progress(repo.fetch_sales_statuses_by_id((123,))))
+
+    assert observe()["decision"] == "ACTIVE"
+    if barrier == "departure":
+        assert journal.enqueue_effect("123", "route", "IN_ROUTE", dict(
+            execution_id="route", occurred_at="2026-11-11T15:00:00Z", courier="courier"))
+    elif barrier == "historical":
+        journal._farmax_holds.add("123")
+    elif barrier == "review":
+        journal.source_review("123", {"message": "review"})
+    elif barrier == "rejected":
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE VENDAS SET CD_FILIAL=2"))
+        assert not observe()["accepted"]
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE VENDAS SET CD_FILIAL=1"))
+    elif barrier == "identity":
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE VENDAS SET HORA='11:00:01'"))
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE VENDAS SET STATUS='I',CONCLUIDO='S'"))
+        if barrier == "partial":
+            conn.execute(text("UPDATE VENDAS SET STATUS='E',CONCLUIDO='N' WHERE ORDEM=2"))
+    assert not observe()["request_cancel"]
+    assert journal.get_order("123")["cancellation"] == "NONE"
+
+
 def test_missing_delivery_rechecks_without_confusing_it_with_duplicate_or_cancellation(tmp_path, presale, caplog):
     _, engine = presale
     journal = SyncJournal(str(tmp_path / "source.db"), "legacy|Farmax")

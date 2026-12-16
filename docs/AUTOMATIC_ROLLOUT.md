@@ -113,6 +113,19 @@ also requires one matching local `ENTREGAS` row with `STATUS='S'` inside
 the intake window. An open item alone never creates a delivery. Departure
 can precede checkout; completion waits for Farmax to close the pré-venda.
 
+Farmax can retain the pending delivery after **Del – Cancelar Pré-venda**.
+An inactive item (`I`) alone is inconclusive. The journal requires a complete
+open `E/N/V` observation immediately followed by the same complete set of items
+as `I/S/V`, all still marked for delivery, with the same sale identity and one
+pending delivery without departure or arrival. An older version may have
+already recorded one matching unresolved `I/S/V` snapshot. The journal checks
+only those adjacent observations; it does not search history for an older
+open sale. A conflicting identity, an intervening checkout, route evidence or
+a missing item requires review. Only the owning connection can dispatch the
+cancellation. The retained Farmax delivery and cashier records are not edited.
+`--inspect-farmax` reports up to three recent changed observations, newest
+first, without addresses or customer details.
+
 ## Fresh installation interface
 
 The actual installer template is **`resources/config_example.yml`**:
