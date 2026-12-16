@@ -3,27 +3,31 @@
 Only the rollout server and remote delivery responses are synthetic. No
 credentials, merchant data or installed configuration are used.
 """
+import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 
+import httpx
 import pytest
 from PyQt5.QtCore import QThreadPool
 from sqlalchemy import text
 
 from api.sqlite_manager import SQLiteManager
 from backend_profiles import ownership_for, prepare_profile_state, select_backend
+from connectors.farmax.cancellation import cancellation_progress
 from connectors.farmax.errors import FarmaxWaitingError
 from connectors.farmax.farmax_delivery_ingestor import FarmaxDeliveryIngestor
 from connectors.farmax.farmax_repository import FarmaxRepository
 from local_upgrade import upgrade_installation
 from main import build_services
-from test_farmax_end_to_end import COURIER, native_state
+from test_farmax_end_to_end import (CONNECTION, COURIER, MERCHANT, NativeHttp, Session, native_state,
+                                   worker_event_loop_policy as worker_event_loop_policy)
 from test_firebird_dialect import firebird as firebird
 from test_middleware_rollout import rollout as rollout
 
 
-def insert_sale(engine, sale, day, presale=False):
+def insert_sale(engine, sale, day, presale=None):
     with engine.begin() as conn:
         values = {"sale": sale, "day": day, "reference": "test-" + str(sale)}
         conn.execute(text("""INSERT INTO VENDAS
@@ -34,7 +38,8 @@ def insert_sale(engine, sale, day, presale=False):
             (CD_VENDA, CD_FILIAL, CD_CLIENTE, NOME, BAIRRO, DATA, STATUS)
             VALUES (:sale,1,10,'TESTE','Centro',:day,'S')"""), values)
         if presale:
-            conn.execute(text("UPDATE VENDAS SET STATUS='P',CONCLUIDO='N' WHERE CD_VENDA=:sale"), values)
+            conn.execute(text("UPDATE VENDAS SET STATUS=:status,CONCLUIDO='N' WHERE CD_VENDA=:sale"),
+                         {"status": presale, "sale": sale})
 
 
 @contextmanager
@@ -74,7 +79,7 @@ def desktop(qtbot, config, root, engine):
         QThreadPool.globalInstance().waitForDone()
 
 
-@pytest.mark.parametrize("presale", [False, True])
+@pytest.mark.parametrize("presale", [None, "P", "E"])
 def test_pilot_two_pollers_restart_switch_back_and_route_original_owner(
         rollout, firebird, qtbot, presale):  # noqa: F811 - imported pytest fixtures
     coordinator, server, _, bundle, _ = rollout
@@ -138,7 +143,7 @@ def test_pilot_two_pollers_restart_switch_back_and_route_original_owner(
                     native.apply_effect(effect["sequence"], effect["generation"], repo, "America/Sao_Paulo", lambda: True)
                 with engine.begin() as conn:
                     assert conn.execute(text("SELECT STATUS FROM ENTREGAS WHERE CD_VENDA=125")).scalar() == "R"
-                    assert conn.execute(text("SELECT STATUS,CONCLUIDO,HORAFINAL FROM VENDAS WHERE CD_VENDA=125")).one() == ("P", "N", None)
+                    assert conn.execute(text("SELECT STATUS,CONCLUIDO,HORAFINAL FROM VENDAS WHERE CD_VENDA=125")).one() == (presale, "N", None)
                     # Only the cashier changes the commercial sale. Neither
                     # connection may rediscover it as a second delivery.
                     conn.execute(text("UPDATE VENDAS SET STATUS='S',CONCLUIDO='S' WHERE CD_VENDA IN (124,125)"))
@@ -155,3 +160,69 @@ def test_pilot_two_pollers_restart_switch_back_and_route_original_owner(
         with engine.connect() as conn:
             assert conn.execute(text("SELECT COUNT(*) FROM DELIVERYLOG WHERE ACTION='UPDATE'")).scalar() == 2
             assert conn.execute(text("SELECT COUNT(*) FROM ENTREGAS WHERE STATUS='S'")).scalar() == 3
+
+
+def test_delivery_presale_reaches_native_api_once_before_checkout_and_can_be_removed(
+        firebird, tmp_path, monkeypatch, qtbot, worker_event_loop_policy):  # noqa: F811
+    repo, engine = firebird
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM CAIXA"))
+        conn.execute(text("UPDATE VENDAS SET STATUS='E',CONCLUIDO='N',TIPO_VENDA='V',HORAFINAL=NULL"))
+        conn.execute(text("UPDATE ENTREGAS SET STATUS='S',CD_ENTREGADOR=NULL,HORA_SAIDA=NULL"))
+    server, imports = NativeHttp(), []
+
+    def handle(request):
+        body = json.loads(request.content)
+        if "importIntegrationOrder" not in body["query"]:
+            return server.handle(request)
+        data = body["variables"]["input"]
+        assert request.headers["X-Merchant-ID"] == data["merchantId"] == MERCHANT
+        assert data["integration"]["externalOrderId"] == "123"
+        assert data["integration"]["connectionId"] == CONNECTION
+        assert data["integration"]["sourceContext"]["branch_id"] == "1"
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT STATUS,CONCLUIDO,HORAFINAL FROM VENDAS")).all() == [("E", "N", None)] * 2
+            assert not conn.execute(text("SELECT 1 FROM CAIXA")).all()
+        imports.append(data)
+        return httpx.Response(200, json={"data": {"importIntegrationOrder": {"success": True, "jobId": "job-123"}}})
+
+    client = httpx.AsyncClient
+
+    def http(*args, **kwargs):
+        kwargs.update(transport=httpx.MockTransport(handle), trust_env=False)
+        return client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", http)
+    session = Session(qtbot, engine, tmp_path / "native.db", server)
+    poller = FarmaxDeliveryIngestor(session.repo, session.persistence)
+    poller.error_occurred.connect(session.errors.append)
+
+    def enqueue(orders):
+        for order in orders:
+            session.dispatcher.queue_add(order.internal_id, order)
+
+    poller.orders_received.connect(enqueue)
+    try:
+        session.start()
+        poller.start()
+        session.wait(lambda: imports and session.journal.get_order("123")["job_id"] == "job-123"
+                     and not poller._is_processing_cycle)
+        poller.stop()
+        session.journal.native_states([native_state(123)])
+        assert session.journal.get_order("123")["submission"] == "IMPORTED"
+        poller.start()
+        session.wait(lambda: not poller._is_processing_cycle and not session.dispatcher._busy)
+        poller.stop()
+        assert len(imports) == 1
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE VENDAS SET STATUS='I',CONCLUIDO='S'"))
+            conn.execute(text("DELETE FROM ENTREGAS"))
+        evidence = cancellation_progress(repo.fetch_sales_statuses_by_id((123,)))
+        assert evidence["decision"] == "CANCEL"
+        session.strategy._source_progress("123", evidence)
+        session.assert_cancel_waiting_for_server()
+        session.release_and_assert_ack()
+        assert len(imports) == len(server.cancellations) == 1
+    finally:
+        poller.stop()
+        session.close()

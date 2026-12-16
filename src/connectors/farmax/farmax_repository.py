@@ -14,7 +14,7 @@ from sqlalchemy import text
 
 from connectors.farmax.identity import normalize_farmax_id
 from connectors.farmax.errors import FarmaxDeliveryMissing, FarmaxEvidenceError, FarmaxWaitingError, FarmaxMappingMissing
-from connectors.farmax.sale_status import ACTIVE, item_status
+from connectors.farmax.sale_status import ACTIVE, PRESALE_TYPES, item_status
 from models.farmax_models import DeliveryLog, FarmaxDelivery, FarmaxDeliveryman, FarmaxSale
 from services.integration_recovery import RecoveryBlocked, digest, recorded_time
 
@@ -182,9 +182,8 @@ class FarmaxRepository:
                     .format(row["status"], row["concluido"], row["tipo_venda"], row["entrega"]))
             if status in ACTIVE and row["tipo_venda"] != "D":
                 active.append(row)
-        # A delivery can leave before checkout. Never turn a P into a sale,
-        # or acknowledge completion while Farmax still owns that transition.
-        if completing and any(row["status"] == "P" for row in active):
+        # Departure can precede checkout. Only Farmax can close a pré-venda.
+        if completing and any(row["status"] in PRESALE_TYPES for row in active):
             raise FarmaxWaitingError("Aguardando a finalização da pré-venda no caixa do Farmax.")
         if not active:
             if wait_for_active:

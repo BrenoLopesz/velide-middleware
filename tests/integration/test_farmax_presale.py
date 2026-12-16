@@ -17,12 +17,12 @@ from test_farmax_delivery_repairs import payload, pending
 from test_restored_write_fences import seeded
 
 
-@pytest.fixture
-def presale(farmax_stack):
+@pytest.fixture(params=["P", "E"])
+def presale(farmax_stack, request):
     repo, engine = farmax_stack
     pending(engine)
     with engine.begin() as conn:
-        conn.execute(text("UPDATE VENDAS SET STATUS='P',CONCLUIDO='N',HORAFINAL=NULL"))
+        conn.execute(text("UPDATE VENDAS SET STATUS=:code,CONCLUIDO='N',HORAFINAL=NULL"), {"code": request.param})
         conn.execute(text("DELETE FROM CAIXA"))
     return repo, engine
 
@@ -31,13 +31,15 @@ def test_open_presale_legacy_departure_and_early_completion_do_not_check_out(pre
     repo, engine = presale
     assert repo.fetch_pending_ids() == [123]
     assert len(repo.fetch_deliveries_by_id((123,))) == 1
+    with engine.connect() as conn:
+        original = conn.execute(text("SELECT STATUS,CONCLUIDO,HORAFINAL FROM VENDAS")).all()
     zone = "America/Sao_Paulo"
     assert repo.apply_delivery_effect(123, payload(repo, "IN_ROUTE"), zone) == "DEPARTURE_FIELDS_MATCH"
     done = payload(repo)
     with pytest.raises(FarmaxWaitingError, match="pré-venda"):
         repo.apply_delivery_effect(123, done, zone)
     with engine.begin() as conn:
-        assert conn.execute(text("SELECT STATUS,CONCLUIDO,HORAFINAL FROM VENDAS")).all() == [("P", "N", None)] * 2
+        assert conn.execute(text("SELECT STATUS,CONCLUIDO,HORAFINAL FROM VENDAS")).all() == original
         assert conn.execute(text("SELECT STATUS,HORA_CHEGADA FROM ENTREGAS")).one() == ("R", None)
         assert not conn.execute(text("SELECT * FROM CAIXA")).all()
         conn.execute(text("UPDATE VENDAS SET STATUS='S',CONCLUIDO='S',HORAFINAL='11:30:00'"))
@@ -58,6 +60,20 @@ def test_unsupported_item_never_hidden_by_eligible_presale(presale, condition):
     assert progress["decision"] == "UNRESOLVED" and progress["unknown_items"] == 1
 
 
+@pytest.mark.parametrize("sale_type", ["P", "R", "M"])
+def test_delivery_presale_does_not_inherit_other_open_sale_types(farmax_stack, sale_type):
+    repo, engine = farmax_stack
+    pending(engine)
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE VENDAS SET STATUS='P',CONCLUIDO='N',TIPO_VENDA=:kind"), {"kind": sale_type})
+    assert repo.fetch_deliveries_by_id((123,))
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE VENDAS SET STATUS='E' WHERE ORDEM=2"))
+    with pytest.raises(FarmaxEvidenceError, match="STATUS='E'"):
+        repo.fetch_deliveries_by_id((123,))
+    assert cancellation_progress(repo.fetch_sales_statuses_by_id((123,)))["decision"] == "UNRESOLVED"
+
+
 @pytest.mark.parametrize("sent", [False, True])
 def test_open_presale_partial_then_full_cancellation(tmp_path, presale, sent):
     repo, engine = presale
@@ -71,6 +87,7 @@ def test_open_presale_partial_then_full_cancellation(tmp_path, presale, sent):
 
     initial = observe()
     assert initial["decision"] == "ACTIVE" and initial["active_items"] == 2
+    assert initial["accepted"] and initial["unknown_items"] == 0
     with engine.begin() as conn:
         conn.execute(text("UPDATE VENDAS SET STATUS='C' WHERE ORDEM=2"))
     assert repo.fetch_deliveries_by_id((123,))
