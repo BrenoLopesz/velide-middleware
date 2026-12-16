@@ -3,6 +3,7 @@ from typing import Any, Tuple
 from datetime import datetime, time
 from PyQt5.QtCore import QRunnable, QObject, pyqtSignal
 
+from connectors.farmax.errors import FarmaxWaitingError
 from connectors.farmax.farmax_repository import FarmaxRepository
 
 
@@ -102,6 +103,12 @@ class FarmaxWorker(QRunnable):
             # 3. Emit the success signal with the result
             self.signals.success.emit(result)
 
+        except FarmaxWaitingError as wait:
+            # The updater must persist the wait for retry, not report a failed
+            # ERP write. Other worker clients use the string signal to resume.
+            if self.method_name != "observe":
+                self.signals.error.emit(str(wait))
+            self.signals.failure.emit({"message": str(wait), "kind": wait.kind})
         except Exception as error:
             error_msg = f"Falha ao executar '{self.method_name}' no Farmax: {error}"
             self.logger.exception(error_msg)

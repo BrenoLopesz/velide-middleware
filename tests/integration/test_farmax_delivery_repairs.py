@@ -74,7 +74,7 @@ def test_existing_arrival_preserved_and_manual_return_not_a_velide_completion(fa
     repo, engine = farmax_stack
     with engine.begin() as conn:
         conn.execute(text("UPDATE ENTREGAS SET STATUS='V',HORA_CHEGADA='12:55:00'"))
-    with pytest.raises(FarmaxWaitingError, match="authoritative Velide"):
+    with pytest.raises(FarmaxWaitingError, match="confirmação da entrega pelo Velide"):
         repo.apply_delivery_effect(123, payload(repo, "IN_ROUTE"), "America/Sao_Paulo")
     assert repo.apply_delivery_effect(123, payload(repo), "America/Sao_Paulo") == "COMPLETED_FIELDS_MATCH"
     with engine.connect() as conn:
@@ -149,7 +149,7 @@ def test_item_set_change_needs_explicit_journal_adoption(farmax_stack):
     original = payload(repo)
     with engine.begin() as conn:
         conn.execute(text("UPDATE VENDAS SET ORDEM=3 WHERE ID_PRODUTO=102"))
-    with pytest.raises(FarmaxWaitingError, match="item set"):
+    with pytest.raises(FarmaxWaitingError, match="conferência dos itens"):
         repo.apply_delivery_effect(123, original, "America/Sao_Paulo")
     adopted = payload(repo)
     assert repo.apply_delivery_effect(123, adopted, "America/Sao_Paulo") == "COMPLETED_FIELDS_MATCH"
@@ -281,7 +281,7 @@ def test_adopted_original_still_rejects_ambiguous_live_identity(farmax_stack):
     request = payload(repo, source_context=None, legacy_adopted=True)
     with engine.begin() as conn:
         conn.execute(text("INSERT INTO ENTREGAS SELECT * FROM ENTREGAS"))
-    with pytest.raises(FarmaxEvidenceError, match="exactly one delivery"):
+    with pytest.raises(FarmaxEvidenceError, match="Mais de uma entrega"):
         repo.apply_delivery_effect(123, request, "America/Sao_Paulo")
 
 
@@ -350,7 +350,7 @@ def test_removed_cancelled_item_resumes_after_correlated_key_refresh(farmax_stac
     assert repo.apply_delivery_effect(123, dict(request, operation="IN_ROUTE", completed_at=None), "America/Sao_Paulo") == "DEPARTURE_FIELDS_MATCH"
     with engine.begin() as conn:
         conn.execute(text("DELETE FROM VENDAS WHERE STATUS='C'"))
-    with pytest.raises(FarmaxWaitingError, match="correlated source item set"):
+    with pytest.raises(FarmaxWaitingError, match="conferência dos itens"):
         repo.apply_delivery_effect(123, request, "America/Sao_Paulo")
     progress = cancellation_progress(repo.fetch_sales_statuses_by_id((123,)))
     assert progress["snapshot_complete"] and progress["decision"] == "ACTIVE"
