@@ -1,4 +1,5 @@
 """Real local cutover/receipt recovery; only HTTP and the runtime graph are doubles."""
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +13,7 @@ from models.exceptions import NetworkError, TokenPollingError
 from services.rollout_controller import RolloutController
 from utils.access_token import AccessToken
 from utils.device_code import DeviceCode
+from utils.log_messages import dashboard_message
 
 
 rollout = rollout_fixtures.rollout
@@ -66,7 +68,8 @@ def test_restarted_pilot_requires_login_before_finish_and_explains_intake(rollou
     ("network", "conectar"),
 ])
 def test_pilot_device_login_can_retry_without_rediscovery_or_stale_grant(
-        rollout, controllers, monkeypatch, qtbot, failure, reason):
+        rollout, controllers, monkeypatch, qtbot, caplog, failure, reason):
+    caplog.set_level(logging.INFO, logger="workers.authorization_flow_worker")
     coordinator, server, _, bundle, _ = rollout
     server.future_only = True
     coordinator.discover()
@@ -95,7 +98,11 @@ def test_pilot_device_login_can_retry_without_rediscovery_or_stale_grant(
     qtbot.waitUntil(controller.login.isEnabled)
     assert controller.retry.isEnabled() and not controller.finish.isEnabled()
     assert reason in controller.message.text() and "Entrar no novo Velide" in controller.message.text()
-    assert not any(text in controller.message.text() for text in ("FIRST", "Traceback", "provider diagnostic"))
+    logs = [r for r in caplog.records if r.name == "workers.authorization_flow_worker"]
+    assert len(logs) == 1 and reason in dashboard_message(logs[0])
+    assert logs[0].levelno == (logging.ERROR if failure == "network" else logging.INFO)
+    for message in (controller.message.text(), dashboard_message(logs[0])):
+        assert not any(text in message for text in ("FIRST", "Traceback", "provider diagnostic", "No exception info"))
     assert len(server.calls) == calls and not graph.paused
 
     controller.login.click()

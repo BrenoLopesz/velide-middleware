@@ -86,13 +86,12 @@ class AuthorizationFlowWorker(QRunnable):
             message: The user-friendly error message.
             exception: The exception object (if any) for logging.
         """
-        stacktrace = (
-            str(exception) + "\n" + traceback.format_exc()
-            if exception
-            else "No exception info."
-        )
-        self.logger.error(f"{message} - Traceback: {stacktrace}")
-        self.signals.error.emit(message, stacktrace)
+        text = message.replace("<br/>", " ")
+        if message in (self.ERROR_CODE_EXPIRED, self.ERROR_ACCESS_DENIED):
+            self.logger.info(text)
+        else:
+            self.logger.error(text, exc_info=exception, extra={"user_message": text})
+        self.signals.error.emit(message, traceback.format_exc() if exception else "")
 
     def _get_device_code(self) -> DeviceCodeDict:
         """
@@ -155,7 +154,7 @@ class AuthorizationFlowWorker(QRunnable):
                 if e.error_code == "authorization_pending":
                     # This is normal, just continue polling
                     self.logger.debug(
-                        "Autorização pendente, continuando soliticações..."
+                        "Autorização pendente. Aguardando confirmação…"
                     )
                 elif e.error_code == "slow_down":
                     # Server is asking us to poll less frequently
@@ -163,13 +162,6 @@ class AuthorizationFlowWorker(QRunnable):
                     self.logger.warning("Servidor solicitou para ir devagar.")
                 else:
                     raise
-
-            except (NetworkError, ApiError) as e:
-                # Handle connection or unexpected server errors
-                self.logger.error(
-                    f"Parando solicitações devido à erro na rede/API: {e}"
-                )
-                raise e  # Let the main 'run' method catch and report this
 
             # Wait for the specified interval, but check for cancellation
             # to avoid a long, unnecessary sleep if stop() was called.
