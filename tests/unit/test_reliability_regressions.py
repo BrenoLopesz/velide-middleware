@@ -138,6 +138,44 @@ def test_legacy_inactive_status_cannot_hide_pending_work(persistence_stack, qtbo
     assert journal.next_effect()["internal_id"] == "124"
 
 
+def test_legacy_delete_notification_before_response_is_idempotent(persistence_stack, qtbot, caplog):
+    from services.sync_journal_service import SyncJournalService
+    from services.tracking_persistence_service import TrackingPersistenceService
+
+    with persistence_stack["db_manager"] as db:
+        db.add_delivery_mapping("remote", "123", DeliveryStatus.ADDED)
+        db.add_delivery_mapping("other", "124", DeliveryStatus.DELIVERED)
+    service = SyncJournalService(persistence_stack["db_path"], "https://legacy.invalid/|Farmax")
+    tracking = TrackingPersistenceService(persistence_stack["sqlite"], journal=service)
+    with qtbot.waitSignal(tracking.hydrated, timeout=5000):
+        tracking.initialize()
+    tracking._cleanup_service.stop_routine()
+    journal = service.journal
+    journal.cancel("123", "remote")
+    claim = journal.claim()
+    assert claim["operation"] == "DELETE"
+    assert journal.cancelled("123")
+    tracking.mark_as_cancelled("123")
+    committed = journal.get_order("123")
+    assert committed["cancellation"] == "ACKNOWLEDGED" and committed["submission"] == "TERMINAL"
+
+    # The HTTP dispatcher still needs to finish presenting the same result.
+    assert journal.cancelled("123")
+    tracking.mark_as_cancelled(123.0)
+    assert journal.get_order("123")["cancellation_request_id"] == claim["cancellation_request_id"]
+    assert journal.claim() is None
+    assert not journal.cancelled("123", claim["attempts"], claim["cancellation_request_id"])
+    assert tracking.is_archived("123") and not tracking.reserve_id("123")
+    assert not caplog.messages
+
+    tracking.mark_as_cancelled("124")
+    tracking.mark_as_cancelled("125")
+    assert [message.rsplit(": ", 1)[-1] for message in caplog.messages] == ["124", "125"]
+    with persistence_stack["db_manager"] as db:
+        assert set(db.get_all_deliveries()) == {
+            ("remote", "123", DeliveryStatus.CANCELLED), ("other", "124", DeliveryStatus.DELIVERED)}
+
+
 def test_large_partial_snapshot_summarizes_missing_without_archiving(qtbot, caplog):
     tracking = MagicMock()
     tracking.get_active_cache_snapshot.return_value = [

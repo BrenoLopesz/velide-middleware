@@ -428,6 +428,12 @@ class TrackingPersistenceService(QObject):
         """
         Updates status to CANCELLED and stops tracking to prevent further polls.
         """
+        key = self._normalize_id(internal_id)
+        # A second confirmation can arrive after the first removed the active
+        # entry. Unknown IDs and conflicting terminal states still need review.
+        if (key in self._archived_ids and key not in self._status_cache
+                and self._all_statuses.get(key) == DeliveryStatus.CANCELLED):
+            return
         # 1. Persist the status change
         self.update_status(internal_id, DeliveryStatus.CANCELLED)
         # 2. Remove from polling cache
