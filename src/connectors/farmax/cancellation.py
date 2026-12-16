@@ -7,6 +7,7 @@ from enum import Enum
 from typing import Sequence
 
 from connectors.farmax.identity import normalize_farmax_id
+from connectors.farmax.sale_status import ACTIVE, item_status
 from models.farmax_models import FarmaxSale
 
 
@@ -24,7 +25,8 @@ def cancellation_progress(items: Sequence[FarmaxSale]) -> dict:
     successive polls. Missing rows require reconciliation with retained keys.
     """
     present = [item for item in items if item.item_present]
-    statuses = [(item.status or "").strip().upper() for item in present]
+    statuses = [item_status((item.status or "").strip().upper(), item.concluded, item.sale_type)
+                for item in present]
     keys = []
     complete = bool(present) and len(present) == len(items)
     try:
@@ -36,7 +38,7 @@ def cancellation_progress(items: Sequence[FarmaxSale]) -> dict:
         complete = False
     complete = complete and all(item.evidence_complete and item.snapshot_item_count == len(present) for item in items)
     cancelled = statuses.count("C")
-    unknown = sum(status not in {"S", "V", "C", "D", "I"} for status in statuses)
+    unknown = statuses.count("UNKNOWN")
     decision = CancellationDecision.UNRESOLVED
     reason = "Evidência incompleta ou identidade de item ambígua."
     if complete and not unknown:
@@ -54,7 +56,8 @@ def cancellation_progress(items: Sequence[FarmaxSale]) -> dict:
             else:
                 decision = CancellationDecision.REMOVAL_CANDIDATE
                 reason = "Entrega removida; estado da venda requer reconciliação."
-        elif all(item.delivery_exists is True for item in items) and set(statuses) <= {"S", "V", "C", "D"} and set(statuses).intersection({"S", "V"}):
+        elif (all(item.delivery_exists is True for item in items)
+              and set(statuses) <= ACTIVE | {"C", "D"} and ACTIVE.intersection(statuses)):
             decision = CancellationDecision.ACTIVE
             reason = "Cancelamento parcial; entrega permanece ativa." if cancelled else "Entrega permanece ativa."
         else:
@@ -64,7 +67,7 @@ def cancellation_progress(items: Sequence[FarmaxSale]) -> dict:
         "reason": reason,
         "total_items": len(present),
         "cancelled_items": cancelled,
-        "active_items": sum(status in {"S", "V"} for status in statuses),
+        "active_items": sum(status in ACTIVE for status in statuses),
         "returned_items": statuses.count("D"),
         "unknown_items": unknown,
         "percentage": 100.0 * cancelled / len(present) if complete else None,

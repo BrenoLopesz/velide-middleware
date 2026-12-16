@@ -1,6 +1,7 @@
 import pytest
 from sqlalchemy import text, event
 from connectors.farmax.cancellation import classify_cancellation, CancellationDecision
+from connectors.farmax.errors import FarmaxWaitingError
 
 
 def effect(repo, operation="IN_ROUTE"):
@@ -62,7 +63,7 @@ def test_conflicting_source_never_gets_repaired(farmax_stack, sql):
 def test_completion_preserves_checkout_times_and_cashier(farmax_stack):
     repo, engine = farmax_stack
     expected = effect(repo, "DONE")
-    with pytest.raises(ValueError, match="pending"):
+    with pytest.raises(FarmaxWaitingError, match="Aguardando a atualização"):
         repo.observe_delivery_effect(123, expected, "America/Sao_Paulo")
     assert repo.apply_delivery_effect(123, expected, "America/Sao_Paulo") == "COMPLETED_FIELDS_MATCH"
     with engine.connect() as conn:

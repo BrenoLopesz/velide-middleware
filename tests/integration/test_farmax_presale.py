@@ -1,0 +1,185 @@
+"""Open Farmax sales: intake, checkout boundaries, cancellation and recovery."""
+import logging
+import sqlite3
+from unittest.mock import MagicMock
+
+import pytest
+from sqlalchemy import text
+
+from api.sqlite_manager import SQLiteManager
+from api.sync_journal import SyncJournal
+from connectors.farmax.cancellation import cancellation_progress
+from connectors.farmax.errors import FarmaxEvidenceError, FarmaxWaitingError
+from connectors.farmax.farmax_delivery_updater import FarmaxDeliveryUpdater
+from connectors.farmax.farmax_repository import FarmaxRepository
+from services.sync_journal_service import SyncJournalService
+from test_farmax_delivery_repairs import payload, pending
+from test_restored_write_fences import seeded
+
+
+@pytest.fixture
+def presale(farmax_stack):
+    repo, engine = farmax_stack
+    pending(engine)
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE VENDAS SET STATUS='P',CONCLUIDO='N',HORAFINAL=NULL"))
+        conn.execute(text("DELETE FROM CAIXA"))
+    return repo, engine
+
+
+def test_open_presale_legacy_departure_and_early_completion_do_not_check_out(presale):
+    repo, engine = presale
+    assert repo.fetch_pending_ids() == [123]
+    assert len(repo.fetch_deliveries_by_id((123,))) == 1
+    zone = "America/Sao_Paulo"
+    assert repo.apply_delivery_effect(123, payload(repo, "IN_ROUTE"), zone) == "DEPARTURE_FIELDS_MATCH"
+    done = payload(repo)
+    with pytest.raises(FarmaxWaitingError, match="pré-venda"):
+        repo.apply_delivery_effect(123, done, zone)
+    with engine.begin() as conn:
+        assert conn.execute(text("SELECT STATUS,CONCLUIDO,HORAFINAL FROM VENDAS")).all() == [("P", "N", None)] * 2
+        assert conn.execute(text("SELECT STATUS,HORA_CHEGADA FROM ENTREGAS")).one() == ("R", None)
+        assert not conn.execute(text("SELECT * FROM CAIXA")).all()
+        conn.execute(text("UPDATE VENDAS SET STATUS='S',CONCLUIDO='S',HORAFINAL='11:30:00'"))
+    assert repo.apply_delivery_effect(123, done, zone) == "COMPLETED_FIELDS_MATCH"
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT STATUS,CONCLUIDO,HORAFINAL FROM VENDAS")).all() == [("V", "S", "11:30:00")] * 2
+
+
+@pytest.mark.parametrize("condition", ["STATUS='X'", "STATUS=NULL", "CONCLUIDO='S'", "CONCLUIDO=NULL",
+                                        "TIPO_VENDA='D'", "TIPO_VENDA='T'", "TIPO_VENDA=NULL"])
+def test_unsupported_item_never_hidden_by_eligible_presale(presale, condition):
+    repo, engine = presale
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE VENDAS SET " + condition + " WHERE ORDEM=2"))
+    with pytest.raises(FarmaxEvidenceError, match="STATUS=.*CONCLUIDO=.*TIPO_VENDA="):
+        repo.fetch_deliveries_by_id((123,))
+    progress = cancellation_progress(repo.fetch_sales_statuses_by_id((123,)))
+    assert progress["decision"] == "UNRESOLVED" and progress["unknown_items"] == 1
+
+
+@pytest.mark.parametrize("sent", [False, True])
+def test_open_presale_partial_then_full_cancellation(tmp_path, presale, sent):
+    repo, engine = presale
+    journal = seeded(tmp_path, repo, scope="legacy|Farmax")
+    if sent:
+        assert journal.claim()["operation"] == "ADD"
+        assert journal.imported("123", "remote")
+
+    def observe():
+        return journal.record_farmax_progress("123", cancellation_progress(repo.fetch_sales_statuses_by_id((123,))))
+
+    initial = observe()
+    assert initial["decision"] == "ACTIVE" and initial["active_items"] == 2
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE VENDAS SET STATUS='C' WHERE ORDEM=2"))
+    assert repo.fetch_deliveries_by_id((123,))
+    partial = observe()
+    assert partial["decision"] == "ACTIVE" and partial["percentage"] == 50 and not partial["unknown_items"]
+    assert not partial["request_cancel"]
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE VENDAS SET STATUS='C'"))
+    cancelled = observe()
+    assert cancelled["decision"] == "CANCEL" and cancelled["request_cancel"]
+    assert cancelled["cancellation_request_id"] == observe()["cancellation_request_id"]
+    if sent:
+        assert journal.claim()["operation"] == "DELETE"
+    else:
+        assert journal.claim() is None and journal.get_order("123")["cancellation"] == "ACKNOWLEDGED"
+
+
+def test_presale_removal_requires_correlated_delete_and_final_item_evidence(tmp_path, presale):
+    repo, engine = presale
+    journal = seeded(tmp_path, repo, scope="legacy|Farmax")
+    assert journal.claim()["operation"] == "ADD" and journal.imported("123", "remote")
+
+    def observe():
+        return journal.record_farmax_progress("123", cancellation_progress(repo.fetch_sales_statuses_by_id((123,))))
+
+    assert observe()["decision"] == "ACTIVE"
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM ENTREGAS"))
+        conn.execute(text("INSERT INTO DELIVERYLOG VALUES(100,123,'DELETE','2026-11-11 11:02:00')"))
+    assert observe()["decision"] == "REMOVAL_CANDIDATE"
+    assert journal.claim() is None
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE VENDAS SET STATUS='I',CONCLUIDO='S'"))
+    assert observe()["request_cancel"]
+    assert journal.claim()["operation"] == "DELETE"
+
+
+def test_missing_delivery_rechecks_without_confusing_it_with_duplicate_or_cancellation(tmp_path, presale, caplog):
+    _, engine = presale
+    journal = SyncJournal(str(tmp_path / "source.db"), "legacy|Farmax")
+    repo = FarmaxRepository(engine, journal=journal)
+    journal.observe_source([("farmax:123", {"sale_id": "123"})], 5, True)
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM ENTREGAS"))
+        conn.execute(text("UPDATE VENDAS SET ENTREGA='N'"))
+    with caplog.at_level(logging.INFO):
+        assert not repo.fetch_pending_ids()
+        assert not repo.fetch_deliveries_by_id((123,))
+        assert "Nenhuma entrega encontrada" in caplog.text and "ERROR" not in caplog.text
+    assert cancellation_progress(repo.fetch_sales_statuses_by_id((123,)))["decision"] != "CANCEL"
+    assert journal.claim() is None
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE VENDAS SET ENTREGA='S'"))
+        conn.execute(text("INSERT INTO ENTREGAS(CD_VENDA,CD_FILIAL,CD_CLIENTE,NOME,DATA,STATUS) VALUES(123,1,10,'TESTE','2026-11-11','S')"))
+        conn.execute(text("INSERT INTO ENTREGAS SELECT * FROM ENTREGAS"))
+    assert not repo.fetch_deliveries_by_id((123,))
+    assert "Mais de uma entrega" in caplog.text
+    with sqlite3.connect(journal.path) as db:
+        assert db.execute("SELECT resolved FROM SyncSource WHERE source_id='farmax:123'").fetchone() == (0,)
+
+
+def test_existing_rc5_rejection_retries_after_backoff_without_replaying_insert(tmp_path, presale, monkeypatch):
+    _, engine = presale
+    path = str(tmp_path / "source.db")
+    now = [1000.]
+    monkeypatch.setattr("api.sync_journal.time.time", lambda: now[0])
+    journal = SyncJournal(path, "legacy|Farmax")
+    journal.observe_source([("farmax:123", {"sale_id": "123"})], 5, True)
+    journal.resolve_source("farmax:123", "Unknown sale item status")
+    restarted = SyncJournal(path, journal.scope)
+    assert not restarted.source_state()["pending"]
+    now[0] += 31
+    state = restarted.source_state()
+    assert state["cursor"] == 5 and [row["source_id"] for row in state["pending"]] == ["farmax:123"]
+    repo = FarmaxRepository(engine, journal=restarted)
+    assert repo.fetch_deliveries_by_id((123,))[0].sale_id == 123
+
+
+def test_existing_return_waits_quietly_then_accepts_velide_completion(tmp_path, farmax_stack, qtbot, caplog):
+    repo, engine = farmax_stack
+    journal = seeded(tmp_path, repo, scope="legacy|Farmax")
+    service = SyncJournalService(journal.path, journal.scope, source_timezone="America/Sao_Paulo")
+    updater = FarmaxDeliveryUpdater(repo, MagicMock(), service)
+    errors, successes = [], []
+    updater.update_failed.connect(lambda *args: errors.append(args))
+    updater.update_success.connect(lambda *args: successes.append(args))
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE ENTREGAS SET STATUS='V',HORA_CHEGADA='12:55:00'"))
+    start = dict(execution_id="route", occurred_at="2026-11-11T15:00:00Z", courier="courier")
+    assert journal.enqueue_effect("123", "route:start", "IN_ROUTE", start)
+    def attempts():
+        with sqlite3.connect(journal.path) as db:
+            return db.execute("SELECT attempts FROM SyncEffects WHERE operation='IN_ROUTE'").fetchone()[0]
+    caplog.set_level(logging.INFO)
+    try:
+        updater.start()
+        qtbot.waitUntil(lambda: attempts() == 1 and not updater._busy)
+        assert not journal.next_effect() and journal.get_order("123")["projection_outcome"] == "PENDING"
+        with SQLiteManager(journal.path) as db:
+            db._get_conn().execute("UPDATE SyncEffects SET retry_at=0")
+        updater._pump()
+        qtbot.waitUntil(lambda: attempts() == 2 and not updater._busy)
+        assert not errors and not successes
+        assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+        assert caplog.text.count("Aguardando a confirmação da entrega pelo Velide") == 1
+        assert journal.enqueue_effect("123", "route:done", "DONE", dict(start, occurred_at="2026-11-11T16:00:00Z"))
+        updater._pump()
+        qtbot.waitUntil(lambda: successes == [("123", "DONE")])
+        assert not errors and not journal.next_effect()
+    finally:
+        updater.stop()
+        service.pool.waitForDone()

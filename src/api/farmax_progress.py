@@ -1,5 +1,6 @@
 """Correlate full item snapshots without adding percentages across polling cycles."""
 from connectors.farmax.identity import normalize_farmax_id
+from connectors.farmax.sale_status import KNOWN, item_status
 
 
 def correlate_progress(internal, expected, previous, progress, adopted=False):
@@ -30,7 +31,8 @@ def correlate_progress(internal, expected, previous, progress, adopted=False):
         key = tuple(normalize_farmax_id(item[field]) for field in ("branch_id", "id", "item_id", "item_order"))
         if key[:2] != (context["branch_id"], internal):
             return dict(result, reason="Os itens pertencem a outra venda ou filial. Confira o pedido no Farmax.")
-        current[key] = (item.get("status") or "UNKNOWN").strip().upper()
+        current[key] = item_status((item.get("status") or "").strip().upper(),
+                                   item.get("concluded"), item.get("sale_type"))
     # A disappeared cancelled row remains evidence. Disappearance of an active
     # or never-observed row is NOT evidence of cancellation.
     for key in ledger:
@@ -38,7 +40,7 @@ def correlate_progress(internal, expected, previous, progress, adopted=False):
             ledger[key] = "UNKNOWN"
     ledger.update(current)
     cancelled = sum(status == "C" for status in ledger.values())
-    unknown = sum(status not in ("S", "V", "C", "D", "I") for status in ledger.values())
+    unknown = sum(status not in KNOWN for status in ledger.values())
     result.update(accepted=True, source_context=context,
                   ledger=[{"key": list(key), "status": ledger[key]} for key in sorted(ledger)],
                   total_items=len(ledger), cancelled_items=cancelled, unknown_items=unknown,

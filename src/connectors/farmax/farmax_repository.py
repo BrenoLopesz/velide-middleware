@@ -13,7 +13,8 @@ from pydantic import ValidationError
 from sqlalchemy import text
 
 from connectors.farmax.identity import normalize_farmax_id
-from connectors.farmax.errors import FarmaxEvidenceError, FarmaxWaitingError, FarmaxMappingMissing
+from connectors.farmax.errors import FarmaxDeliveryMissing, FarmaxEvidenceError, FarmaxWaitingError, FarmaxMappingMissing
+from connectors.farmax.sale_status import ACTIVE, item_status
 from models.farmax_models import DeliveryLog, FarmaxDelivery, FarmaxDeliveryman, FarmaxSale
 from services.integration_recovery import RecoveryBlocked, digest, recorded_time
 
@@ -128,8 +129,10 @@ class FarmaxRepository:
         branch = self._branch(conn)
         suffix = " WITH LOCK" if lock and self._engine.dialect.name.startswith("firebird") else ""
         deliveries = conn.execute(text("SELECT " + self.DELIVERY_FIELDS + " FROM ENTREGAS WHERE CD_VENDA=:id" + suffix), {"id": sale_id}).fetchall()
-        if len(deliveries) != 1:
-            raise FarmaxEvidenceError("Expected exactly one delivery across all branches")
+        if not deliveries:
+            raise FarmaxDeliveryMissing("Nenhuma entrega encontrada para esta venda no Farmax.")
+        if len(deliveries) > 1:
+            raise FarmaxEvidenceError("Mais de uma entrega encontrada para esta venda. Confira as filiais no Farmax.")
         delivery = _record(deliveries[0])
         if normalize_farmax_id(delivery["cd_filial"]) != branch:
             raise FarmaxEvidenceError("Delivery is not in the configured branch")
@@ -164,18 +167,28 @@ class FarmaxRepository:
         return context
 
     @staticmethod
-    def _ordinary_sale(sales, wait_for_active=False):
+    def _ordinary_sale(sales, wait_for_active=False, completing=False):
         # C/D/I rows remain in identity/progress snapshots but are never revived.
         # CONCLUIDO and HORAFINAL are checkout-owned, independent of courier return.
         # SP_RETORNA_ENTREGAS excludes type D; it does not whitelist V/P/R/M.
         # Its aggregate total/checkout filters describe a UI list, not permission
         # to project an existing ENTREGAS row from an authoritative Velide route.
-        if any(row["status"] not in ("S", "V", "C", "D", "I") for row in sales):
-            raise FarmaxEvidenceError("Unknown sale item status")
-        active = [row for row in sales if row["status"] in ("S", "V") and row["tipo_venda"] != "D"]
+        active = []
+        for row in sales:
+            status = item_status(row["status"], row["concluido"], row["tipo_venda"])
+            if status == "UNKNOWN":
+                raise FarmaxEvidenceError(
+                    "Situação de item não reconhecida (STATUS={!r}, CONCLUIDO={!r}, TIPO_VENDA={!r}, ENTREGA={!r})."
+                    .format(row["status"], row["concluido"], row["tipo_venda"], row["entrega"]))
+            if status in ACTIVE and row["tipo_venda"] != "D":
+                active.append(row)
+        # A delivery can leave before checkout. Never turn a P into a sale,
+        # or acknowledge completion while Farmax still owns that transition.
+        if completing and any(row["status"] == "P" for row in active):
+            raise FarmaxWaitingError("Aguardando a finalização da pré-venda no caixa do Farmax.")
         if not active:
             if wait_for_active:
-                raise FarmaxWaitingError("Sale has no active delivery items; awaiting source eligibility")
+                raise FarmaxWaitingError("Aguardando itens ativos para entrega no Farmax.")
             raise FarmaxEvidenceError("Sale has no active delivery items; reconcile cancellation")
         return active
 
@@ -218,7 +231,7 @@ class FarmaxRepository:
             if len(set(normalized)) != len(normalized):
                 raise FarmaxEvidenceError("Duplicate retained sale item keys")
             if sorted(normalized) != sorted(tuple(key) for key in current["item_keys"]):
-                raise FarmaxWaitingError("Awaiting correlated source item set refresh")
+                raise FarmaxWaitingError("Aguardando a conferência dos itens da venda no Farmax.")
 
     def update_delivery_as_in_route(self, sale_id, driver_id, left_at, historical=False):
         """Legacy clock-only caller; durable callers should use apply_delivery_effect."""
@@ -233,7 +246,7 @@ class FarmaxRepository:
             snapshot = self._snapshot(conn, sale_id, lock=True)
             delivery = snapshot[0]
             if delivery["hora_saida"] is None:
-                raise FarmaxWaitingError("Original departure time is required")
+                raise FarmaxWaitingError("Aguardando o horário original de saída da entrega.")
             return self._project(conn, sale_id, snapshot, "DONE", delivery["cd_entregador"],
                                  _clock(delivery["hora_saida"]), _clock(ended_at), True)
 
@@ -327,11 +340,11 @@ class FarmaxRepository:
         with self._engine.begin() as conn:
             delivery, sales, context = self._snapshot(conn, sale_id, lock=apply)
             if authority_check is not None and not authority_check():
-                raise FarmaxWaitingError("Projection superseded before application")
+                raise FarmaxWaitingError("A situação da rota mudou. Aguardando os dados atuais do Velide.")
             self._check_source_context(sale_id, context, payload.get("source_context"), payload.get("legacy_adopted"))
             # A restored Velide delivery can precede commercial restoration in
             # Farmax. Wait without writing or latching an identity-review hold.
-            active = self._ordinary_sale(sales, wait_for_active=True)
+            active = self._ordinary_sale(sales, wait_for_active=True, completing=operation == "DONE")
             if delivery["status"] not in ("S", "R", "V"):
                 raise FarmaxEvidenceError("Unsupported delivery lifecycle state")
             before = {field: self._field_value(delivery, field) for field in desired}
@@ -356,7 +369,7 @@ class FarmaxRepository:
                     else:
                         partial.append("Item return has no exclusive integration provenance")
             if not apply and (changed or item_changes):
-                raise FarmaxWaitingError("Delivery projection is pending Velide-led source writes")
+                raise FarmaxWaitingError("Aguardando a atualização da entrega no Farmax pelo Velide.")
             if apply and changed:
                 # Compare every managed field, including NULLs, under the row lock.
                 params = dict(changed, id=sale_id, branch=int(context["branch_id"]))
@@ -410,7 +423,7 @@ class FarmaxRepository:
                     application = str(uuid.uuid4())
                 ledger.save(conn, application, scope, sale_id, generation, receipt)
             if authority_check is not None and not authority_check():
-                raise FarmaxWaitingError("Projection superseded during application")
+                raise FarmaxWaitingError("A situação da rota mudou. Aguardando os dados atuais do Velide.")
             return dict(receipt, application_id=application)
 
     @staticmethod
@@ -426,7 +439,6 @@ class FarmaxRepository:
 
     def _project(self, conn, sale_id, snapshot, operation, courier, started, completed, apply):
         delivery, sales, context = snapshot
-        active = self._ordinary_sale(sales)
         if courier is None or not str(courier).strip():
             raise FarmaxMappingMissing("Verified historical courier mapping is missing")
         courier = int(normalize_farmax_id(courier))
@@ -439,8 +451,9 @@ class FarmaxRepository:
             raise FarmaxEvidenceError("Unsupported delivery lifecycle state")
         # An ERP return alone is never a synthetic Velide route completion.
         finish = operation == "DONE" or (status == "V" and completed is not None)
+        active = self._ordinary_sale(sales, completing=finish)
         if status == "V" and not finish:
-            raise FarmaxWaitingError("Awaiting authoritative Velide completion for an existing Farmax return")
+            raise FarmaxWaitingError("Retorno registrado no Farmax. Aguardando a confirmação da entrega pelo Velide.")
         target = "V" if finish else "R"
         arrival = delivery["hora_chegada"]
         # Velide establishes courier/departure for an open S/R delivery, even
@@ -460,7 +473,7 @@ class FarmaxRepository:
                    if self._field_value(delivery, field) != value}
         pending_items = [row for row in active if row["status"] != "V"] if finish else []
         if not apply and (changed or pending_items):
-            raise FarmaxWaitingError("Delivery projection is pending Velide-led source writes")
+            raise FarmaxWaitingError("Aguardando a atualização da entrega no Farmax pelo Velide.")
         if apply and changed:
             params = dict(changed, id=sale_id, branch=int(context["branch_id"]), old_status=status)
             result = conn.execute(text("UPDATE ENTREGAS SET " + ", ".join(field.upper() + "=:" + field for field in changed)
@@ -472,7 +485,7 @@ class FarmaxRepository:
             current = [_record(row) for row in conn.execute(text("SELECT " + self.SALE_FIELDS + " FROM VENDAS WHERE CD_VENDA=:id"), {"id": sale_id})]
             if self._sale_context(current, context["branch_id"], delivery) != context:
                 raise FarmaxEvidenceError("Sale identity changed during delivery update")
-            for row in self._ordinary_sale(current):
+            for row in self._ordinary_sale(current, completing=True):
                 if row["status"] == "V":
                     continue
                 type_predicate = "TIPO_VENDA IS NULL" if row["tipo_venda"] is None else "TIPO_VENDA=:sale_type"
@@ -570,6 +583,9 @@ class FarmaxRepository:
                     if not self._journal:
                         raise
                     if pending_only and not self._journal.resolve_source("farmax:" + normalize_farmax_id(sale_id), str(error)):
+                        continue
+                    if pending_only and isinstance(error, FarmaxDeliveryMissing):
+                        self.logger.info("Pedido %s: %s Aguardando nova consulta.", normalize_farmax_id(sale_id), error)
                         continue
                     reason = {
                         "Sale has no active delivery items; reconcile cancellation":

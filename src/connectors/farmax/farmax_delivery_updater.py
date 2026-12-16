@@ -3,6 +3,7 @@ from os import PathLike
 from PyQt5.QtCore import QObject, pyqtSignal, QThreadPool, QTimer
 
 from api.sqlite_manager import SQLiteManager
+from connectors.farmax.errors import FarmaxWaitingError
 from connectors.farmax.farmax_worker import FarmaxWorker
 from connectors.farmax.identity import normalize_farmax_id
 from services.integration_recovery import RecoveryBlocked
@@ -133,7 +134,10 @@ class FarmaxDeliveryUpdater(QObject):
             self._busy = False
             if not accepted or ticket != self._generation or not self._running:
                 return
-            if error:
+            if error and error_kind == FarmaxWaitingError.kind:
+                if effect.get("last_error") != error:
+                    self._logger.info("Pedido %s: %s", effect["internal_id"], error)
+            elif error:
                 self._on_error(effect["internal_id"], effect["operation"], error)
             else:
                 matched = observation.get("observation") if isinstance(observation, dict) else observation
