@@ -147,7 +147,10 @@ class FarmaxStrategy(IConnectableStrategy):
 
         worker.signals.success.connect(self._on_restoration_details_fetched)
         worker.signals.error.connect(
-            lambda err: self._logger.error(f"Erro ao restaurar entregas: {err}")
+            lambda err: self._logger.error(
+                f"Erro ao restaurar entregas: {err}",
+                extra={"user_message": "Não foi possível carregar as entregas anteriores do Farmax."},
+            )
         )
         worker.signals.finished.connect(self._start_remote_services)
 
@@ -250,7 +253,7 @@ class FarmaxStrategy(IConnectableStrategy):
 
     def stop_listening(self):
         """Stops all polling services."""
-        self._logger.info("Parando o rastreamento Farmax...")
+        self._logger.info("Parando o rastreamento Farmax...", extra={"diagnostic_only": True})
         self._listening = False
         self._ingestor.stop()
         self._status_tracker.stop()
@@ -372,5 +375,13 @@ class FarmaxStrategy(IConnectableStrategy):
 
     @pyqtSlot(str)
     def _on_service_error(self, message: str):
-        """Centralized logging for sub-service errors."""
-        self._logger.error(f"Erro no rastreamento: {message}")
+        """Keep the diagnostic relay without repeating a task's own alert."""
+        already_reported = self.sender() is self._status_tracker or message.startswith(
+            FarmaxDeliveryIngestor.POLL_ERROR_PREFIX
+        )
+        # Order-specific notices may arrive only via error_occurred.
+        notice = message if message.startswith(("Pedido ", "Farmax: ")) else None
+        self._logger.error(
+            f"Erro no rastreamento: {message}",
+            extra={"diagnostic_only": already_reported, "user_message": notice},
+        )

@@ -248,7 +248,10 @@ def test_on_statuses_retrieved_handles_malformed_data(tracker):
 def test_on_worker_error_logs_only(tracker):
     """Worker error should log but not crash execution."""
     tracker._on_worker_error("Some SQL Error")
-    tracker._logger.error.assert_called_with("Erro no worker de status: Some SQL Error")
+    tracker._logger.error.assert_called_once_with(
+        "Erro no worker de status: Some SQL Error",
+        extra={"user_message": "Não foi possível consultar a situação das entregas no Farmax."},
+    )
 
 
 def test_set_processing_finished(tracker):

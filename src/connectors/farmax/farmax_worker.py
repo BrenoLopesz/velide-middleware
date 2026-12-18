@@ -7,6 +7,21 @@ from connectors.farmax.errors import FarmaxWaitingError
 from connectors.farmax.farmax_repository import FarmaxRepository
 
 
+# None means the caller reports the failure with more context (e.g. restoring
+# previous deliveries and reading new orders use the same repository method).
+_WORKER_ALERTS = {
+    "fetch_pending_ids": None,
+    "fetch_recent_changes": None,
+    "fetch_recent_changes_by_id": None,
+    "fetch_deliveries_by_id": None,
+    "fetch_sales_statuses_by_id": None,
+    "observe": None,
+    "fetch_deliverymen": "Não foi possível consultar os entregadores no Farmax.",
+    "update_delivery_as_in_route": "Não foi possível registrar a saída da entrega no Farmax.",
+    "update_delivery_as_done": "Não foi possível registrar a conclusão da entrega no Farmax.",
+}
+
+
 class FarmaxWorkerSignals(QObject):
     """
     Defines the signals available from a generic repository worker thread.
@@ -111,7 +126,10 @@ class FarmaxWorker(QRunnable):
             self.signals.failure.emit({"message": str(wait), "kind": wait.kind})
         except Exception as error:
             error_msg = f"Falha ao executar '{self.method_name}' no Farmax: {error}"
-            self.logger.exception(error_msg)
+            alert = _WORKER_ALERTS.get(self.method_name, "Não foi possível concluir a operação no Farmax.")
+            self.logger.exception(
+                error_msg, extra={"user_message": alert} if alert else {"diagnostic_only": True}
+            )
             self.signals.error.emit(error_msg)
             self.signals.failure.emit({"message": error_msg, "kind": getattr(error, "kind", "TRANSIENT")})
 
