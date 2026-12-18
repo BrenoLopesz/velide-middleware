@@ -593,8 +593,20 @@ class FarmaxRepository:
                         "Sale has no active delivery items; reconcile cancellation":
                             "Venda sem itens ativos para entrega. Confira o cancelamento no Farmax.",
                         "Source delivery is no longer pending": "A entrega não está mais pendente no Farmax.",
-                    }.get(str(error), str(error))
-                    self.logger.error("Confira o pedido %s no Farmax: %s", normalize_farmax_id(sale_id), reason)
+                        "Conflicting item address/reference/time values":
+                            "Confira endereço, referência e horário dos itens no Farmax.",
+                        "Ambiguous composite customer identity":
+                            "Confira o cadastro do cliente na filial do Farmax.",
+                        "Sale and delivery customer identities disagree":
+                            "Confira se a venda e a entrega têm o mesmo cliente no Farmax.",
+                        "Conflicting sale dates": "Confira as datas dos itens da venda no Farmax.",
+                    }.get(str(error), "Confira os dados da venda e dos itens no Farmax.")
+                    if isinstance(error, FarmaxDeliveryMissing):
+                        reason = "Entrega não encontrada. Confira a venda no Farmax."
+                    elif str(error).startswith("Mais de uma entrega"):
+                        reason = "Há mais de uma entrega para esta venda. Confira as filiais no Farmax."
+                    message = f"Pedido {normalize_farmax_id(sale_id)}: {reason}"
+                    self.logger.error("%s | %s", message, error, extra={"user_message": message})
         return valid
 
     def _read_logs(self, predicate, params):

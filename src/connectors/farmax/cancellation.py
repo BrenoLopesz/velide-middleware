@@ -40,7 +40,7 @@ def cancellation_progress(items: Sequence[FarmaxSale]) -> dict:
     cancelled = statuses.count("C")
     unknown = statuses.count("UNKNOWN")
     decision = CancellationDecision.UNRESOLVED
-    reason = "Evidência incompleta ou identidade de item ambígua."
+    reason = "Não foi possível conferir todos os itens no Farmax."
     if complete and not unknown:
         removed = all(item.delivery_exists is False and item.delivery_deleted for item in items)
         if cancelled == len(present):

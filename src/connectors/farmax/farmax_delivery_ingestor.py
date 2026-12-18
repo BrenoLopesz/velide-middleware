@@ -404,9 +404,13 @@ class FarmaxDeliveryIngestor(QObject):
             self._watchdog_timer.stop()
             return
 
-        self._logger.warning(
-            f"Falha ao buscar detalhes (Tentativa {self._retry_count + 1}): {error_msg}"
-        )
+        if len(payload) == 1:
+            try:
+                pending = f"Pedido {normalize_farmax_id(payload[0])}: leitura pendente no Farmax."
+            except ValueError:
+                pending = "Farmax: leitura pendente de um pedido."
+        else:
+            pending = f"Farmax: leitura pendente de {len(payload)} pedidos."
 
         # Pause the main poll to prevent overlapping "catch-up" queries
         self._poll_timer.stop()
@@ -417,7 +421,12 @@ class FarmaxDeliveryIngestor(QObject):
             self._retry_count += 1
             delay = self._config.base_backoff_ms * (2 ** (self._retry_count - 1))
 
-            self._logger.info(f"Tentando novamente em {delay}ms...")
+            seconds = f"{delay / 1000:.3f}".rstrip("0").rstrip(".").replace(".", ",")
+            self._logger.warning(
+                "Falha ao ler detalhes no Farmax (tentativa %d, nova consulta em %d ms): %s",
+                self._retry_count, delay, error_msg,
+                extra={"user_message": f"{pending} Nova tentativa em {seconds} s."},
+            )
 
             # Re-schedule the specific payload
             try:
@@ -431,18 +440,14 @@ class FarmaxDeliveryIngestor(QObject):
             self._watchdog_timer.stop()  # Scheduled backoff is not a stuck worker.
             self._retry_timer.start(delay)
         else:
-            # We gave up. NOW we release the lock.
-            self._logger.error(
-                f"Máximo de tentativas ({self._config.max_retries}) "
-                "excedido. Pulando lote."
-            )
-            self.error_occurred.emit(
-                f"Falha ao ingerir lote após tentativas: {error_msg}"
-            )
+            # The strategy displays the signal. The journal retains unresolved
+            # sources even when its checkpoint already includes this batch.
+            self._logger.debug("Falha após %d consulta(s) ao Farmax: %s", self._retry_count + 1, error_msg)
+            self.error_occurred.emit(f"{pending} A consulta será repetida automaticamente.")
 
             # Reset retry state
             self._retry_count = 0
-            self._cursor.rollback()  # Don't advance ID
+            self._cursor.rollback()
 
             self._is_processing_cycle = False  # <--- Release Lock Here
             self._watchdog_timer.stop()

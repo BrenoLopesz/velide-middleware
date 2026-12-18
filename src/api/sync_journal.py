@@ -104,8 +104,9 @@ class SyncJournal:
             attempted += int(not row["external_id"] and bool(row["add_attempts"]))
         if self._farmax_holds:
             logging.getLogger(__name__).warning(
-                "Farmax: %d pedidos antigos ou sem data em revisão. %d com vínculo no Velide; "
-                "%d com tentativa sem confirmação. Confira o legado antes de reenviar.",
+                "Farmax: confira os pedidos antigos no Velide antes de reenviar. "
+                "%d pedidos antigos ou sem data em revisão; %d com vínculo no Velide; "
+                "%d com tentativa sem confirmação.",
                 len(self._farmax_holds), linked, attempted,
             )
 
