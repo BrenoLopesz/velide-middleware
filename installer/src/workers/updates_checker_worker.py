@@ -33,7 +33,7 @@ class UpdateCheckerSignals(QObject):
     # Provides: installer_url, manifest_url, signature_url, new_version_string
     update_found = pyqtSignal(str, str, str, str)
 
-    # Emitted when the current version is the latest.
+    # Emitted when no newer stable release is available.
     no_update_found = pyqtSignal()
 
     # Emitted when an error occurs.
@@ -68,10 +68,7 @@ class UpdateCheckWorker(QRunnable):
         repo = self._config.repo
         current_version = self._current_version
 
-        self.logger.info(
-            f"Verificando atualizações em {owner}/{repo}..."
-            f" Versão atual: {current_version}"
-        )
+        self.logger.info(f"Verificando atualizações em {owner}/{repo}...")
 
         api_url = f"https://api.github.com/repos/{owner}/{repo}/releases"
 
@@ -163,7 +160,7 @@ class UpdateCheckWorker(QRunnable):
                     self.logger.error(f"{msg} ({details})")
                     self.signals.error.emit(msg, details)
             else:
-                self.logger.info("Versão já está atualizada.")
+                self.logger.info("Nenhuma atualização disponível.")
                 self.signals.no_update_found.emit()
 
         except InvalidVersion:

@@ -3,7 +3,7 @@ import os
 import subprocess
 import sys
 from typing import Optional
-from packaging.version import Version, parse
+from packaging.version import Version
 from PyQt5.QtCore import QObject, QStateMachine, QState, QFinalState, pyqtSignal
 from PyQt5.QtWidgets import QApplication
 from services.batch_executor_service import BatchExecutorService
@@ -16,6 +16,9 @@ from models.config import InstallerConfig
 from services.config_load_service import ConfigLoadService
 from main_view import MainView
 from utils.bundle_dir import BUNDLE_DIR
+
+
+UNKNOWN_VERSION = "Não foi possível identificar a versão instalada."
 
 
 class AppPresenter(QObject):
@@ -49,7 +52,7 @@ class AppPresenter(QObject):
 
         # Will be found later on
         self._config: Optional[InstallerConfig] = None
-        self._current_version: Optional[object] = None
+        self._current_version: Optional[Version] = None
 
         self._new_version: Optional[str] = None
         self._current_progress = 0.0
@@ -73,9 +76,9 @@ class AppPresenter(QObject):
         self._version_retrieve_service.get_current_version()
 
     def _check_for_update(self):
-        # If we get here, we have everything we need to proceed.
+        # Use the fallback only for comparison, never as the installed version.
         self._update_checker_service.check_for_update(
-            self._config, self._current_version
+            self._config, self._current_version or Version("0.0.0")
         )
 
     def _on_config_found(self, config: InstallerConfig):
@@ -85,21 +88,14 @@ class AppPresenter(QObject):
 
     def _on_version_found(self, version: Version):
         """Slot for when the local version is successfully retrieved."""
-        self._current_version = (
-            version  # This will trigger the setter and emit version_loaded
-        )
+        self._current_version = version
         self.version_ready.emit()
 
     def _on_fail_to_retrieve_version(self, error: str):
         """Slot for when retrieving the local version fails."""
-        self.logger.warning(
-            "Não foi possível obter a versão atual. "
-            "Considerando isso como uma instalação corrompida. " \
-            "Uma atualização será realizada para tentar corrigir."
-        )
-        self._current_version = parse(
-            "0.0.0"
-        )  # Still treat it as a valid "found" version
+        self.logger.warning("%s %s", UNKNOWN_VERSION, error)
+        self._current_version = None
+        self._view.update_screen.set_version_text(UNKNOWN_VERSION)
         self.version_ready.emit()
 
     def _on_new_version_found(
@@ -125,12 +121,6 @@ class AppPresenter(QObject):
                 (signature_url, self._signature_path, False),
             ]
         )
-
-    def _on_no_update_found(self):
-        # TODO: Start app
-        self._view.update_screen.set_status_text("Você possui a última versão.")
-        # You might want a transition to the finished state here
-        # This signal will be used in the state machine later
 
     def _on_download_progress(self, bytes_received: int, bytes_total: int):
         old_progress = self._current_progress
@@ -171,6 +161,19 @@ class AppPresenter(QObject):
 
     def _on_installation_finished(self):
         self._batch_executor_service.execute()
+
+    def _show_finished_screen(self):
+        if self._new_version is None:
+            message = "Nenhuma atualização disponível.\nAbrindo o Velide…"
+            if self._current_version is None:
+                message = f"{UNKNOWN_VERSION}\n{message}"
+        else:
+            # The detached script has started, but hasn't confirmed completion.
+            message = f"Atualizando o Velide para a versão {self._new_version}…"
+
+        self._view.finished_screen.set_status_text(message)
+        self._view.show_screen_by_index(1)
+        self._view.finished_screen.wait_to_quit()
 
     def quit_application(self):
         # Opens main application if there's no update.
@@ -232,7 +235,6 @@ class AppPresenter(QObject):
         # --- Update Checker Service ---
         self._update_checker_service.error.connect(self.display_error_screen)
         self._update_checker_service.update_found.connect(self._on_new_version_found)
-        self._update_checker_service.no_update_found.connect(self._on_no_update_found)
 
         # --- Downloader Service ---
         self._downloader_service.error.connect(self.display_error_screen)
@@ -258,13 +260,11 @@ class AppPresenter(QObject):
         self.update_chain_state.entered.connect(
             lambda: self._view.show_screen_by_index(0)
         )
-        self.finished_state.entered.connect(lambda: self._view.show_screen_by_index(1))
+        self.finished_state.entered.connect(self._show_finished_screen)
         self.error_state.entered.connect(lambda: self._view.show_screen_by_index(2))
 
         # Connect the "entered" signal of the next state to the action
         self.checking_for_update_state.entered.connect(self._check_for_update)
-
-        self.finished_state.entered.connect(self._view.finished_screen.wait_to_quit)
 
     def _build_state_machine(self):
         """Adds states and transitions to the state machine."""
