@@ -155,20 +155,23 @@ def test_deliverymen_query_has_its_own_alert_and_preserves_callback(strategy, da
     assert dashboard == [("Erro", "Não foi possível consultar os entregadores no Farmax.")]
 
 
-def test_update_failure_keeps_method_in_journal_but_not_in_alert(strategy, dashboard):
+@pytest.mark.parametrize("cause, guidance", [
+    ("SQL timeout", "Não foi possível atualizar a entrega no Farmax."),
+    ("O entregador ainda não está relacionado ao Farmax. Confira o vínculo de entregadores.",
+     "Confira o vínculo em “Configurar Entregadores”."),
+])
+def test_update_failure_keeps_method_in_journal_but_not_in_alert(strategy, dashboard, cause, guidance):
     updater = strategy._updater
     updater._running = True
     updater._journal = Mock()
-    updater._journal.journal.apply_effect.side_effect = RuntimeError("SQL timeout")
+    updater._journal.journal.apply_effect.side_effect = RuntimeError(cause)
     updater._execute({"sequence": 1, "generation": 2, "operation": "DONE", "internal_id": "4310"})
 
     result = updater._journal.submit.call_args
-    assert result.args[:3] == ("effect_result", 1, "Falha ao executar 'observe' no Farmax: SQL timeout")
+    assert result.args[:3] == ("effect_result", 1, f"Falha ao executar 'observe' no Farmax: {cause}")
     assert dashboard == []
     result.kwargs["success"](True)
-    assert dashboard == [
-        ("Erro", "Atualização do Farmax pendente (4310): Não foi possível atualizar a entrega no Farmax.")
-    ]
+    assert dashboard == [("Erro", f"Atualização do Farmax pendente (4310): {guidance}")]
 
 
 def test_setup_conflict_keeps_object_names_and_report_in_diagnostics(dashboard, caplog):
