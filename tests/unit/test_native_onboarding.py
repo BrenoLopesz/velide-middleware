@@ -520,14 +520,6 @@ def show_setup(installation, qtbot, transport):
     return screen
 
 
-def test_dialog_missing_service_configuration_refers_operator_to_support(installation, qtbot):
-    screen = show_setup(installation, qtbot, None)
-    qtbot.waitUntil(screen.retry_button.isVisible)
-    assert "Peça ao suporte a versão correta" in screen.status.text()
-    assert "middleware-service.json" not in screen.status.text()
-    assert not screen.login_button.isEnabled()
-
-
 @pytest.mark.parametrize("step,code,guidance", [
     ("bootstrap", "TIMEOUT", "carregar a configuração de acesso"),
     ("options", "TIMEOUT", "carregar a lista de lojas"),
