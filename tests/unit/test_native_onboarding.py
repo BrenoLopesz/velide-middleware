@@ -11,6 +11,7 @@ import jwt
 import pytest
 import yaml
 
+from middleware_transport import MiddlewareError
 from native_onboarding import (
     NativeOnboarding, NativeOnboardingCancelled, NativeOnboardingError,
 )
@@ -50,28 +51,30 @@ class Transport:
         self.target = deepcopy(TARGET)
         self.verify_response = None
         self.on_verify = None
-        self.lose_connect_response = False
+        self.fail_once = {}
+
+    def _record(self, operation, *args):
+        self.calls.append((operation, *args))
+        if operation in self.fail_once:
+            raise self.fail_once.pop(operation)
 
     def bootstrap(self):
-        self.calls.append(("bootstrap",))
+        self._record("bootstrap")
         return {"version": 1, "auth": deepcopy(AUTH)}
 
     def options(self, token):
-        self.calls.append(("options", token))
+        self._record("options", token)
         return {"merchants": [dict(merchant_id=MERCHANT, name="Loja autorizada",
                                    timezone="America/Sao_Paulo",
                                    connections=deepcopy(self.connections))]}
 
     def connect(self, token, installation_id, merchant_id, source, mode, connection_id=None):
-        self.calls.append(("connect", token, installation_id, merchant_id, source, mode, connection_id))
         self.connections = [dict(connection_id=CONNECTION, source=source, enabled=True)]
-        if self.lose_connect_response:
-            self.lose_connect_response = False
-            raise OSError("lost response")
+        self._record("connect", token, installation_id, merchant_id, source, mode, connection_id)
         return dict(installation_id=installation_id, mode=mode, target=deepcopy(self.target))
 
     def verify(self, token, installation_id, merchant_id, connection_id):
-        self.calls.append(("verify", token, installation_id, merchant_id, connection_id))
+        self._record("verify", token, installation_id, merchant_id, connection_id)
         if self.on_verify:
             self.on_verify()
         return deepcopy(self.verify_response or dict(authorized=True, target=self.target))
@@ -283,7 +286,7 @@ def test_publication_failure_is_restartable_with_the_same_installation(
 def test_lost_connect_response_reuses_uuid_even_if_connection_now_exists(installation):
     root, path = installation
     transport = Transport()
-    transport.lose_connect_response = True
+    transport.fail_once["connect"] = OSError("lost response")
     flow = NativeOnboarding(path, root, transport)
     token = grant()["access_token"]
     flow.bootstrap()
@@ -508,11 +511,115 @@ def fake_auth_factory(bundle):
     return FakeAuth
 
 
+def show_setup(installation, qtbot, transport):
+    from visual.screens.native_onboarding_screen import NativeOnboardingScreen
+    root, path = installation
+    screen = NativeOnboardingScreen(path, root, transport, auth_service_factory=fake_auth_factory(grant()))
+    qtbot.addWidget(screen)
+    screen.show()
+    return screen
+
+
+@pytest.mark.parametrize("step,code,guidance", [
+    ("bootstrap", "TIMEOUT", "carregar a configuração de acesso"),
+    ("options", "TIMEOUT", "carregar a lista de lojas"),
+    ("options", "OFFLINE", "Confira a conexão"),
+    ("bootstrap", "FORBIDDEN", "fale com o suporte"),
+    ("options", "FORBIDDEN", "Entre novamente com a conta autorizada"),
+    ("options", "UNKNOWN", "fale com o suporte"),
+])
+def test_dialog_retries_only_the_failed_loading_step(installation, qtbot, step, code, guidance):
+    transport = Transport()
+    transport.fail_once[step] = MiddlewareError(code, "Middleware request deadline expired")
+    screen = show_setup(installation, qtbot, transport)
+    if step == "options":
+        qtbot.waitUntil(screen.login_button.isEnabled)
+        screen.login_button.click()
+    qtbot.waitUntil(screen.retry_button.isVisible)
+    message = screen.status.text()
+    assert guidance in message
+    assert "Middleware" not in message
+    if code == "TIMEOUT":
+        assert "demorou para responder" in message and "Tentar novamente" in message
+    screen.retry_button.click()
+    qtbot.waitUntil(lambda: not screen._busy)
+    assert [call[0] for call in transport.calls] == (
+        ["bootstrap", "bootstrap"] if step == "bootstrap" else ["bootstrap", "options", "options"])
+    assert screen.auth is not None
+    assert screen.merchant.count() == (0 if step == "bootstrap" else 2)
+
+
+@pytest.fixture
+def cds_setup(installation, qtbot):
+    transport = Transport()
+    screen = show_setup(installation, qtbot, transport)
+    qtbot.waitUntil(screen.login_button.isEnabled)
+    screen.login_button.click()
+    qtbot.waitUntil(lambda: screen.merchant.count() == 2)
+    screen.merchant.setCurrentIndex(1)
+    screen.source.setCurrentText("CDS")
+    screen.mode.setCurrentIndex(screen.mode.findData("create"))
+    screen.cds_folder.setText(str(installation[0]))
+    return screen, transport
+
+
+@pytest.mark.parametrize("step,code", [
+    ("connect", "TIMEOUT"), ("verify", "TIMEOUT"), ("connect", "OFFLINE"),
+    ("verify", "SERVICE_UNAVAILABLE"),
+])
+def test_dialog_lost_confirmation_retries_same_request(installation, qtbot, cds_setup, step, code):
+    from PyQt5.QtWidgets import QDialog
+    screen, transport = cds_setup
+    original = installation[1].read_bytes()
+    transport.fail_once[step] = MiddlewareError(code, "private service diagnostic", True)
+    screen.finish_button.click()
+    qtbot.waitUntil(screen.retry_button.isVisible)
+    message = screen.status.text()
+    assert "confirmar a conexão" in message
+    assert "Tentar novamente" in message and "mesma loja e o mesmo sistema" in message
+    assert "private" not in message and "Reconectar" not in message
+    assert installation[1].read_bytes() == original
+    saved = json.loads(screen.onboarding.state_path.read_text())
+    assert saved["request"] == dict(merchant_id=MERCHANT, source="CDS", mode="create")
+
+    screen.retry_button.click()
+    qtbot.waitUntil(lambda: screen.result() == QDialog.Accepted)
+    requests = [call[2:] for call in transport.calls if call[0] == "connect"]
+    assert requests == [(saved["installation_id"], MERCHANT, "CDS", "create", None)] * 2
+    assert screen.settings.installation_id == saved["installation_id"]
+
+
+@pytest.mark.parametrize("failure", ["INVALID_RESPONSE", "INVALID_TARGET", "other_store"])
+def test_dialog_unconfirmed_store_suggests_checking_store_and_account(
+        installation, qtbot, cds_setup, failure):
+    screen, transport = cds_setup
+    original = installation[1].read_bytes()
+    if failure == "other_store":
+        transport.target["api"]["native"]["merchant_id"] = OTHER
+    else:
+        transport.fail_once["connect"] = MiddlewareError(failure, "private service diagnostic")
+    screen.finish_button.click()
+    qtbot.waitUntil(screen.retry_button.isVisible)
+    message = screen.status.text()
+    assert "Confira a loja e a conta" in message and "suporte" in message
+    assert "private" not in message
+    assert installation[1].read_bytes() == original
+    assert transport.calls[-1][0] == "connect"
+
+
+def test_dialog_preserves_local_validation_guidance(qtbot, cds_setup):
+    screen, transport = cds_setup
+    screen.cds_folder.clear()
+    screen.finish_button.click()
+    qtbot.waitUntil(screen.retry_button.isVisible)
+    assert "Informe a pasta de pedidos do CDS" in screen.status.text()
+    assert transport.calls[-1][0] == "options"
+
+
 def test_dialog_is_interactive_and_network_work_runs_off_the_gui_thread(
         installation, qtbot, monkeypatch):
     from PyQt5.QtCore import QThread, Qt
     from PyQt5.QtWidgets import QApplication, QDialog
-    from visual.screens.native_onboarding_screen import NativeOnboardingScreen
     from api.velide_gateway import VelideGateway
 
     def forbid_gateway(*args, **kwargs):
@@ -526,10 +633,8 @@ def test_dialog_is_interactive_and_network_work_runs_off_the_gui_thread(
             threads.append(QThread.currentThread() != QApplication.instance().thread())
             return original(*args, **kwargs)
         monkeypatch.setattr(transport, name, checked)
-    root, path = installation
-    screen = NativeOnboardingScreen(path, root, transport, auth_service_factory=fake_auth_factory(grant()))
-    qtbot.addWidget(screen)
-    screen.show()
+    root, _ = installation
+    screen = show_setup(installation, qtbot, transport)
     qtbot.waitUntil(lambda: screen.auth is not None and not screen._busy)
     qtbot.mouseClick(screen.login_button, Qt.LeftButton)
     qtbot.waitUntil(lambda: screen.merchant.count() == 2 and not screen._busy)
@@ -548,18 +653,15 @@ def test_dialog_is_interactive_and_network_work_runs_off_the_gui_thread(
 def test_dialog_cancellation_during_verification_waits_without_activating(installation, qtbot):
     from PyQt5.QtCore import Qt
     from PyQt5.QtWidgets import QDialog
-    from visual.screens.native_onboarding_screen import NativeOnboardingScreen
     entered, release = threading.Event(), threading.Event()
     transport = Transport()
     def hold_verify():
         entered.set()
         assert release.wait(5)
     transport.on_verify = hold_verify
-    root, path = installation
+    _, path = installation
     original = path.read_bytes()
-    screen = NativeOnboardingScreen(path, root, transport, auth_service_factory=fake_auth_factory(grant()))
-    qtbot.addWidget(screen)
-    screen.show()
+    screen = show_setup(installation, qtbot, transport)
     try:
         qtbot.waitUntil(lambda: screen.auth is not None and not screen._busy)
         qtbot.mouseClick(screen.login_button, Qt.LeftButton)

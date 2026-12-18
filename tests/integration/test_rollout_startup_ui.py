@@ -61,8 +61,11 @@ def test_missing_deployment_resource_is_visible_native_setup_state(tmp_path, qtb
     dialog = NativeOnboardingDialog(tmp_path / "config.yml", tmp_path)
     qtbot.addWidget(dialog)
     dialog.show()
-    qtbot.waitUntil(lambda: not dialog._busy and "middleware-service.json" in dialog.status.text())
+    qtbot.waitUntil(lambda: not dialog._busy and dialog.retry_button.isVisible())
+    assert "Peça ao suporte a versão correta" in dialog.status.text()
+    assert "middleware-service.json" not in dialog.status.text()
     assert dialog.auth is None
+    assert not dialog.login_button.isEnabled()
     assert not dialog.finish_button.isEnabled()
     dialog.reject()
 
