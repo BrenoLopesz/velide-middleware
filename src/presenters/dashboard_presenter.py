@@ -151,6 +151,9 @@ class DashboardPresenter(QObject):
         self._services.deliveries.delivery_update.connect(
             self._on_delivery_status_update
         )
+        self._services.deliveries.delivery_removed.connect(
+            self._dashboard_view.deliveries_table.model().remove_delivery
+        )
         self._services.velide_action_handler.delivery_deleted.connect(
             self._services.deliveries.on_delivery_deleted_in_velide
         )

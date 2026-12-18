@@ -7,7 +7,7 @@ from PyQt5.QtCore import QObject, pyqtSignal
 
 from api.sqlite_manager import DeliveryStatus
 from config import ApiConfig, TargetSystem
-from connectors.farmax.farmax_delivery_ingestor import FarmaxDeliveryIngestor
+from connectors.farmax.farmax_delivery_ingestor import FarmaxDeliveryIngestor, FarmaxIngestorConfig
 from connectors.farmax.identity import normalize_farmax_id
 from models.velide_delivery_models import Order
 from repositories.deliveries_repository import DeliveryRepository
@@ -58,9 +58,10 @@ def test_cds_string_identity_is_unchanged(qtbot):
 
 
 def test_successful_detail_retry_resumes_real_poll_timer(qtbot, monkeypatch):
-    ingestor = FarmaxDeliveryIngestor(MagicMock(), MagicMock(journal=None))
+    ingestor = FarmaxDeliveryIngestor(
+        MagicMock(), MagicMock(journal=None), FarmaxIngestorConfig(poll_interval_ms=10)
+    )
     ingestor._is_running = True
-    ingestor._config.poll_interval_ms = 10
     ingestor._on_fetch_details_error("temporary", (123.0,))
     ingestor._retry_timer.stop()
     poll = MagicMock()

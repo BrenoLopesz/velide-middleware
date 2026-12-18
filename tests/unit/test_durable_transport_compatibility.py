@@ -1,9 +1,12 @@
 import json
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
+from PyQt5.QtCore import Qt
+from PyQt5.QtGui import QFont
 
-from api.sqlite_manager import SQLiteManager
+from api.sqlite_manager import DeliveryStatus, SQLiteManager
 from api.sync_journal import SyncJournal
 from api.velide_gateway import VelideGateway
 from config import ApiConfig, NativeApiConfig, TargetSystem
@@ -122,6 +125,130 @@ def test_legacy_address_rejection_waits_for_explicit_retry_across_restart(stack,
     pool.run_next()
     assert len(requests) == 2 and requests[1] == requests[0]
     assert journal.journal.get_order("order-123")["external_id"] == "remote-123"
+
+
+@pytest.mark.parametrize("details_first", [True, False])
+def test_farmax_dashboard_omits_rejected_addresses_and_keeps_monitoring(
+        tmp_path, qtbot, monkeypatch, farmax_stack, details_first):
+    from sqlalchemy import text
+    from connectors.farmax.cancellation import cancellation_progress
+    from connectors.farmax.farmax_mapper import FarmaxMapper
+    from presenters.dashboard_presenter import DashboardPresenter
+    from repositories.deliveries_repository import DeliveryRepository
+    from services.deliveries_service import DeliveriesService
+    from services.strategies.farmax_strategy import FarmaxStrategy
+    from services.tracking_persistence_service import TrackingPersistenceService
+    from visual.screens.dashboard_screen import DashboardScreen
+
+    pool = ControlledPool()
+    monkeypatch.setattr("services.durable_delivery_dispatcher.QThreadPool.globalInstance", lambda: pool)
+    config = ApiConfig(velide_server="https://dispatch.invalid/graphql",
+                       velide_websockets_server="wss://dispatch.invalid/graphql")
+    gateway = VelideGateway(config, TargetSystem.FARMAX)
+    gateway.update_token("Bearer fixture")
+    path, scope = tmp_path / "farmax.db", config.velide_server + "|Farmax"
+    requests = []
+
+    def handle(request):
+        key = json.loads(request.content)["variables"]["idempotencyKey"]
+        requests.append(key)
+        if key in {"123", "125", "127"}:
+            return httpx.Response(200, json={"errors": [ADDRESS_ERROR], "data": None})
+        return add_response("remote-" + key)
+
+    transport(monkeypatch, handle)
+    repo, engine = farmax_stack
+    details, = repo.fetch_deliveries_by_id((123,), pending_only=False)
+    original = DurableDeliveryDispatcher(gateway, ImmediateJournal(path, scope))
+    original.start()
+    original.queue_add("123", FarmaxMapper.to_order(details))
+    pool.run_next()
+    original.queue_add("127", source())
+    pool.run_next()
+    original.request_cancel("127")
+    original.stop()
+    rejected = original.journal.journal.get_order("123")
+    assert rejected["submission"] == "NEEDS_REVIEW" and rejected["attempts"] == 1
+    with SQLiteManager(str(path)) as db:
+        assert db.add_delivery_mapping("remote-124", "124", DeliveryStatus.IN_PROGRESS)
+        mappings = db.get_all_deliveries()
+
+    store = ImmediateJournal(path, scope)
+    tracking = TrackingPersistenceService(MagicMock(), journal=store)
+    tracking._on_initial_data_loaded(mappings)
+    tracking._cleanup_service.stop_routine()
+    assert set(tracking.get_active_monitored_ids()) == {123, 124, 127}
+    assert not tracking.reserve_id("123.0")
+    strategy = FarmaxStrategy(MagicMock(), repo, tracking, MagicMock(), MagicMock(), MagicMock())
+    service = DeliveriesService(gateway, config, TargetSystem.FARMAX, DeliveryRepository(), store)
+    service.set_strategy(strategy)
+    monkeypatch.setattr("visual.fonts.fonts", {"regular_small": QFont()})
+    dashboard = DashboardScreen()
+    qtbot.addWidget(dashboard)
+    services = MagicMock(deliveries=service, tracking_persistence=tracking)
+    _presenter = DashboardPresenter(MagicMock(dashboard_screen=dashboard), services, MagicMock(), strategy)
+    view = dashboard.deliveries_table
+    table = view.model()
+    shown, failures = [], []
+    service.delivery_acknowledged.connect(lambda key, order: shown.append(key))
+    service.delivery_failed.connect(lambda key, error: failures.append(key))
+
+    def visible():
+        return {table.data(table.index(i, 0), Qt.UserRole): table.data(table.index(i, 1))
+                for i in range(table.rowCount())}
+
+    batch = [details.model_copy(update={"address": "Rua B, 2"}), details.model_copy(update={"sale_id": 124.0})]
+    try:
+        if details_first:
+            strategy._on_restoration_details_fetched(batch)
+        service._dispatcher.start()
+        if not details_first:
+            strategy._on_restoration_details_fetched(batch)
+        service._dispatcher._pump()
+        assert "123" not in shown  # No transient row, even when Farmax finishes first.
+        assert visible() == {"124": "Em Rota", "127": "Erro"}  # Cancellation conflict.
+        assert not pool.jobs and requests == ["123", "127"]
+        assert store.journal.get_order("123") == rejected
+
+        # Reject a live order while another is queued behind it. Removing a row
+        # must not redirect subsequent updates or context-menu actions.
+        for key in ("125", "126"):
+            assert tracking.reserve_id(key)
+            strategy.order_normalized.emit(source().model_copy(update={"internal_id": key}))
+        assert visible()["125"] == "Enviando..."
+        retries = []
+        view.retry_requested.connect(retries.append)
+
+        def reject_while_menu_open(menu, position):
+            pool.run_next()
+            return menu.actions()[0]
+
+        monkeypatch.setattr("visual.components.deliveries_table.QMenu.exec_", reject_while_menu_open)
+        view._retry_menu(view.visualRect(table.index(2, 1)).center())
+        assert not retries
+        assert "125" not in visible() and failures == ["125"]
+        assert table.data(table.index(2, 1), Qt.UserRole) == "126"
+        assert store.journal.get_order("125")["submission"] == "NEEDS_REVIEW"
+        assert not tracking.reserve_id("125")
+        pool.run_next()
+        assert not pool.jobs and requests == ["123", "127", "125", "126"]
+        assert visible() == {"124": "Em Rota", "127": "Erro", "126": "Adicionado"}
+        assert store.journal.get_order("126")["external_id"] == "remote-126"
+
+        # A later Farmax cancellation is a separate conflict. Show it immediately,
+        # without replaying the rejected ADD or attempting a DELETE.
+        strategy._listening = True
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE VENDAS SET STATUS='C' WHERE CD_VENDA=123"))
+        progress = cancellation_progress(repo.fetch_sales_statuses_by_id((123,)))
+        for _ in range(2):
+            strategy._source_progress("123", progress)
+        service._dispatcher._pump()
+        assert store.journal.get_order("123")["cancellation"] == "CONFLICT"
+        assert visible()["123"] == "Erro" and shown.count("123") == 1
+        assert not pool.jobs and requests == ["123", "127", "125", "126"]
+    finally:
+        service.stop_listening()
 
 
 def test_cancelling_a_rejected_address_never_creates_a_delivery(stack, monkeypatch):

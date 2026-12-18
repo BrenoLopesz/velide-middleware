@@ -471,7 +471,7 @@ class SyncJournal:
             return result.rowcount == 1
 
     @staticmethod
-    def _address_rejected(row):
+    def address_rejected(row):
         # Never replay a rejected ADD to discover an ID for cancellation.
         # A timeout, including one that exhausted its budget, is different.
         if row["submission"] != "NEEDS_REVIEW" or row["external_id"] or row["job_id"]:
@@ -483,16 +483,20 @@ class SyncJournal:
         return isinstance(error, dict) and error.get("code") == "INVALID_ADDRESS"
 
     def needs_review(self, internal_id, operation, error, attempt=None, code=None):
+        """Return the committed outcome, including any concurrent cancellation or source hold."""
         if code:
             error = encode({"code": code, "message": error})
         with self._db() as db:
-            result = db._get_conn().execute("""UPDATE SyncOrders SET last_error=?,
+            conn = db._get_conn()
+            result = conn.execute("""UPDATE SyncOrders SET last_error=?,
                 submission=CASE WHEN ?='ADD' THEN 'NEEDS_REVIEW' ELSE submission END,
                 cancellation=CASE WHEN ?='DELETE' OR (?='ADD' AND cancellation='REQUESTED') THEN 'CONFLICT' ELSE cancellation END
                 WHERE scope=? AND internal_id=? AND submission<>'TERMINAL' AND cancellation<>'ACKNOWLEDGED'
                 AND (? IS NULL OR attempts=?) AND (?<>'ADD' OR (external_id IS NULL AND job_id IS NULL))""",
                 (error, operation, operation, operation, self.scope, internal_id, attempt, attempt, operation))
-            return result.rowcount == 1
+            if result.rowcount != 1:
+                return None
+            return self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=? AND internal_id=?", (internal_id,))[0]
 
     def native_states(self, states, farmax=True, dirty_claim=None):
         """Commit accepted remote facts and their ERP obligations in one transaction."""
@@ -704,6 +708,7 @@ class SyncJournal:
                     payload["source_context"] = current
                     conn.execute("UPDATE SyncOrders SET payload=? WHERE scope=? AND internal_id=?", (encode(payload), self.scope, internal))
             request_cancel = False
+            conflict_payload = None
             if evidence["accepted"] and evidence["decision"] == "CANCEL":
                 fingerprint = sha256(encode({"ledger": evidence.get("ledger"),
                     "incarnation": {key: evidence["source_context"].get(key) for key in
@@ -714,7 +719,7 @@ class SyncJournal:
                 if row["cancellation"] == "NONE" and row["cancellation_evidence"] is None:
                     unsent = (row["submission"] == "QUEUED" and row["attempts"] == 0 and not row["request"] and not row["job_id"] and not row["external_id"])
                     disposition = "ACKNOWLEDGED" if unsent else "REQUESTED"
-                    if self._address_rejected(row):
+                    if self.address_rejected(row):
                         disposition = "CONFLICT"
                     conn.execute("""UPDATE SyncOrders SET cancellation=?,cancellation_request_id=?,cancellation_evidence=?,
                         retry_at=0,add_attempts=CASE WHEN external_id IS NULL AND request IS NOT NULL THEN 0 ELSE add_attempts END
@@ -723,6 +728,7 @@ class SyncJournal:
                     self._invalidate_effects(conn, internal)
                     request_cancel = disposition != "CONFLICT"
                     if not request_cancel:
+                        conflict_payload = payload
                         logging.getLogger(__name__).warning(
                             "Pedido %s: envio recusado por endereço inválido. Confira o cancelamento no Velide.", internal)
                 elif row["cancellation"] == "REQUESTED":
@@ -744,7 +750,8 @@ class SyncJournal:
                             "Cancelamento identificado no Farmax." if evidence["decision"] == "CANCEL" else "A entrega permanece ativa.")
             elif evidence.get("decision") in ("UNRESOLVED", "REMOVAL_CANDIDATE") or not evidence["accepted"]:
                 logger.warning("Pedido %s: %s", internal, evidence.get("reason"))
-        return dict(evidence, changed=changed, request_cancel=request_cancel, external_id=row["external_id"],
+        return dict(evidence, changed=changed, request_cancel=request_cancel, conflict_payload=conflict_payload,
+                    external_id=row["external_id"],
                     cancellation_request_id=current_request[0], cancellation_evidence=current_request[1])
 
     def _latch_source_review(self, conn, internal, evidence):
@@ -863,7 +870,7 @@ class SyncJournal:
                 WHEN submission='QUEUED' AND attempts=0 AND request IS NULL AND job_id IS NULL AND external_id IS NULL AND ? IS NULL
                     THEN 'ACKNOWLEDGED' ELSE 'REQUESTED' END
                 WHERE scope=? AND internal_id=?""",
-                (external_id, bool(rows and not external_id and self._address_rejected(rows[0])), external_id, self.scope, internal_id))
+                (external_id, bool(rows and not external_id and self.address_rejected(rows[0])), external_id, self.scope, internal_id))
             self._invalidate_effects(conn, internal_id)
             return self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=? AND internal_id=?", (internal_id,))[0]
 
@@ -1174,7 +1181,7 @@ class SyncJournal:
             if row["source_review"]:
                 raise ValueError("Resolve the source review explicitly before retrying synchronization")
             if row["cancellation"] == "CONFLICT":
-                if self._address_rejected(row):
+                if self.address_rejected(row):
                     raise ValueError("O envio foi recusado por endereço inválido. Confira o cancelamento no Velide antes de continuar.")
                 conn.execute("UPDATE SyncOrders SET cancellation='REQUESTED',add_attempts=0,delete_attempts=0,retry_at=0 WHERE scope=? AND internal_id=?", (self.scope, internal_id))
                 row["retry_operation"] = "LOCAL"

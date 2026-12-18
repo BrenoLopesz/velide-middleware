@@ -18,6 +18,7 @@ from utils.log_messages import log_operation, log_sync_error
 class DeliveriesService(QObject):
     delivery_acknowledged = pyqtSignal(str, Order)
     delivery_update = pyqtSignal(str, DeliveryRowStatus)
+    delivery_removed = pyqtSignal(str)
     delivery_failed = pyqtSignal(str, str)  # Order ID, error message
     listening_started = pyqtSignal()
 
@@ -61,6 +62,7 @@ class DeliveriesService(QObject):
         self._dispatcher.task_failed.connect(self._on_delivery_request_failure)
         if journal:
             self._dispatcher.order_restored.connect(self._on_order_restored)
+            self._dispatcher.address_rejected.connect(self._on_address_rejected)
             self._dispatcher.import_accepted.connect(self._on_import_accepted)
             self._dispatcher.scope_ready.connect(self._scope_ready)
             self._dispatcher.scope_invalidated.connect(self._scope_invalidated)
@@ -152,6 +154,13 @@ class DeliveriesService(QObject):
     # =========================================================================
     # CORE EVENT HANDLERS (Refactored Logic)
     # =========================================================================
+
+    def _on_address_rejected(self, internal_id: str):
+        # Retire only the live row. Tracking still reserves the sale and
+        # observes Farmax, and the journal retains the original refusal.
+        if self.get_order(internal_id) is not None:
+            self._repository.remove(internal_id)
+            self.delivery_removed.emit(internal_id)
 
     def _on_order_restored(self, restored_order: Order, external_id: Optional[str]):
         """

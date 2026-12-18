@@ -53,6 +53,9 @@ class TrackingPersistenceService(QObject):
         # External ID (Velide UUID) (ACTIVE ONLY)
         self._status_cache: Dict[str, DeliveryStatus] = {}
         self._all_statuses: Dict[str, DeliveryStatus] = {}
+        # Snapshot for this hydration only. Even after a successful retry,
+        # a late Farmax detail callback must not replace the accepted receipt.
+        self._unmapped_receipts: Set[str] = set()
 
         # Set of Normalized Internal IDs that are finished/cancelled
         # Acts as a "Do Not Ingest" blocklist.
@@ -159,6 +162,7 @@ class TrackingPersistenceService(QObject):
             self.blockSignals(False)
 
     def _on_journal_loaded(self, rows):
+        self._unmapped_receipts.clear()
         for row in rows:
             key = self._normalize_id(row["internal_id"])
             # 4.3.1 stopped tracking AUSENTE/FALHA. Importing their IDs into
@@ -178,6 +182,8 @@ class TrackingPersistenceService(QObject):
                 self._status_cache.pop(key, None)
             else:
                 self._status_cache.setdefault(key, DeliveryStatus.PENDING)
+                if row["payload"] and not row["external_id"]:
+                    self._unmapped_receipts.add(key)
             if row["external_id"]:
                 self._id_map[key] = row["external_id"]
         self._cleanup_service.start_routine()
@@ -251,6 +257,10 @@ class TrackingPersistenceService(QObject):
 
     def is_archived(self, internal_id: RawID) -> bool:
         return self._normalize_id(internal_id) in self._archived_ids
+
+    def restored_by_dispatcher(self, internal_id: RawID) -> bool:
+        """The journal supplies both the original receipt and its submission outcome."""
+        return self._normalize_id(internal_id) in self._unmapped_receipts
 
     def get_current_status(self, internal_id: RawID) -> Optional[DeliveryStatus]:
         """

@@ -189,6 +189,17 @@ class DeliveryTableModel(QAbstractTableModel):
 
         self.endInsertRows()
 
+    def remove_delivery(self, id: str) -> None:
+        position = self._id_map.get(id)
+        if position is None:
+            return
+        self.beginRemoveRows(QModelIndex(), position, position)
+        del self._data[position]
+        del self._id_map[id]
+        for i in range(position, len(self._data)):
+            self._id_map[self._data[i].id] = i
+        self.endRemoveRows()
+
     def update_delivery(
         self, id: str, order: Order, new_status: DeliveryRowStatus
     ) -> None:
