@@ -1,4 +1,3 @@
-from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -6,6 +5,7 @@ from PyQt5.QtGui import QCloseEvent
 from PyQt5.QtWidgets import QWidget
 
 from presenters.dashboard_presenter import DashboardPresenter
+from utils.bundle_dir import APP_ICON_PATH
 from utils.tray_manager import AppTrayIcon
 
 
@@ -50,9 +50,8 @@ def test_signed_in_user_close_hides_but_programmatic_close_passes_through(
 
     monkeypatch.setattr(AppTrayIcon, "show", lambda self: None)
     monkeypatch.setattr(AppTrayIcon, "isSystemTrayAvailable", staticmethod(lambda: True))
-    icon = Path(__file__).parents[2] / "resources" / "velide_white.png"
     stop = Mock()
-    tray = AppTrayIcon(str(icon), window, window.showNormal, stop, multiple_connections=multiple)
+    tray = AppTrayIcon(APP_ICON_PATH, window, window.showNormal, stop, multiple_connections=multiple)
     tray.showMessage = Mock()
     window.tray_icon = tray
     presenter = DashboardPresenter(window, Mock(), Mock(), Mock(capabilities=[]))

@@ -55,9 +55,12 @@ def test_restarted_pilot_requires_login_before_finish_and_explains_intake(rollou
     coordinator.prepare(bundle)
     controller, _, _ = controllers(coordinator, server, "legacy", "legacy-access")
     assert controller.login.isEnabled() and not controller.finish.isEnabled()
+    assert controller.login.text() == "Entrar no Velide"
+    assert controller.action.text() == "Configuração / atualização do Velide"
     assert "pedidos existentes continuam no legado" in controller.message.text()
     controller._perform(lambda: controller.coordinator.prepare(bundle))
     assert "legado continuará selecionado" in controller.message.text()
+    assert "Novos pedidos: Velide" in controller.message.text()
     assert controller.finish.isEnabled()
 
 
@@ -115,7 +118,7 @@ def test_pilot_device_login_can_retry_without_rediscovery_or_stale_grant(
     assert not controller.retry.isEnabled() and not controller.finish.isEnabled()
     qtbot.waitUntil(controller.login.isEnabled)
     assert controller.retry.isEnabled() and not controller.finish.isEnabled()
-    assert reason in controller.message.text() and "Entrar no novo Velide" in controller.message.text()
+    assert reason in controller.message.text() and "Entrar no Velide" in controller.message.text()
     logs = [r for r in caplog.records if r.name == "workers.authorization_flow_worker"]
     assert len(logs) == 1 and reason in dashboard_message(logs[0])
     assert logs[0].levelno == (logging.ERROR if failure == "network" else logging.INFO)

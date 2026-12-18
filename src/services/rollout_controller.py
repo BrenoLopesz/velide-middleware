@@ -61,14 +61,14 @@ class RolloutController(QObject):
         self._auth_pool = QThreadPool(self)
         self._retired_auth = []
         self.dialog = QDialog()
-        self.dialog.setWindowTitle("Atualização para o novo Velide")
+        self.dialog.setWindowTitle("Atualização para o Velide")
         self.dialog.setMinimumWidth(370)
         layout = QVBoxLayout(self.dialog)
-        self.message = QLabel("Verificando disponibilidade da nova conexão…")
+        self.message = QLabel("Verificando a disponibilidade da conexão com o Velide…")
         self.message.setWordWrap(True)
         self.message.setOpenExternalLinks(True)
         layout.addWidget(self.message)
-        self.login = QPushButton("Entrar no novo Velide")
+        self.login = QPushButton("Entrar no Velide")
         self.finish = QPushButton("Concluir atualização")
         self.retry = QPushButton("Verificar novamente")
         self.cancel_button = QPushButton("Cancelar atualização")
@@ -84,7 +84,7 @@ class RolloutController(QObject):
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.tick)
-        action = QAction("Configuração / atualização do novo Velide", runtime.tray.contextMenu())
+        action = QAction("Configuração / atualização do Velide", runtime.tray.contextMenu())
         action.triggered.connect(self.dialog.show)
         runtime.tray.contextMenu().addAction(action)
         self.action = action
@@ -224,23 +224,23 @@ class RolloutController(QObject):
         labels = {
             "DISABLED": "A conexão legada está ativa. A atualização ainda não foi habilitada. "
                         "O login ficará disponível após a liberação pelo servidor.",
-            "AWAITING_LOGIN": "Entre no novo Velide para preparar a atualização. A conexão legada continua funcionando.",
-            "PREPARED": "Nova conexão autorizada. Clique em concluir para sincronizar o inventário final.",
+            "AWAITING_LOGIN": "Entre no Velide para preparar a atualização. A conexão legada continua funcionando.",
+            "PREPARED": "Conexão com o Velide autorizada. Clique em “Concluir atualização” para sincronizar o inventário final.",
             "PAUSING": "Preparando a atualização e aguardando as operações em andamento…",
             "WAITING": "Inventário final enviado. Aguardando preparação no servidor (prazo limitado)…",
             "READY": "Pacote validado pelo servidor. Preparando aplicação…",
-            "APPLYING": "Aplicando a nova conexão…",
-            "ACK_PENDING": "Nova conexão ativa. A confirmação será reenviada automaticamente.",
-            "APPLIED": "Nova conexão ativa.",
+            "APPLYING": "Ativando a conexão com o Velide…",
+            "ACK_PENDING": "Conexão com o Velide ativa. A confirmação será reenviada automaticamente.",
+            "APPLIED": "Conexão com o Velide ativa.",
             "INVALIDATED": "Tentativa encerrada. A conexão legada pode continuar; verifique novamente para uma nova tentativa.",
         }
         if state.get("future_only"):
             labels.update(
-                AWAITING_LOGIN="Teste somente com novos pedidos. Os pedidos existentes continuam no legado. Entre no novo Velide.",
+                AWAITING_LOGIN="Teste somente com novos pedidos. Os pedidos existentes continuam no legado. Entre no Velide.",
                 PREPARED="Ao concluir, a conexão será adicionada sem transferir pedidos. O legado continuará selecionado. "
-                         "Configure os entregadores antes de escolher “Novos pedidos: novo Velide” no menu.",
+                         "Configure os entregadores antes de escolher “Novos pedidos: Velide” no menu.",
                 ACK_PENDING="Conexão adicionada sem transferir pedidos. A confirmação será reenviada automaticamente.",
-                APPLIED="Conexão adicionada. Use “Abrir conexão: novo Velide” para configurar os entregadores "
+                APPLIED="Conexão adicionada. Use “Abrir conexão: Velide” para configurar os entregadores "
                         "e “Novos pedidos” para escolher a conexão. Os pedidos anteriores mantêm sua conexão.",
             )
         self.message.setText(labels.get(state["state"], state["state"]))
@@ -262,7 +262,7 @@ class RolloutController(QObject):
         self.login.setEnabled(False)
         self.finish.setEnabled(False)
         self.retry.setEnabled(False)
-        self.message.setText("Preparando o acesso ao novo Velide…")
+        self.message.setText("Preparando o acesso ao Velide…")
         self.native_auth.load_device_flow()
 
     def _login_failed(self, title, _diagnostics):
@@ -270,7 +270,7 @@ class RolloutController(QObject):
             return
         if self.coordinator.state["state"] not in {"AWAITING_LOGIN", "PREPARED"}:
             return
-        self.message.setText(title + " Clique em “Entrar no novo Velide” para gerar outro código.")
+        self.message.setText(title + f" Clique em “{self.login.text()}” para gerar outro código.")
         self.finish.setEnabled(False)
         self.login.setEnabled(True)
         self.retry.setEnabled(True)
@@ -280,7 +280,7 @@ class RolloutController(QObject):
         if self._retired or self.sender() is not self.native_auth:
             return
         url = html.escape(code.get("verification_uri_complete") or code.get("verification_uri", ""), quote=True)
-        self.message.setText('Entre no novo Velide: <a href="{}">{}</a><br>Código: {}'.format(
+        self.message.setText('Entre no Velide: <a href="{}">{}</a><br>Código: {}'.format(
             url, url, html.escape(code.get("user_code", ""))))
 
     def prepared(self, token):
@@ -293,7 +293,7 @@ class RolloutController(QObject):
             self.coordinator.prepare(read_token_from_file(self.coordinator.prepared_path))
         except MiddlewareError as error:
             if error.code in {"OFFLINE", "TIMEOUT"}:
-                reason = "Não foi possível conectar ao novo Velide. Verifique a conexão e tente novamente."
+                reason = "Não foi possível conectar ao Velide. Verifique a conexão e tente novamente."
             elif error.code == "TARGET_CHANGED":
                 reason = "A configuração mudou. Clique em “Verificar novamente” antes de entrar."
             else:
@@ -302,7 +302,7 @@ class RolloutController(QObject):
 
     def _freeze_native_auth(self):
         if not self.native_auth:
-            raise MiddlewareError("LOGIN_REQUIRED", "Entre no novo Velide novamente", True)
+            raise MiddlewareError("LOGIN_REQUIRED", "Entre novamente no Velide", True)
         # Let a rotating grant commit before fencing it; dropping a successful
         # refresh response could invalidate the only persisted refresh token.
         self.native_auth.pause_for_rollout()

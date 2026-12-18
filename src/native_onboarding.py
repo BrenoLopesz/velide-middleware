@@ -125,7 +125,7 @@ class NativeOnboarding:
         if not self.config_path.is_file():
             raise NativeOnboardingError(
                 "Configuração ausente. Restaure a configuração existente ou "
-                "instale o modelo de configuração nativa.")
+                "instale o modelo de configuração do Velide.")
         if any(path.is_symlink() for path in
                (self.config_path, self.state_path, self.token_path)):
             raise NativeOnboardingError("Os arquivos de instalação devem ser locais e próprios.")
@@ -133,7 +133,7 @@ class NativeOnboarding:
             self._raw = self.config_path.read_bytes()
             self._document = yaml.safe_load(self._raw.decode("utf-8-sig"))
             if not isinstance(self._document, dict) or self._document.get("onboarding") != "native_required":
-                raise NativeOnboardingError("Esta instalação não está aguardando configuração nativa.")
+                raise NativeOnboardingError("Esta instalação não está aguardando a configuração do Velide.")
             if any(self._document.get(key) for key in (
                     "auth", "api", "backend_profiles", "active_backend",
                     "backend_ownership_path", "backend_ownership_id")):
@@ -215,7 +215,7 @@ class NativeOnboarding:
                 if path == self.token_path:
                     if not self._state and path.exists():
                         raise NativeOnboardingError(
-                            "Há uma sessão nativa sem o estado da instalação. Restaure o estado original.")
+                            "Há uma sessão do Velide sem o estado da instalação. Restaure o estado original.")
                     continue
                 if not path.is_file():
                     continue
@@ -300,7 +300,7 @@ class NativeOnboarding:
                 or set(api) != {"velide_server", "velide_websockets_server", "use_ssl", "native"}
                 or not isinstance(api.get("native"), dict)
                 or set(api["native"]) != {"merchant_id", "connection_id", "timezone"}):
-            raise NativeOnboardingTargetError("O servidor retornou um destino nativo inválido.")
+            raise NativeOnboardingTargetError("O Velide retornou um destino de conexão inválido.")
         parsed = ApiConfig.model_validate(api)
         if (parsed.native.merchant_id != request["merchant_id"]
                 or (request["mode"] == "reconnect"
@@ -369,7 +369,7 @@ class NativeOnboarding:
                 or not isinstance(bundle.get("refresh_token"), str)
                 or not bundle["refresh_token"]):
             raise NativeOnboardingError(
-                "A sessão nativa não foi salva para esta autenticação. Entre novamente.")
+                "A sessão do Velide não foi salva para esta autenticação. Entre novamente.")
         # Cache metadata cannot relabel a grant from another issuer/client/API.
         # Check the actual claims using the existing cache-eligibility rules;
         # server verify still owns signature, expiry and permission checks.
@@ -377,7 +377,7 @@ class NativeOnboarding:
         probe.pop("middleware_auth", None)
         if not stored_session_matches(probe, self._auth):
             raise NativeOnboardingError(
-                "A sessão nativa não corresponde à autenticação preparada. Entre novamente.")
+                "A sessão do Velide não corresponde à autenticação preparada. Entre novamente.")
         return deepcopy(bundle)
 
     def complete(self, native_token, farmax=None, folder_to_watch=None, token_bundle=None):

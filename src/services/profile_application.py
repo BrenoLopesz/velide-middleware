@@ -1,6 +1,5 @@
 """Run both provisioned connections; select intake without abandoning either."""
 from types import SimpleNamespace
-import os
 
 from PyQt5.QtCore import QObject, QTimer
 from PyQt5.QtWidgets import QAction, QActionGroup, QMessageBox
@@ -8,6 +7,7 @@ from PyQt5.QtWidgets import QAction, QActionGroup, QMessageBox
 from backend_profiles import prepare_profile_state, ownership_for, select_backend
 from local_upgrade import UpgradeResult, _cds_observation_options
 from presenters.app_presenter import AppPresenter
+from utils.bundle_dir import APP_ICON_PATH
 from utils.tray_manager import AppTrayIcon
 from utils.tray_guard import TrayGuard
 from visual.main_view import MainView
@@ -28,7 +28,7 @@ class ProfileApplication(QObject):
         selected = self.registry.selected()
         for name, profile in profiles.items():
             view = primary_view if name == selected else MainView()
-            view.setWindowTitle("Velide Middleware — " + ("legado" if name == "legacy" else "novo Velide"))
+            view.setWindowTitle("Velide Middleware — legado" if name == "legacy" else "Velide Middleware")
             local = UpgradeResult(profile, profile.sqlite_path, upgrade.installation_id)
             _cds_observation_options(local)
             services = service_builder(profile, local, ownership_for(self.registry, name))
@@ -36,7 +36,7 @@ class ProfileApplication(QObject):
             presenter = AppPresenter(view, services, strategy)
             self.runtimes[name] = SimpleNamespace(settings=profile, services=services,
                                                  strategy=strategy, presenter=presenter, view=view)
-        self.tray = AppTrayIcon(os.path.join(bundle_dir, "resources", "velide_white.png"),
+        self.tray = AppTrayIcon(APP_ICON_PATH,
                                 primary_view, self.show_selected, self.stop,
                                 "Velide Middleware — conexões de integração",
                                 multiple_connections=len(self.runtimes) > 1)
@@ -49,7 +49,7 @@ class ProfileApplication(QObject):
         menu = self.tray.contextMenu()
         menu.addSeparator()
         for name in self.runtimes:
-            label = "legado" if name == "legacy" else "novo Velide"
+            label = "legado" if name == "legacy" else "Velide"
             show = QAction("Abrir conexão: " + label, menu)
             show.triggered.connect(lambda checked=False, name=name: self.show_profile(name))
             menu.addAction(show)

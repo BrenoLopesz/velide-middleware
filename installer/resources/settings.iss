@@ -19,6 +19,7 @@
 #define MyAppPublisher "Velide"
 #define MyAppURL "https://velide.com.br/"
 #define MyAppExeName "main.exe"
+#define MyAppIcon "{app}\resources\velide.ico"
 
 #ifndef MyAppVersion
   #define MyAppVersion "v3.0.0"
@@ -41,11 +42,13 @@ AppUpdatesURL={#MyAppURL}
 ; "{autopf}" automatically maps to "Program Files" (x64) or "Program Files (x86)"
 ; depending on the architecture mode.
 DefaultDirName={autopf}\{#MyAppName}
-UninstallDisplayIcon={app}\{#MyAppExeName}
+UninstallDisplayIcon={#MyAppIcon}
 
 ; --- INTERFACE SETTINGS ---
 DisableProgramGroupPage=yes
 SetupIconFile=..\resources\velide.ico
+; Ask Explorer to invalidate cached icons, including existing links to main.exe.
+ChangesAssociations=yes
 SolidCompression=yes
 WizardStyle=modern
 

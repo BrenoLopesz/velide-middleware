@@ -438,7 +438,7 @@ def _publish_profiles(config_path, raw, document, package, result, identity, sta
     result.ownership_path = str(ownership_path)
     result.token_path = new_settings.token_path
     result.instructions.append(
-        "A nova conexão foi preparada. Entre no novo Velide para iniciar a sincronização; "
+        "A conexão foi preparada. Entre no Velide para iniciar a sincronização; "
         "a sessão da conexão legada foi preservada.")
 
 
@@ -512,7 +512,7 @@ def upgrade_installation(config_path, bundle_dir=None, package_path=None, before
                 # logs instructions at INFO and QLogHandler shows them verbatim.
                 result.package_error = str(exc)
                 result.instructions.append(
-                    "Não foi possível concluir a migração para a nova conexão do Velide. "
+                    "Não foi possível concluir a migração para o Velide. "
                     "A configuração atual continua ativa e os dados foram preservados. "
                     "Solicite ao suporte a revisão do pacote de atualização.")
         conn = _connect(result.database_path, readonly=True)

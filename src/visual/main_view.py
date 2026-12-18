@@ -1,4 +1,3 @@
-import os
 from typing import Optional
 from PyQt5.QtWidgets import (
     QWidget,
@@ -6,10 +5,8 @@ from PyQt5.QtWidgets import (
     QStackedWidget,
 )
 from PyQt5.QtCore import pyqtSignal
-from PyQt5.QtGui import QIcon
 from screeninfo import get_monitors
 
-from utils.bundle_dir import BUNDLE_DIR
 from utils.device_code import DeviceCodeDict
 from utils.tray_manager import AppTrayIcon
 from visual.screens.dashboard_screen import DashboardScreen
@@ -33,12 +30,6 @@ class MainView(QWidget):
 
     def _initialize_window(self):
         self.setWindowTitle("Velide Middleware")
-
-        # Set the window icon
-        icon_path = os.path.join(
-            BUNDLE_DIR, "resources", "velide.png"
-        )  # Use an appropriate icon path
-        self.setWindowIcon(QIcon(icon_path))
 
         self.setGeometry(
             round((get_monitors()[0].width / 2) - (WINDOW_SIZE[0] / 2)),

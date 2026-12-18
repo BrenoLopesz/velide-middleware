@@ -76,7 +76,7 @@ class VelideGateway:
 
     def get_client(self) -> Optional[Velide]:
         """
-        Constructs and returns a new Velide API client instance.
+        Constructs a Velide API client for the current session.
 
         Returns:
             Velide: A fresh instance initialized with the current token.

@@ -86,14 +86,15 @@ Source: "fonts\font_light.ttf"; DestDir: "{code:GetInstallerDestDir}\resources\f
 Source: "fonts\font_bold.ttf"; DestDir: "{code:GetInstallerDestDir}\resources\fonts"; Flags: ignoreversion
 
 [Icons]
+; Use the installed ICO instead of the old cached main.exe icon on upgrades.
 ; Start Menu Shortcut
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{#MyAppIcon}"
 
 ; Desktop Shortcut (Optional, controlled by 'desktopicon' task)
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{#MyAppIcon}"; Tasks: desktopicon
 
 ; Refresh the existing login shortcut only when automatic startup is selected.
-Name: "{autostartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: startup
+Name: "{autostartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{#MyAppIcon}"; Tasks: startup
 
 [Run]
 ; --- RUNTIME PREREQUISITES ---
