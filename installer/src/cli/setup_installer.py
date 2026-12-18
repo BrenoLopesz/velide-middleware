@@ -25,7 +25,7 @@ sys.path.insert(0, str(INSTALLER_SRC_DIR))
 # The script that runs the update logic
 main_installer_script = INSTALLER_SRC_DIR / "main.py"
 
-icon_path = RESOURCES_DIR / "velide_corner.ico"
+icon_path = RESOURCES_DIR / "velide.ico"
 
 # Verify paths to catch errors early
 if not main_installer_script.exists():
@@ -39,7 +39,7 @@ if not main_installer_script.exists():
 main_installer = Executable(
     script=str(main_installer_script),
     base="Win32GUI",
-    icon=str(icon_path) if icon_path.exists() else None,
+    icon=str(icon_path),
     target_name="main.exe",
     copyright="Velide Soluções"
 )

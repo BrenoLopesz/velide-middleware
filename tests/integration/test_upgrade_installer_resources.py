@@ -6,6 +6,8 @@ import re
 import subprocess
 
 import pytest
+from PIL import Image
+from PyQt5.QtGui import QIcon
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -13,6 +15,33 @@ RESOURCES = ROOT / "installer" / "resources"
 SPEC = importlib.util.spec_from_file_location("upgrade_release_resources", ROOT / "installer" / "src" / "cli" / "release_resources.py")
 release = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(release)
+
+
+def test_windows_icons_cover_existing_installations_and_tray_sizes(qapp):
+    # Links and older launchers can still use any of these installed names.
+    names = {"velide.ico", "velide_corner.ico", "velide.png", "velide_white.png", "velide_36.png"}
+    assert names <= set(release.MAIN_RESOURCES) & set(release.UPDATER_RESOURCES)
+    root = ROOT / "resources"
+    for name in names:
+        assert (root / name).read_bytes() == (RESOURCES / name).read_bytes()
+    assert (root / "velide_corner.ico").read_bytes() == (root / "velide.ico").read_bytes()
+
+    icon = QIcon(str(root / "velide.ico"))
+    assert {16, 20, 24, 32, 48, 64, 128, 256} <= {s.width() for s in icon.availableSizes()}
+    for size in icon.availableSizes():
+        assert icon.pixmap(size).size() == size
+
+    def check_contrast(image):
+        # Contrast must come from the opaque artwork, not the desktop.
+        values = [v for v, a in image.convert("LA").getdata() if a == 255]
+        assert min(values) < 80 and max(values) > 230
+
+    with Image.open(root / "velide.ico") as windows_icon:
+        for size in windows_icon.ico.sizes():
+            check_contrast(windows_icon.ico.getimage(size))
+    for name in ("velide.png", "velide_white.png", "velide_36.png"):
+        with Image.open(root / name) as image:
+            check_contrast(image)
 
 
 def test_freezer_and_inno_asset_allowlists_agree_and_reject_local_data(tmp_path):

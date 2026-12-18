@@ -123,14 +123,17 @@ def test_profile_application_constructs_two_presenters_and_selection_not_order_m
         assert all(profile.services.deliveries._listening for profile in runtime.runtimes.values())
         runtime.registry.intake("native-owned", {"internal_id": "native-owned"})
         actions = {action.text(): action for action in runtime.tray.contextMenu().actions()}
+        assert actions["Novos pedidos: Velide"].isChecked()
         actions["Novos pedidos: legado"].trigger()
         assert runtime.registry.selected() == "legacy"
         assert runtime.registry.owner("native-owned") == "native"
         assert Settings.from_yaml(config).active_backend == "legacy"
 
         legacy, native = (runtime.runtimes[name].view for name in ("legacy", "native"))
+        assert native.windowTitle() == "Velide Middleware"
+        assert legacy.windowTitle() == "Velide Middleware — legado"
         legacy.hide()
-        actions["Abrir conexão: novo Velide"].trigger()
+        actions["Abrir conexão: Velide"].trigger()
         assert native.isVisible() and not legacy.isVisible()
         assert runtime.registry.selected() == "legacy"
         runtime.tray.activated.emit(runtime.tray.Trigger)

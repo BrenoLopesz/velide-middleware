@@ -5,6 +5,7 @@ import subprocess
 import sys
 import traceback
 
+from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QApplication
 from PyQt5.QtCore import QThreadPool
 from sqlalchemy import create_engine
@@ -32,7 +33,7 @@ from utils.tray_manager import AppTrayIcon
 from visual.main_view import MainView
 from utils.log_handler import PackageFilter, QLogHandler
 from utils.logger import setup_logging
-from utils.bundle_dir import BUNDLE_DIR
+from utils.bundle_dir import APP_ICON_PATH, BUNDLE_DIR
 from utils.fix_asyncio import apply_asyncio_fix
 from utils import instance_lock
 from utils.instance_activation import listen_for_reopen, request_reopen
@@ -111,6 +112,7 @@ def handle_updates() -> bool:
 def create_application() -> QApplication:
     """Initializes and configures the QApplication."""
     app = QApplication(sys.argv)
+    app.setWindowIcon(QIcon(APP_ICON_PATH))
     app.setStyleSheet(loadCSS())
     load_fonts()
     return app
@@ -160,7 +162,7 @@ def setup_tray_icon(
         os._exit(0)
 
     tray = AppTrayIcon(
-        icon_path=os.path.join(BUNDLE_DIR, "resources", "velide_white.png"), 
+        icon_path=APP_ICON_PATH,
         parent=main_view,
         callback_open_ui=show_window_func,
         callback_close_app=quit_app_func,
@@ -226,7 +228,7 @@ def create_strategy(
 def build_services(app_config: Settings, upgrade=None, ownership=None) -> Services:
     """Creates and wires together all core application services."""
     if app_config.onboarding:
-        raise ValueError("Conclua a configuração nativa antes de iniciar a sincronização")
+        raise ValueError("Conclua a configuração do Velide antes de iniciar a sincronização")
     if app_config.target_system == TargetSystem.FARMAX and app_config.farmax and not app_config.api.source_timezone:
         app_config.api.source_timezone = app_config.farmax.timezone
     velide_gateway = VelideGateway(

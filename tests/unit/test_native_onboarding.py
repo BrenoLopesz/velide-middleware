@@ -342,9 +342,9 @@ def test_matching_cache_metadata_cannot_relabel_actual_jwt_context(
     flow.options(bundle["access_token"])
     flow.connect(bundle["access_token"], MERCHANT, "Farmax", "create")
     store_token_at_file(bundle, flow.token_path)
-    with pytest.raises(NativeOnboardingError, match="sessão nativa não corresponde"):
+    with pytest.raises(NativeOnboardingError, match="sessão do Velide não corresponde"):
         flow.prepared_session()
-    with pytest.raises(NativeOnboardingError, match="sessão nativa não corresponde"):
+    with pytest.raises(NativeOnboardingError, match="sessão do Velide não corresponde"):
         flow.complete(bundle["access_token"], farmax=FARMAX, token_bundle=bundle)
     assert bundle["middleware_auth"] == AUTH
     assert path.read_bytes() == original

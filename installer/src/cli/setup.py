@@ -26,7 +26,7 @@ sys.path.insert(0, str(SRC_DIR))
 
 # --- 2. FILE DEFINITIONS ---
 main_script = SRC_DIR / "main.py"
-icon_path = RESOURCES_DIR / "velide_corner.ico"
+icon_path = RESOURCES_DIR / "velide.ico"
 
 # Validate paths (Helpful for debugging)
 if not main_script.exists():
@@ -75,13 +75,14 @@ build_exe_options = {
 target = Executable(
     script=str(main_script),
     base="Win32GUI",
-    icon=str(icon_path) if icon_path.exists() else None,
+    icon=str(icon_path),
     target_name="main.exe",
     copyright="Velide"
 )
 
 migration_target = Executable(
     script=str(SRC_DIR / "native_migration.py"),
+    icon=str(icon_path),
     target_name="migrate-native.exe",
 )
 

@@ -158,7 +158,7 @@ Production tenant, users, connections and `login.velide.com.br` issuer. Leave
 
 ### If a separate production Auth0 tenant is intentionally required
 
-Treat that as a **second migration project**, not a requirement of the new Velide
+Treat that as a **second migration project**, not a requirement of the Velide
 API. Design a production tenant/domain, supported user/password/social-account
 migration, verified issuer/subject mappings, client grants, Actions and concurrent
 legacy access. Do not move `login.velide.com.br` away from legacy during overlap,

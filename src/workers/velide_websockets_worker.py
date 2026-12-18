@@ -176,7 +176,7 @@ class VelideWebsocketsWorker(QRunnable):
 
             except (ConnectionClosedError, OSError, asyncio.TimeoutError) as e:
                 if self.api_config.native and getattr(e, "code", None) == 4403:
-                    self.signals.error_occurred.emit("Acesso ao canal nativo recusado.")
+                    self.signals.error_occurred.emit("Acesso ao canal do Velide recusado.")
                     self.signals.connection_state_changed.emit(ConnectionState.ERROR)
                     break
                 self.logger.warning(

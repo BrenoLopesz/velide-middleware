@@ -1,6 +1,7 @@
 import logging
 import os
 import sys
+from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QApplication
 from services.installer_service import InstallerService
 from services.signature_verify_service import SignatureVerifyService
@@ -30,10 +31,11 @@ def load_css():
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    resources_path = os.path.join(BUNDLE_DIR, "resources")
+    app.setWindowIcon(QIcon(os.path.join(resources_path, "velide.ico")))
     app.setStyleSheet(load_css())
     load_fonts()
 
-    resources_path = os.path.join(BUNDLE_DIR, "resources")
     config_path = os.path.join(resources_path, "config.yml")
     config_load_service = ConfigLoadService(config_path)
 

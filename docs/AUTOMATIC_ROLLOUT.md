@@ -65,17 +65,17 @@ an allowed release setting.
    operator enables this specific installation with `--future-only`, an empty
    native Farmax connection, its merchant and an explicit account mapping for
    different issuers. No customer file edits are needed.
-3. Pilot discovery runs silently. Open **Configuração / atualização do novo Velide**
+3. Pilot discovery runs silently. Open **Configuração / atualização do Velide**
    from the tray, confirm the new-orders-only
-   message, choose **Entrar no novo Velide** with the mapped account, then
+   message, choose **Entrar no Velide** with the mapped account, then
    **Concluir atualização**. A short writer pause protects the snapshot. The
    service receives bindings and fingerprints without historical order payloads,
    courier mappings or events. It returns a ready package without a transfer
    manifest. Local publication creates a fresh native journal and token cache.
-4. **Novos pedidos: legado** remains selected. Use **Abrir conexão: novo Velide**
+4. **Novos pedidos: legado** remains selected. Use **Abrir conexão: Velide**
    to confirm login and map couriers. Let pending legacy intake drain before
    switching. The boundary is first durable observation of an ERP reference,
-   not its creation timestamp. Select **Novos pedidos: novo Velide** when ready.
+   not its creation timestamp. Select **Novos pedidos: Velide** when ready.
 5. To switch back choose **Novos pedidos: legado**. The selection persists
    through restart. Both connections continue processing their own work, including
    real ERP effects. Keep native available for native-owned orders. Restoring
@@ -199,7 +199,7 @@ the existing atomic migration consumer. Timeout/cancellation resumes legacy and
 invalidates that attempt. A committed native handoff is recovered from local
 receipts and acknowledged without repeating ownership transfer.
 
-The tray's **Configuração / atualização do novo Velide** action exposes discovery,
+The tray's **Configuração / atualização do Velide** action exposes discovery,
 independent device login, preparation, final inventory, waiting, application,
 cancellation and recovery messages. Discovery runs automatically when the legacy
 session becomes available and repeats while rollout is disabled. Native login
