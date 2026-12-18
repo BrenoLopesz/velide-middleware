@@ -37,9 +37,13 @@ def acquire_lock(on_busy=None):
             if _lock_file_handle is not None:
                 os.close(_lock_file_handle)
                 _lock_file_handle = None
-            if on_busy is not None and on_busy(LOCK_FILE_PATH):
-                sys.exit(0)
-            print("O Velide Middleware já está em execução. Abra-o pelo ícone ao lado do relógio.")
+            if on_busy is not None:
+                if on_busy(LOCK_FILE_PATH):
+                    sys.exit(0)
+                print("Não foi possível reabrir o Velide pelo atalho. "
+                      "Se o ícone do Velide aparecer ao lado do relógio, clique nele.")
+            else:
+                print("O Velide Middleware já está em execução. Abra-o pelo ícone ao lado do relógio.")
             sys.exit(1)  # Exit indicating an error
         else:
             # Handle other potential IOErrors during file open/lock

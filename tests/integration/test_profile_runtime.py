@@ -1,6 +1,8 @@
 from pathlib import Path
+from unittest.mock import Mock
 
 from PyQt5.QtCore import QThreadPool
+from PyQt5.QtWidgets import QWidget
 
 from backend_profiles import prepare_profile_state
 from config import Settings
@@ -92,15 +94,11 @@ def test_real_cds_scanners_preserve_owner_across_switch_and_logged_out_intake(tm
 def test_profile_application_constructs_two_presenters_and_selection_not_order_migration(tmp_path, qtbot, qapp, monkeypatch):
     config, _, upgrade = dual_cds(tmp_path)
     import services.profile_application as module
-    views = []
-    class View:
+    class View(QWidget):
         def __init__(self):
-            self.title, self.tray_icon = None, None
-            views.append(self)
-        def setWindowTitle(self, title): self.title = title
+            super().__init__()
+            qtbot.addWidget(self)
         def set_tray_icon(self, tray): self.tray_icon = tray
-        def showNormal(self): pass
-        def activateWindow(self): pass
     # Real services/strategies are composed; avoid platform monitor/tray geometry
     # and presentation state machines for this lifecycle wiring assertion.
     presenters = []
@@ -109,17 +107,12 @@ def test_profile_application_constructs_two_presenters_and_selection_not_order_m
             self.view, self.services = view, services
             presenters.append(self)
         def run(self, show=True): self.show = show
-    class Tray:
-        def __init__(self, *args): pass
-        def contextMenu(self):
-            from PyQt5.QtWidgets import QMenu
-            self.menu = QMenu()
-            return self.menu
-        def cleanup(self): pass
     monkeypatch.setattr(module, "MainView", View)
     monkeypatch.setattr(module, "AppPresenter", Presenter)
-    monkeypatch.setattr(module, "AppTrayIcon", Tray)
+    monkeypatch.setattr(module.AppTrayIcon, "show", lambda self: None)
     monkeypatch.setattr(module.TrayGuard, "register", lambda _: None)
+    monkeypatch.setattr(qapp, "quit", Mock())
+    previous = qapp.quitOnLastWindowClosed()
     runtime = ProfileApplication(qapp, upgrade.settings, upgrade,
                                  config, tmp_path, View(), build_services, setup_strategy)
     try:
@@ -129,11 +122,27 @@ def test_profile_application_constructs_two_presenters_and_selection_not_order_m
         assert len(presenters) == 2 and sum(presenter.show for presenter in presenters) == 1
         assert all(profile.services.deliveries._listening for profile in runtime.runtimes.values())
         runtime.registry.intake("native-owned", {"internal_id": "native-owned"})
-        runtime.select("legacy")
+        actions = {action.text(): action for action in runtime.tray.contextMenu().actions()}
+        actions["Novos pedidos: legado"].trigger()
         assert runtime.registry.selected() == "legacy"
         assert runtime.registry.owner("native-owned") == "native"
         assert Settings.from_yaml(config).active_backend == "legacy"
+
+        legacy, native = (runtime.runtimes[name].view for name in ("legacy", "native"))
+        legacy.hide()
+        actions["Abrir conexão: novo Velide"].trigger()
+        assert native.isVisible() and not legacy.isVisible()
+        assert runtime.registry.selected() == "legacy"
+        runtime.tray.activated.emit(runtime.tray.Trigger)
+        assert legacy.isVisible()
+        assert all(profile.services.deliveries._listening for profile in runtime.runtimes.values())
+        qapp.quit.assert_not_called()
+
+        actions["Encerrar integração (todas as conexões)"].trigger()
+        assert all(not profile.services.deliveries._listening for profile in runtime.runtimes.values())
+        qapp.quit.assert_called_once()
     finally:
+        qapp.setQuitOnLastWindowClosed(previous)
         runtime.shutdown()
         for profile in runtime.runtimes.values():
             cleanup(profile.services)

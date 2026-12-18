@@ -38,7 +38,8 @@ class ProfileApplication(QObject):
                                                  strategy=strategy, presenter=presenter, view=view)
         self.tray = AppTrayIcon(os.path.join(bundle_dir, "resources", "velide_white.png"),
                                 primary_view, self.show_selected, self.stop,
-                                "Velide Middleware — conexões de integração")
+                                "Velide Middleware — conexões de integração",
+                                multiple_connections=len(self.runtimes) > 1)
         TrayGuard.register(self.tray)
         for runtime in self.runtimes.values():
             runtime.view.set_tray_icon(self.tray)
@@ -46,6 +47,7 @@ class ProfileApplication(QObject):
         group = QActionGroup(self)
         group.setExclusive(True)
         menu = self.tray.contextMenu()
+        menu.addSeparator()
         for name in self.runtimes:
             label = "legado" if name == "legacy" else "novo Velide"
             show = QAction("Abrir conexão: " + label, menu)
