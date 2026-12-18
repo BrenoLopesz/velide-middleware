@@ -160,6 +160,10 @@ class FarmaxStrategy(IConnectableStrategy):
         Convert them to Orders and emit order_restored.
         """
         for delivery in deliveries:
+            # An unmapped journal receipt is PENDING in the tracking cache only
+            # to prevent rediscovery. Its saved outcome can be a rejection.
+            if self._persistence.restored_by_dispatcher(delivery.sale_id):
+                continue
             # Convert raw ERP data to the Normalized Order Model
             # TODO: Checks if validation was succesful
             order = FarmaxMapper.to_order(delivery)

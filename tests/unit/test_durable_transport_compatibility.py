@@ -1,9 +1,11 @@
 import json
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
+from PyQt5.QtCore import Qt
 
-from api.sqlite_manager import SQLiteManager
+from api.sqlite_manager import DeliveryStatus, SQLiteManager
 from api.sync_journal import SyncJournal
 from api.velide_gateway import VelideGateway
 from config import ApiConfig, NativeApiConfig, TargetSystem
@@ -122,6 +124,88 @@ def test_legacy_address_rejection_waits_for_explicit_retry_across_restart(stack,
     pool.run_next()
     assert len(requests) == 2 and requests[1] == requests[0]
     assert journal.journal.get_order("order-123")["external_id"] == "remote-123"
+
+
+@pytest.mark.parametrize("details_first", [True, False])
+def test_farmax_restart_keeps_rejected_receipt_out_of_sending(
+        tmp_path, qtbot, monkeypatch, farmax_stack, details_first):
+    from models.delivery_table_model import DeliveryTableModel
+    from repositories.deliveries_repository import DeliveryRepository
+    from services.deliveries_service import DeliveriesService
+    from services.strategies.farmax_strategy import FarmaxStrategy
+    from services.tracking_persistence_service import TrackingPersistenceService
+
+    pool = ControlledPool()
+    monkeypatch.setattr("services.durable_delivery_dispatcher.QThreadPool.globalInstance", lambda: pool)
+    config = ApiConfig(velide_server="https://dispatch.invalid/graphql",
+                       velide_websockets_server="wss://dispatch.invalid/graphql")
+    gateway = VelideGateway(config, TargetSystem.FARMAX)
+    gateway.update_token("Bearer fixture")
+    path, scope = tmp_path / "farmax.db", config.velide_server + "|Farmax"
+    requests = []
+
+    def handle(request):
+        key = json.loads(request.content)["variables"]["idempotencyKey"]
+        requests.append(key)
+        if key == "123":
+            return httpx.Response(200, json={"errors": [ADDRESS_ERROR], "data": None})
+        return add_response("remote-" + key)
+
+    transport(monkeypatch, handle)
+    original = DurableDeliveryDispatcher(gateway, ImmediateJournal(path, scope))
+    original.start()
+    original.queue_add("123", source())
+    pool.run_next()
+    original.stop()
+    rejected = original.journal.journal.get_order("123")
+    assert rejected["submission"] == "NEEDS_REVIEW" and rejected["attempts"] == 1
+    with SQLiteManager(str(path)) as db:
+        assert db.add_delivery_mapping("remote-124", "124", DeliveryStatus.IN_PROGRESS)
+        mappings = db.get_all_deliveries()
+
+    store = ImmediateJournal(path, scope)
+    tracking = TrackingPersistenceService(MagicMock(), journal=store)
+    tracking._on_initial_data_loaded(mappings)
+    tracking._cleanup_service.stop_routine()
+    assert set(tracking.get_active_monitored_ids()) == {123, 124}
+    assert not tracking.reserve_id("123.0")
+    repo, _ = farmax_stack
+    strategy = FarmaxStrategy(MagicMock(), repo, tracking, MagicMock(), MagicMock(), MagicMock())
+    service = DeliveriesService(gateway, config, TargetSystem.FARMAX, DeliveryRepository(), store)
+    service.set_strategy(strategy)
+    table = DeliveryTableModel()
+    service.delivery_acknowledged.connect(table.add_delivery_acknowledge)
+    seen = []
+
+    def update(key, status):
+        table.update_delivery(key, service.get_order(key), status)
+        if key == "123":
+            seen.append(status.value)
+
+    service.delivery_update.connect(update)
+    details, = repo.fetch_deliveries_by_id((123,), pending_only=False)
+    batch = [details.model_copy(update={"address": "Rua B, 2"}), details.model_copy(update={"sale_id": 124.0})]
+    try:
+        if details_first:
+            strategy._on_restoration_details_fetched(batch)
+        service._dispatcher.start()
+        if not details_first:
+            strategy._on_restoration_details_fetched(batch)
+        service._dispatcher._pump()
+        assert seen and set(seen) == {"Rever endereço"}
+        assert table.rowCount() == 2
+        cells = {table.data(table.index(i, 0), Qt.UserRole): table.index(i, 1) for i in range(2)}
+        assert table.data(cells["124"]) == "Em Rota"
+        assert ADDRESS_ERROR["message"] in table.data(cells["123"], Qt.ToolTipRole)
+        assert service.get_order("123").address == source().address
+        assert not pool.jobs and requests == ["123"]
+        assert store.journal.get_order("123") == rejected
+        strategy.order_normalized.emit(source().model_copy(update={"internal_id": "125"}))
+        pool.run_next()
+        assert not pool.jobs and requests == ["123", "125"]
+        assert store.journal.get_order("125")["external_id"] == "remote-125"
+    finally:
+        service.stop_listening()
 
 
 def test_cancelling_a_rejected_address_never_creates_a_delivery(stack, monkeypatch):

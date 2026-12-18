@@ -35,6 +35,7 @@ class DeliveryRowStatus(Enum):
     DELETING = "Deletando..."
     CANCELLED = "Cancelado"
     ERROR = "Erro"
+    REVIEW_ADDRESS = "Rever endereço"
     PARTIAL = "Farmax: representação parcial"
     UNSUPPORTED = "Farmax: estado não representável"
 
@@ -51,6 +52,7 @@ STATUS_COLORS: Dict[DeliveryRowStatus, Optional[QBrush]] = {
     DeliveryRowStatus.RECONCILED_COMPLETED: QBrush(QColor(13, 84, 43)),
     DeliveryRowStatus.MISSING: QBrush(QColor(161, 161, 161)),
     DeliveryRowStatus.ERROR: QBrush(QColor(231, 98, 104)),
+    DeliveryRowStatus.REVIEW_ADDRESS: QBrush(QColor(231, 98, 104)),
     DeliveryRowStatus.DELETING: QBrush(QColor(233, 149, 33)),
     DeliveryRowStatus.CANCELLED: QBrush(QColor(211, 118, 0)),
     DeliveryRowStatus.PARTIAL: QBrush(QColor(211, 118, 0)),

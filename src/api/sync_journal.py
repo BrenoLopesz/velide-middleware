@@ -471,7 +471,7 @@ class SyncJournal:
             return result.rowcount == 1
 
     @staticmethod
-    def _address_rejected(row):
+    def address_rejected(row):
         # Never replay a rejected ADD to discover an ID for cancellation.
         # A timeout, including one that exhausted its budget, is different.
         if row["submission"] != "NEEDS_REVIEW" or row["external_id"] or row["job_id"]:
@@ -714,7 +714,7 @@ class SyncJournal:
                 if row["cancellation"] == "NONE" and row["cancellation_evidence"] is None:
                     unsent = (row["submission"] == "QUEUED" and row["attempts"] == 0 and not row["request"] and not row["job_id"] and not row["external_id"])
                     disposition = "ACKNOWLEDGED" if unsent else "REQUESTED"
-                    if self._address_rejected(row):
+                    if self.address_rejected(row):
                         disposition = "CONFLICT"
                     conn.execute("""UPDATE SyncOrders SET cancellation=?,cancellation_request_id=?,cancellation_evidence=?,
                         retry_at=0,add_attempts=CASE WHEN external_id IS NULL AND request IS NOT NULL THEN 0 ELSE add_attempts END
@@ -863,7 +863,7 @@ class SyncJournal:
                 WHEN submission='QUEUED' AND attempts=0 AND request IS NULL AND job_id IS NULL AND external_id IS NULL AND ? IS NULL
                     THEN 'ACKNOWLEDGED' ELSE 'REQUESTED' END
                 WHERE scope=? AND internal_id=?""",
-                (external_id, bool(rows and not external_id and self._address_rejected(rows[0])), external_id, self.scope, internal_id))
+                (external_id, bool(rows and not external_id and self.address_rejected(rows[0])), external_id, self.scope, internal_id))
             self._invalidate_effects(conn, internal_id)
             return self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=? AND internal_id=?", (internal_id,))[0]
 
@@ -1174,7 +1174,7 @@ class SyncJournal:
             if row["source_review"]:
                 raise ValueError("Resolve the source review explicitly before retrying synchronization")
             if row["cancellation"] == "CONFLICT":
-                if self._address_rejected(row):
+                if self.address_rejected(row):
                     raise ValueError("O envio foi recusado por endereço inválido. Confira o cancelamento no Velide antes de continuar.")
                 conn.execute("UPDATE SyncOrders SET cancellation='REQUESTED',add_attempts=0,delete_attempts=0,retry_at=0 WHERE scope=? AND internal_id=?", (self.scope, internal_id))
                 row["retry_operation"] = "LOCAL"

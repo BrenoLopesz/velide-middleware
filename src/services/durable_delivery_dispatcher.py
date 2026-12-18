@@ -1,9 +1,11 @@
 import json
 
 from PyQt5.QtCore import QObject, QTimer, QThreadPool, pyqtSignal
+from api.sync_journal import SyncJournal
 from api.velide_gateway import freeze_gateway
 from models.velide_delivery_models import Order
-from models.delivery_table_model import sync_row_status
+from models.delivery_table_model import DeliveryRowStatus, sync_row_status
+from utils.log_messages import humanize_error
 from workers.native_api_worker import NativeApiWorker
 from workers.legacy_sync_worker import LegacySyncWorker
 
@@ -143,7 +145,12 @@ class DurableDeliveryDispatcher(QObject):
                 continue
             if row["payload"] and ((row["submission"] != "TERMINAL" and row["cancellation"] != "ACKNOWLEDGED") or row.get("last_error") or row.get("source_review")):
                 order = Order.model_validate(json.loads(row["payload"]))
-                order.ui_status_hint = sync_row_status(row)
+                if (not self.native and row["cancellation"] == "NONE" and not row.get("source_review")
+                        and SyncJournal.address_rejected(row)):
+                    order.ui_status_hint = DeliveryRowStatus.REVIEW_ADDRESS
+                    order.sync_details = humanize_error(row["last_error"])
+                else:
+                    order.ui_status_hint = sync_row_status(row)
                 self.order_restored.emit(order, row["external_id"])
         self._pump()
 
