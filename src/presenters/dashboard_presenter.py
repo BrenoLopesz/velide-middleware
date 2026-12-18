@@ -62,13 +62,6 @@ class DashboardPresenter(QObject):
             self.logger.exception("Não foi possível iniciar o rastreamento de entregas.")
             return
 
-        if ERPFeature.DASHBOARD_FOOTER in self._strategy.capabilities:
-            self._dashboard_view.footer_enabled = True
-
-            self._dashboard_view.deliverymen_settings_clicked.connect(
-                self._services.deliverymen_retriever.request_deliverymen_mapping_screen
-            )
-
     def on_authenticate(self):
         if self._main_view.tray_icon is not None:
             app = QApplication.instance()
@@ -106,10 +99,13 @@ class DashboardPresenter(QObject):
         # Map FSM States -> View Updates
         # We use lambdas to pass the specific Enum required by the View
         
-        # --- UI Updates (Conditional) ---
-        # Only connect footer signals if the strategy supports the footer.
-        # This prevents "AttributeError: 'NoneType' object has no attribute..."
         if ERPFeature.DASHBOARD_FOOTER in self._strategy.capabilities:
+            # A profile can connect while the courier setup screen is still open.
+            # Create the indicator before any socket state can reach the presenter.
+            self._dashboard_view.footer_enabled = True
+            self._dashboard_view.deliverymen_settings_clicked.connect(
+                self._services.deliverymen_retriever.request_deliverymen_mapping_screen
+            )
             ws_fsm.s_connecting.entered.connect(
                 lambda: self._update_footer(ConnectionState.CONNECTING)
             )
@@ -216,9 +212,6 @@ class DashboardPresenter(QObject):
         self._dashboard_view.deliveries_table.update_delivery(order_id, order, status)
 
     def _update_footer(self, state: ConnectionState):
-        """Helper to safely update the footer if it exists."""
-        # Even with the capability check, the view might not have initialized 
-        # the footer widget yet (e.g., if called before 'start()').
         if self._dashboard_view.footer:
             self._dashboard_view.footer.update_connection_state(state)
 

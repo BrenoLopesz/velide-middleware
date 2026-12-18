@@ -228,3 +228,38 @@ def test_presenter_uses_only_fsm_business_signal(qtbot):
     services.websockets.action_received.emit(action)
     services.velide_action_handler.handle_action.assert_called_once_with(action)
     fsm.machine.stop()
+
+
+def test_dashboard_shows_connection_established_during_courier_setup(qtbot, monkeypatch):
+    from PyQt5.QtGui import QFont
+    from presenters.dashboard_presenter import DashboardPresenter
+    from services.strategies.connectable_strategy import ERPFeature
+    from services.velide_websockets_service import VelideWebsocketsService
+    from states.websocket_fsm import WebSocketFSM
+    from visual.screens.dashboard_screen import DashboardScreen
+
+    monkeypatch.setattr("visual.fonts.fonts", {"regular_small": QFont()})
+    dashboard = DashboardScreen()
+    qtbot.addWidget(dashboard)
+    services = MagicMock()
+    services.websockets = VelideWebsocketsService(api_config(), MagicMock())
+    fsm = WebSocketFSM(services)
+    presenter = DashboardPresenter(
+        SimpleNamespace(dashboard_screen=dashboard), services,
+        SimpleNamespace(websockets_state=fsm, logged_in_state=MagicMock()),
+        SimpleNamespace(capabilities={ERPFeature.DASHBOARD_FOOTER}),
+    )
+    try:
+        # Both connections start in the background, before the dashboard is shown.
+        qtbot.waitUntil(lambda: fsm.s_disconnected in fsm.machine.configuration())
+        services.websockets.sig_connected.emit()
+        qtbot.waitUntil(lambda: fsm.s_connected in fsm.machine.configuration())
+        presenter.start()
+        status = dashboard.footer.connection_status.label
+        assert status.text() == "Conectado"
+        services.websockets.sig_disconnected.emit()
+        qtbot.waitUntil(lambda: status.text() == "Desconectado")
+        services.websockets.sig_connected.emit()
+        qtbot.waitUntil(lambda: status.text() == "Conectado")
+    finally:
+        fsm.machine.stop()
