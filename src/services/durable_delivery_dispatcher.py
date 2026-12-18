@@ -3,9 +3,9 @@ import json
 from PyQt5.QtCore import QObject, QTimer, QThreadPool, pyqtSignal
 from api.sync_journal import SyncJournal
 from api.velide_gateway import freeze_gateway
+from config import TargetSystem
 from models.velide_delivery_models import Order
-from models.delivery_table_model import DeliveryRowStatus, sync_row_status
-from utils.log_messages import humanize_error
+from models.delivery_table_model import sync_row_status
 from workers.native_api_worker import NativeApiWorker
 from workers.legacy_sync_worker import LegacySyncWorker
 
@@ -14,6 +14,7 @@ class DurableDeliveryDispatcher(QObject):
     delivery_success = pyqtSignal(str, str)
     deletion_success = pyqtSignal(str, str)
     task_failed = pyqtSignal(str, str)
+    address_rejected = pyqtSignal(str)
     order_restored = pyqtSignal(Order, object)
     import_accepted = pyqtSignal(str, str)
     import_staged = pyqtSignal(str)
@@ -131,6 +132,13 @@ class DurableDeliveryDispatcher(QObject):
             self._authorized = False
             self.scope_invalidated.emit()
 
+    def _standalone_address_rejection(self, row):
+        # An address lookup failed before a legacy delivery was created.
+        # Other review obligations still need to be visible on the dashboard.
+        return (not self.native and self.gateway.target == TargetSystem.FARMAX
+                and row["cancellation"] == "NONE" and not row.get("source_review")
+                and SyncJournal.address_rejected(row))
+
     def _restored(self, rows, ticket):
         if not self._current(ticket):
             if self._validation_ticket == ticket:
@@ -143,14 +151,12 @@ class DurableDeliveryDispatcher(QObject):
         for row in rows:
             if row.get("historical_hold"):
                 continue
+            if self._standalone_address_rejection(row):
+                self.address_rejected.emit(row["internal_id"])
+                continue
             if row["payload"] and ((row["submission"] != "TERMINAL" and row["cancellation"] != "ACKNOWLEDGED") or row.get("last_error") or row.get("source_review")):
                 order = Order.model_validate(json.loads(row["payload"]))
-                if (not self.native and row["cancellation"] == "NONE" and not row.get("source_review")
-                        and SyncJournal.address_rejected(row)):
-                    order.ui_status_hint = DeliveryRowStatus.REVIEW_ADDRESS
-                    order.sync_details = humanize_error(row["last_error"])
-                else:
-                    order.ui_status_hint = sync_row_status(row)
+                order.ui_status_hint = sync_row_status(row)
                 self.order_restored.emit(order, row["external_id"])
         self._pump()
 
@@ -342,6 +348,8 @@ class DurableDeliveryDispatcher(QObject):
         def committed(accepted):
             if accepted and self._current(ticket):
                 self.mutation_changed.emit()
+                if method == "needs_review" and self._standalone_address_rejection(accepted):
+                    self.address_rejected.emit(row["internal_id"])
                 self.task_failed.emit(row["internal_id"], error["message"])
             self._release(ticket)
         args = (row["internal_id"], row["operation"], error["message"], row["attempts"])

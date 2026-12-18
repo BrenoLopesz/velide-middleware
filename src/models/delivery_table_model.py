@@ -35,7 +35,6 @@ class DeliveryRowStatus(Enum):
     DELETING = "Deletando..."
     CANCELLED = "Cancelado"
     ERROR = "Erro"
-    REVIEW_ADDRESS = "Rever endereço"
     PARTIAL = "Farmax: representação parcial"
     UNSUPPORTED = "Farmax: estado não representável"
 
@@ -52,7 +51,6 @@ STATUS_COLORS: Dict[DeliveryRowStatus, Optional[QBrush]] = {
     DeliveryRowStatus.RECONCILED_COMPLETED: QBrush(QColor(13, 84, 43)),
     DeliveryRowStatus.MISSING: QBrush(QColor(161, 161, 161)),
     DeliveryRowStatus.ERROR: QBrush(QColor(231, 98, 104)),
-    DeliveryRowStatus.REVIEW_ADDRESS: QBrush(QColor(231, 98, 104)),
     DeliveryRowStatus.DELETING: QBrush(QColor(233, 149, 33)),
     DeliveryRowStatus.CANCELLED: QBrush(QColor(211, 118, 0)),
     DeliveryRowStatus.PARTIAL: QBrush(QColor(211, 118, 0)),
@@ -190,6 +188,17 @@ class DeliveryTableModel(QAbstractTableModel):
         self._id_map[new_entry.id] = row_position
 
         self.endInsertRows()
+
+    def remove_delivery(self, id: str) -> None:
+        position = self._id_map.get(id)
+        if position is None:
+            return
+        self.beginRemoveRows(QModelIndex(), position, position)
+        del self._data[position]
+        del self._id_map[id]
+        for i in range(position, len(self._data)):
+            self._id_map[self._data[i].id] = i
+        self.endRemoveRows()
 
     def update_delivery(
         self, id: str, order: Order, new_status: DeliveryRowStatus

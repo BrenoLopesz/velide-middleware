@@ -7,7 +7,7 @@ from PyQt5.QtWidgets import (
     QMenu,
 )
 
-from PyQt5.QtCore import Qt, QEvent, pyqtSignal
+from PyQt5.QtCore import Qt, QEvent, QPersistentModelIndex, pyqtSignal
 from PyQt5.QtGui import QFontMetrics
 from models.velide_delivery_models import Order
 from models.delivery_table_model import DeliveryRowStatus, DeliveryTableModel
@@ -70,13 +70,14 @@ class DeliveriesTable(QTableView):
         self.customContextMenuRequested.connect(self._retry_menu)
 
     def _retry_menu(self, position):
-        index = self.indexAt(position)
+        # A rejection can remove this row while the menu's event loop is open.
+        index = QPersistentModelIndex(self.indexAt(position))
         if not self.retry_enabled or not index.isValid():
             return
         menu = QMenu(self)
         action = menu.addAction("Tentar sincronização novamente")
-        if menu.exec_(self.viewport().mapToGlobal(position)) == action:
-            self.retry_requested.emit(self.model().data(index, Qt.UserRole))
+        if menu.exec_(self.viewport().mapToGlobal(position)) == action and index.isValid():
+            self.retry_requested.emit(index.data(Qt.UserRole))
 
     def configure_table(self):
         """Sets up the visual properties and behavior of the table."""

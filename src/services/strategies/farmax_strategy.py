@@ -10,7 +10,7 @@ from connectors.farmax.farmax_mapper import FarmaxMapper
 from connectors.farmax.farmax_repository import FarmaxRepository
 from connectors.farmax.farmax_status_tracker import FarmaxStatusTracker
 from connectors.farmax.farmax_worker import FarmaxWorker
-from models.delivery_table_model import map_db_status_to_ui
+from models.delivery_table_model import DeliveryRowStatus, map_db_status_to_ui
 from models.farmax_models import FarmaxDelivery
 from models.velide_delivery_models import Order
 from services.deliverymen_retriever_service import DeliverymenRetrieverService
@@ -235,9 +235,16 @@ class FarmaxStrategy(IConnectableStrategy):
 
     def _source_progress(self, internal_id, progress):
         def committed(result):
-            if not self._listening or not result.get("request_cancel"):
+            if not self._listening:
                 return
-            self.cancellation_committed.emit(internal_id, result)
+            if result.get("conflict_payload"):
+                # The address rejection alone was hidden. A new cancellation
+                # conflict needs review, but must never trigger a dispatch.
+                order = Order.model_validate(result["conflict_payload"])
+                order.ui_status_hint = DeliveryRowStatus.ERROR
+                self.order_restored.emit(order, result["external_id"])
+            elif result.get("request_cancel"):
+                self.cancellation_committed.emit(internal_id, result)
         self._persistence.journal.submit("record_farmax_progress", internal_id, progress,
             success=committed, failure=lambda error: log_sync_error(self._logger, error, internal_id))
 
