@@ -13,6 +13,7 @@ from models.delivery_table_model import (
 )
 from models.velide_delivery_models import Order
 from utils.connection_state import ConnectionState
+from utils.tray_manager import TRAY_UNAVAILABLE
 from utils.window_filter import MinimizeToTrayFilter
 from visual.main_view import MainView
 from typing import TYPE_CHECKING
@@ -63,24 +64,21 @@ class DashboardPresenter(QObject):
             return
 
     def on_authenticate(self):
-        if self._main_view.tray_icon is not None:
-            app = QApplication.instance()
-            # Prevents the app from exiting after closing the UI now.
-            app.setQuitOnLastWindowClosed(False)
-            # We create the filter and attach it to the main_view
-            # Note: We pass 'main_view' as parent so the filter dies when the view dies
-            close_filter = MinimizeToTrayFilter(
-                tray_icon=self._main_view.tray_icon, 
-                parent=self._main_view
-            )
-        
-            # This line activates the "Interceptor"
-            self._main_view.installEventFilter(close_filter)
-        else:
-            self.logger.warning(
-                "Não foi possível configurar o aplicativo para rodar em segundo plano! "
-                "Caso feche essa janela, a integração irá desligar"
-            )
+        app = QApplication.instance()
+        tray = self._main_view.tray_icon
+        if tray is None:
+            # ProfileApplication can keep running even without a visible window.
+            if app is not None and app.quitOnLastWindowClosed():
+                self.logger.warning(
+                    "Mantenha esta janela aberta. Fechar a última janela do Velide encerra a integração."
+                )
+            else:
+                self.logger.warning(TRAY_UNAVAILABLE)
+            return
+
+        app.setQuitOnLastWindowClosed(False)
+        close_filter = MinimizeToTrayFilter(tray_icon=tray, parent=self._main_view)
+        self._main_view.installEventFilter(close_filter)
 
     def stop(self):
         self._is_started = False

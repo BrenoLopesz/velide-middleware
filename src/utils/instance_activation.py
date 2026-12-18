@@ -39,7 +39,8 @@ def listen_for_reopen(app, lock_path, show_selected):
     handle = _kernel.CreateEventW(None, False, False, _event_name(lock_path))
     if not handle:
         logging.getLogger(__name__).warning(
-            "Não foi possível habilitar a reabertura pelo atalho. Use o ícone ao lado do relógio.")
+            "Não foi possível habilitar a reabertura pelo atalho. "
+            "Se o ícone do Velide aparecer ao lado do relógio, clique nele.")
         return
     notifier = QWinEventNotifier(handle, app)
     notifier.activated.connect(lambda _: show_selected())

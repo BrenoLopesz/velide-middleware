@@ -4,11 +4,34 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
 from PyQt5.QtCore import QObject, pyqtSignal
 from PyQt5.QtWidgets import QWidget
 
-from utils import instance_lock
+from utils import instance_activation, instance_lock
 from utils.instance_activation import listen_for_reopen, request_reopen
+
+
+def test_shortcut_unavailable_explains_tray_access_without_claiming_shutdown(
+        tmp_path, monkeypatch, caplog, capsys):
+    lock = str(tmp_path / "velide.lock")
+    monkeypatch.setattr(instance_activation._kernel, "CreateEventW", lambda *_: None)
+    listen_for_reopen(None, lock, lambda: pytest.fail("No listener was created"))
+    assert caplog.messages == [
+        "Não foi possível habilitar a reabertura pelo atalho. "
+        "Se o ícone do Velide aparecer ao lado do relógio, clique nele."
+    ]
+
+    def busy(*args):
+        raise PermissionError(13, "locked")
+
+    monkeypatch.setattr(instance_lock, "LOCK_FILE_PATH", lock)
+    monkeypatch.setattr(instance_lock.msvcrt, "locking", busy)
+    with pytest.raises(SystemExit) as result:
+        instance_lock.acquire_lock(on_busy=request_reopen)
+    assert result.value.code == 1
+    output = capsys.readouterr().out
+    assert "reabrir o Velide pelo atalho" in output and "ao lado do relógio" in output
 
 
 def test_second_process_notifies_only_its_own_gui_and_never_becomes_a_writer(tmp_path, qtbot, monkeypatch):

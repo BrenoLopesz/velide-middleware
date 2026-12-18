@@ -9,6 +9,7 @@ from models.log_table_model import LogTableModel
 from utils.log_handler import QLogHandler, PackageFilter
 from utils.log_messages import humanize_error, log_operation, log_sync_error
 from utils.logger import setup_logging
+from utils.tray_manager import AppTrayIcon
 
 
 class DashboardReceiver(QObject):
@@ -48,6 +49,27 @@ def configured_logs(tmp_path, qtbot, monkeypatch):
 
 def messages(receiver):
     return [receiver.model.data(receiver.model.index(row, 2)) for row in range(receiver.model.rowCount())]
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_missing_tray_image_keeps_path_in_diagnostics(configured_logs, qtbot, monkeypatch, available):
+    from PyQt5.QtWidgets import QWidget
+
+    _, _, receiver, folder = configured_logs
+    window = QWidget()
+    qtbot.addWidget(window)
+    monkeypatch.setattr(AppTrayIcon, "show", lambda self: None)
+    monkeypatch.setattr(AppTrayIcon, "isSystemTrayAvailable", staticmethod(lambda: available))
+    missing = str(folder / "missing.png")
+    tray = AppTrayIcon(missing, window, window.showNormal, window.close)
+
+    assert not tray.icon().pixmap(16, 16).isNull()
+    if available:
+        assert messages(receiver) == ["O Velide está usando o ícone padrão do Windows."]
+    else:
+        assert "Não foi possível configurar o acesso pelo ícone ao lado do relógio" in messages(receiver)[0]
+    assert missing not in " ".join(messages(receiver))
+    assert missing in (folder / "app.log").read_text(encoding="utf-8")
 
 
 def test_real_qhandler_translates_journal_exception_and_keeps_traceback_in_file(configured_logs):

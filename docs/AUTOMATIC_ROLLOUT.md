@@ -81,9 +81,12 @@ an allowed release setting.
    real ERP effects. Keep native available for native-owned orders. Restoring
    a pre-pilot backup or downgrading would lose newer ownership decisions.
 
-Closing the dashboard keeps synchronization in the tray. Launching the same
-installation's shortcut again in the same Windows session reopens the selected
-dashboard. Maintenance commands still require the application to be stopped.
+After sign-in, closing a dashboard hides that window. Clicking the tray icon
+or launching the same installation's shortcut again in the same Windows session
+reopens the dashboard selected for new orders. To reopen the other window,
+right-click the icon and choose **Abrir conexão** with the connection name.
+**Encerrar integração (todas as conexões)** exits Velide and stops both connections.
+Maintenance commands still require the application to be stopped.
 After a side-by-side rehearsal, check that normal shortcuts and startup entries
 point to the active installation: separate folders have separate locks.
 
