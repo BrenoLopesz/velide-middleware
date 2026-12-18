@@ -63,6 +63,7 @@ class FarmaxStatusTracker(QObject):
         self._is_processing = False  # Semaphore to prevent overlapping poll cycles
         self._pending_workers = 0
         self._generation = 0
+        self._reported_error_generation = None
         self._last_logged_progress = {}
 
         # Timer
@@ -74,7 +75,7 @@ class FarmaxStatusTracker(QObject):
     def start(self) -> None:
         """Starts the status monitoring process."""
         if self._is_running:
-            self._logger.warning("O Rastreador de Status já está em execução.")
+            self._logger.warning("O Rastreador de Status já está em execução.", extra={"diagnostic_only": True})
             return
 
         self._is_running = True
@@ -88,7 +89,7 @@ class FarmaxStatusTracker(QObject):
 
     def stop(self) -> None:
         """Stops the monitoring timer."""
-        self._logger.info("Parando o Rastreador de Status Farmax...")
+        self._logger.info("Parando o Rastreador de Status Farmax...", extra={"diagnostic_only": True})
         self._is_running = False
         self._generation += 1
         self._poll_timer.stop()
@@ -140,7 +141,9 @@ class FarmaxStatusTracker(QObject):
                 self._spawn_worker_for_batch(batch)
 
         except Exception:
-            self._logger.exception("Erro inesperado ao iniciar ciclo de rastreamento.")
+            self._logger.exception(
+                "Erro inesperado ao iniciar ciclo de rastreamento.", extra=self._status_error_extra()
+            )
             self._is_processing = False
 
     def _spawn_worker_for_batch(self, batch_ids: List[float]) -> None:
@@ -201,7 +204,7 @@ class FarmaxStatusTracker(QObject):
 
         except Exception as e:
             self._logger.exception(
-                "Erro inesperado ao processar atualizações de status."
+                "Erro inesperado ao processar atualizações de status.", extra=self._status_error_extra()
             )
             self.error_occurred.emit(str(e))
 
@@ -225,9 +228,16 @@ class FarmaxStatusTracker(QObject):
             self._logger.info("Pedido %s: %s/%s itens cancelados (%.1f%%); entrega permanece ativa.",
                               internal_id, progress["cancelled_items"], progress["total_items"], progress["percentage"])
 
+    def _status_error_extra(self):
+        """Show one alert per poll, retaining diagnostics for every failed batch."""
+        if self._reported_error_generation == self._generation:
+            return {"diagnostic_only": True}
+        self._reported_error_generation = self._generation
+        return {"user_message": "Não foi possível consultar a situação das entregas no Farmax."}
+
     def _on_worker_error(self, error_msg: str) -> None:
         """Handles DB query errors."""
-        self._logger.error(f"Erro no worker de status: {error_msg}")
+        self._logger.error(f"Erro no worker de status: {error_msg}", extra=self._status_error_extra())
         # We don't stop the timer; we just wait for the next robust cycle.
 
     # --- Business Logic Helpers ---

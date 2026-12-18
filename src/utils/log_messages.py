@@ -41,6 +41,8 @@ _ERROR_MESSAGES = (
      "antes de reenviar para evitar duplicidade."),
     (("cancellation is unresolved", "contradicts an acknowledged cancellation"),
      "O cancelamento ainda precisa ser conferido no Velide. Verifique a situação da entrega antes de tentar novamente."),
+    (("falha ao executar 'observe' no farmax:",),
+     "Não foi possível atualizar a entrega no Farmax."),
     (("unauthenticated", "token_expired", "token expired", "http_401", "401 unauthorized", "http 401", "status code 401"),
      "A sessão do Velide expirou. Conecte novamente para continuar a sincronização."),
     (("forbidden", "http_403", "403 forbidden", "http 403", "status code 403"),

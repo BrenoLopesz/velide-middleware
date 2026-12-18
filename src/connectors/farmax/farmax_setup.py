@@ -39,7 +39,10 @@ class FarmaxSetup:
         report = self.inspect_capabilities()
         created = []
         if report["conflicts"]:
-            self.logger.warning("Captura Farmax requer reconciliação: %s", report["conflicts"])
+            self.logger.warning(
+                "Captura Farmax requer reconciliação: %s", report["conflicts"],
+                extra={"user_message": "A leitura de novos pedidos do Farmax precisa de verificação pelo suporte."},
+            )
         else:
             if not report["table_present"]:
                 self._create("CREATE TABLE DELIVERYLOG (ID INTEGER NOT NULL PRIMARY KEY, "
@@ -64,7 +67,7 @@ class FarmaxSetup:
         report = self.inspect_capabilities()
         report["created_objects"] = created
         report["observe_only"] = not bool(created)  # startup DDL diagnostic, not a delivery-write gate
-        self.logger.info("Captura de alterações Farmax: %s", report)
+        self.logger.info("Captura de alterações Farmax: %s", report, extra={"diagnostic_only": True})
         return report
 
     def _create(self, statement):

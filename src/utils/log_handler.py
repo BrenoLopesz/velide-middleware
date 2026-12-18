@@ -45,6 +45,9 @@ class QLogHandler(logging.Handler, QObject):
         """
         This method is called by the logging framework for each log record.
         """
+        # Other handlers still receive the original record, including exc_info.
+        if getattr(record, "diagnostic_only", False):
+            return
         try:
             timestamp = datetime.fromtimestamp(record.created).strftime("%d/%m %H:%M:%S")
             level = LOG_LEVEL_MAP.get(record.levelname, record.levelname)

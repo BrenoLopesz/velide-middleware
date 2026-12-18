@@ -78,6 +78,7 @@ class FarmaxDeliveryIngestor(QObject):
     # Signals
     orders_received = pyqtSignal(list)  # Emits List[Order]
     error_occurred = pyqtSignal(str)
+    POLL_ERROR_PREFIX = "Erro na consulta de entregas: "
 
     def __init__(
         self,
@@ -124,7 +125,7 @@ class FarmaxDeliveryIngestor(QObject):
     def start(self) -> None:
         """Starts the polling process."""
         if self._is_running:
-            self._logger.warning("O ingestor já está em execução.")
+            self._logger.warning("O ingestor já está em execução.", extra={"diagnostic_only": True})
             return
 
         self._is_running = True
@@ -132,13 +133,20 @@ class FarmaxDeliveryIngestor(QObject):
         self._is_processing_cycle = False  # Reset state on fresh start
         self._cursor.set_initial_time(self._get_midnight_timestamp())
 
-        self._logger.info("Iniciando o ingestor de entregas Farmax...")
+        self._logger.info(
+            "Iniciando o ingestor de entregas Farmax...",
+            extra={"user_message": "Iniciando a busca de pedidos no Farmax…"},
+        )
         self._execute_poll_cycle()  # Immediate first run
         self._poll_timer.start(self._config.poll_interval_ms)
 
     def stop(self) -> None:
         """Stops polling and pending retries."""
-        self._logger.info("Parando o ingestor de entregas Farmax...")
+        self._logger.info(
+            "Parando o ingestor de entregas Farmax...",
+            extra={"user_message": "Interrompendo a busca de pedidos no Farmax…",
+                   "diagnostic_only": not self._is_running},
+        )
         self._is_running = False
         self._generation += 1
         self._poll_timer.stop()
@@ -249,13 +257,16 @@ class FarmaxDeliveryIngestor(QObject):
         if self._thread_pool:
             self._thread_pool.start(worker)
         else:
-            self._logger.critical("ThreadPool não inicializado!")
+            self._logger.critical(
+                "ThreadPool não inicializado!",
+                extra={"user_message": "Não foi possível buscar novos pedidos no Farmax. Acione o suporte."},
+            )
 
     def _on_logs_retrieved(self, logs: List[DeliveryLog]) -> None:
         try:
             self._process_logs(logs)
         except Exception as error:
-            self._logger.exception("Falha ao processar lote de logs Farmax")
+            self._logger.exception("Falha ao processar lote de logs Farmax", extra={"diagnostic_only": True})
             self._cursor.rollback()
             self._on_poll_error(str(error))
 
@@ -306,10 +317,14 @@ class FarmaxDeliveryIngestor(QObject):
             return
 
         if len(ids_to_fetch) == 1:
-            self._logger.info("Detectado uma nova entrega potencial.")
+            self._logger.info(
+                "Detectado uma nova entrega potencial.",
+                extra={"user_message": "Verificando uma possível entrega no Farmax."},
+            )
         else:
             self._logger.info(
-                f"Detectadas {len(ids_to_fetch)} novas entregas potenciais."
+                f"Detectadas {len(ids_to_fetch)} novas entregas potenciais.",
+                extra={"user_message": f"Verificando {len(ids_to_fetch)} possíveis entregas no Farmax."},
             )
 
         # 4. Trigger Step 2 (Fetch Details)
@@ -367,7 +382,13 @@ class FarmaxDeliveryIngestor(QObject):
                     # 'FarmaxDelivery' can ALWAYS be converted to 'Order', by design.
                     order = FarmaxMapper.to_order(delivery)
                     processed_orders.append(order)
-                    self._logger.info(f"Ingerindo novo pedido: {delivery.sale_id}")
+                    label = str(delivery.sale_id)
+                    if label.endswith(".0"):
+                        label = label[:-2]
+                    self._logger.info(
+                        f"Ingerindo novo pedido: {delivery.sale_id}",
+                        extra={"user_message": f"Lendo o pedido {label} do Farmax."},
+                    )
 
             if processed_orders:
                 self.orders_received.emit(processed_orders)
@@ -497,8 +518,11 @@ class FarmaxDeliveryIngestor(QObject):
 
     def _on_poll_error(self, error_msg: str) -> None:
         """Handles failure of the initial Log Poll."""
-        self._logger.error(f"Erro ao consultar adição de entregas: {error_msg}")
-        self.error_occurred.emit(f"Erro na consulta de entregas: {error_msg}")
+        self._logger.error(
+            f"Erro ao consultar adição de entregas: {error_msg}",
+            extra={"user_message": "Não foi possível buscar novos pedidos no Farmax."},
+        )
+        self.error_occurred.emit(f"{self.POLL_ERROR_PREFIX}{error_msg}")
         # The main timer is interval-based, so it will try again automatically.
 
         # Release the lock so the timer can try again later
@@ -515,7 +539,9 @@ class FarmaxDeliveryIngestor(QObject):
         """Emergency watchdog to release stuck processing lock."""
         if self._is_processing_cycle:
             self._logger.warning(
-                "O Farmax não concluiu a consulta em dois minutos. A sincronização será retomada."
+                "O Farmax não concluiu a consulta em dois minutos. A sincronização será retomada.",
+                extra={"user_message": "A busca de novos pedidos no Farmax demorou mais de dois minutos. "
+                       "A consulta será repetida automaticamente."},
             )
             self._is_processing_cycle = False
             self._cycle += 1
