@@ -27,6 +27,10 @@ class NativeOnboardingError(ValueError):
     """An actionable setup failure, safe to display without credential details."""
 
 
+class NativeOnboardingTargetError(NativeOnboardingError):
+    """The response does not match the requested store or prepared connection."""
+
+
 class NativeOnboardingCancelled(NativeOnboardingError):
     pass
 
@@ -289,19 +293,19 @@ class NativeOnboarding:
         validate_target(target, allow_loopback=getattr(self.transport, "allow_loopback", False))
         if (not isinstance(target, dict) or set(target) != {"auth", "api"}
                 or target["auth"] != self._state["auth"]):
-            raise NativeOnboardingError(
+            raise NativeOnboardingTargetError(
                 "O destino retornado não corresponde à autenticação preparada.")
         api = target["api"]
         if (not isinstance(api, dict)
                 or set(api) != {"velide_server", "velide_websockets_server", "use_ssl", "native"}
                 or not isinstance(api.get("native"), dict)
                 or set(api["native"]) != {"merchant_id", "connection_id", "timezone"}):
-            raise NativeOnboardingError("O servidor retornou um destino nativo inválido.")
+            raise NativeOnboardingTargetError("O servidor retornou um destino nativo inválido.")
         parsed = ApiConfig.model_validate(api)
         if (parsed.native.merchant_id != request["merchant_id"]
                 or (request["mode"] == "reconnect"
                     and parsed.native.connection_id != request["connection_id"])):
-            raise NativeOnboardingError("O servidor retornou outra loja ou conexão.")
+            raise NativeOnboardingTargetError("O servidor retornou outra loja ou conexão.")
         return deepcopy(target)
 
     def connect(self, native_token, merchant_id, source, mode, connection_id=None):
@@ -342,10 +346,10 @@ class NativeOnboarding:
                 connection_id=connection_id)
             self._assert_current()
             if response["installation_id"] != self.installation_id or response["mode"] != mode:
-                raise NativeOnboardingError("A resposta não pertence a esta instalação.")
+                raise NativeOnboardingTargetError("A resposta não pertence a esta instalação.")
             target = self._validate_target(response["target"], request)
             if self._state.get("target") not in (None, target):
-                raise NativeOnboardingError("A conexão preparada foi alterada no servidor.")
+                raise NativeOnboardingTargetError("A conexão preparada foi alterada no servidor.")
             self._save_state(dict(self._state, target=target))
             return deepcopy(target)
 
@@ -421,9 +425,11 @@ class NativeOnboarding:
                 verified = self.transport.verify(
                     native_token, self.installation_id,
                     native["merchant_id"], native["connection_id"])
-                if verified.get("authorized") is not True or verified.get("target") != target:
+                if verified.get("authorized") is not True:
                     raise NativeOnboardingError(
-                        "O acesso à conexão mudou. Atualize a autenticação antes de continuar.")
+                        "Não foi possível confirmar o acesso à loja. Entre novamente com a conta autorizada.")
+                if verified.get("target") != target:
+                    raise NativeOnboardingTargetError("O acesso à conexão mudou durante a configuração.")
                 self._assert_current()
                 if read_token_from_file(self.token_path) != bundle:
                     raise NativeOnboardingError("A sessão mudou durante a configuração. Tente novamente.")

@@ -9,10 +9,18 @@ from PyQt5.QtWidgets import (
 )
 
 from native_onboarding import (
-    NativeOnboarding, NativeOnboardingError,
+    NativeOnboarding, NativeOnboardingError, NativeOnboardingTargetError,
     validate_source_setup,
 )
 from middleware_transport import MiddlewareError
+
+
+_CHECK_STORE = (
+    "Não foi possível confirmar a loja selecionada. Confira a loja e a conta usadas. "
+    "Se o problema persistir, fale com o suporte.")
+_RETRY_CONNECTION = (
+    "Não foi possível confirmar a conexão. "
+    "Use “Tentar novamente” com a mesma loja e o mesmo sistema.")
 
 
 class _TokenSink:
@@ -211,12 +219,51 @@ class NativeOnboardingScreen(QDialog):
         if success:
             self._completed(result)
         elif not self._closing:
-            self.status.setText(
-                str(result) if isinstance(result, (NativeOnboardingError, MiddlewareError))
-                else "Não foi possível concluir esta etapa. Verifique a conexão e tente novamente.")
+            self.status.setText(self._error_message(result))
             self.retry_button.show()
         if self._closing and self.settings is None:
             self._finish_closing()
+
+    def _error_message(self, error):
+        if isinstance(error, NativeOnboardingTargetError):
+            return _CHECK_STORE
+        if isinstance(error, NativeOnboardingError):
+            return str(error)
+
+        # Use the same step as the retry button, even when resuming a saved request.
+        finishing = self._retry == self._finish
+        loading = ("a lista de lojas" if self._retry == self._load_options
+                   else "a configuração de acesso")
+        if isinstance(error, MiddlewareError):
+            if error.code == "DEPLOYMENT_CONFIGURATION":
+                return ("Esta instalação não está pronta para conectar a loja. "
+                        "Peça ao suporte a versão correta.")
+            if self.auth is not None and (
+                    error.code in ("INVALID_TOKEN", "UNAUTHORIZED", "FORBIDDEN")
+                    or error.status in (401, 403)):
+                return ("Não foi possível confirmar o acesso à loja. "
+                        "Entre novamente com a conta autorizada.")
+            if finishing and error.code in ("INVALID_RESPONSE", "INVALID_TARGET", "TARGET_CHANGED"):
+                return _CHECK_STORE
+            if error.code == "TIMEOUT" or error.status in (408, 504):
+                if finishing:
+                    return _RETRY_CONNECTION
+                return ("O Velide demorou para responder. "
+                        f"Clique em “Tentar novamente” para carregar {loading}.")
+            if (error.code in ("OFFLINE", "SERVICE_ERROR", "SERVICE_UNAVAILABLE")
+                    or (error.status is not None and error.status >= 500)):
+                if finishing:
+                    return ("Não foi possível acessar o Velide para confirmar a conexão. "
+                            "Confira o acesso à internet e use “Tentar novamente” "
+                            "com a mesma loja e o mesmo sistema.")
+                return "Não foi possível acessar o Velide. Confira a conexão e tente novamente."
+
+        if finishing:
+            if self.onboarding.pending_request:
+                return _RETRY_CONNECTION
+            return "Não foi possível concluir a configuração. Confira os dados e tente novamente."
+        return (f"Não foi possível carregar {loading}. Clique em “Tentar novamente”. "
+                "Se o problema persistir, fale com o suporte.")
 
     def _bootstrap(self):
         def prepare():
