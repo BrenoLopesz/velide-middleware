@@ -408,9 +408,9 @@ class FarmaxDeliveryIngestor(QObject):
             try:
                 pending = f"Pedido {normalize_farmax_id(payload[0])}: leitura pendente no Farmax."
             except ValueError:
-                pending = "A leitura de um pedido no Farmax está pendente."
+                pending = "Farmax: leitura pendente de um pedido."
         else:
-            pending = f"A leitura de {len(payload)} pedidos no Farmax está pendente."
+            pending = f"Farmax: leitura pendente de {len(payload)} pedidos."
 
         # Pause the main poll to prevent overlapping "catch-up" queries
         self._poll_timer.stop()
