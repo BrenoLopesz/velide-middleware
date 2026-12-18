@@ -46,9 +46,9 @@ class ElidingTooltipDelegate(QStyledItemDelegate):
 
         # If the required width is greater than what's available, show the tooltip
         if required_width > available_width:
-            # QToolTip.showText() shows the tooltip
-            # event.globalPos() gets the current mouse cursor position on the screen
-            QToolTip.showText(event.globalPos(), full_text, view)
+            details = index.data(Qt.ToolTipRole)
+            tooltip = f"{full_text}\n{details}" if details else full_text
+            QToolTip.showText(event.globalPos(), tooltip, view)
             return True  # We handled the event
         else:
             # If text fits, hide any existing tooltip and do nothing
@@ -96,14 +96,14 @@ class DeliveriesTable(QTableView):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         h_header.setSectionResizeMode(QHeaderView.Interactive)
 
-        # Column 0 ("Horário"): Resize to content, with a minimum width
+        # Column 0 ("Criado em"): Resize to content
         h_header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        self.setColumnWidth(
-            0, 150
-        )  # A good starting width, ResizeToContents can still expand it
 
-        # Column 1 ("Status"): Resize to content
-        h_header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        # Size once from the compact labels so status updates never shift addresses.
+        h_header.setSectionResizeMode(1, QHeaderView.Fixed)
+        metrics = self.fontMetrics()
+        label_width = max(metrics.horizontalAdvance(s.value) for s in DeliveryRowStatus)
+        self.setColumnWidth(1, label_width + 12)  # Cell margins and grid line
 
         # Column 2 ("Endereço"): Takes all remaining space
         h_header.setSectionResizeMode(2, QHeaderView.Stretch)

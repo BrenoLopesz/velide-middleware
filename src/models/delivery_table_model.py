@@ -22,21 +22,42 @@ class DeliveryIdNotFoundError(LookupError):
 
 
 class DeliveryRowStatus(Enum):
-    UNDEFINED = "Indefinido"
+    UNDEFINED = "Sem informação"
     ACKNOWLEDGE = "Reconhecido"
     SENDING = "Enviando..."
     PROCESSING = "Processando no Velide"
     ADDED = "Adicionado"
     IN_PROGRESS = "Em Rota"
-    MISSING = "Ausente"
+    MISSING = "Fora da lista"
     DELIVERED = "Entregue"
-    INDETERMINATE = "Resultado indeterminado"
-    RECONCILED_COMPLETED = "Realizada (reconciliação; horário desconhecido)"
+    INDETERMINATE = "Sem confirmação"
+    RECONCILED_COMPLETED = "Entregue s/ hora"
     DELETING = "Deletando..."
     CANCELLED = "Cancelado"
     ERROR = "Erro"
-    PARTIAL = "Farmax: representação parcial"
-    UNSUPPORTED = "Farmax: estado não representável"
+    PARTIAL = "Farmax: parcial"
+    UNSUPPORTED = "Farmax: sem equivalente"
+
+
+STATUS_DETAILS = {
+    DeliveryRowStatus.UNDEFINED: "Não foi possível identificar a situação da entrega.",
+    DeliveryRowStatus.MISSING: (
+        "A entrega não aparece na lista ativa do Velide. "
+        "Isso não confirma o cancelamento."
+    ),
+    DeliveryRowStatus.INDETERMINATE: (
+        "A conferência não determinou se a entrega foi realizada."
+    ),
+    DeliveryRowStatus.RECONCILED_COMPLETED: (
+        "Entrega confirmada depois, sem registro da hora de entrega."
+    ),
+    DeliveryRowStatus.PARTIAL: (
+        "O Farmax representa apenas parte da situação da entrega no Velide."
+    ),
+    DeliveryRowStatus.UNSUPPORTED: (
+        "O Farmax não tem um estado equivalente ao da entrega no Velide."
+    ),
+}
 
 
 STATUS_COLORS: Dict[DeliveryRowStatus, Optional[QBrush]] = {
@@ -119,7 +140,7 @@ class DeliveryTableModel(QAbstractTableModel):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self._headers = ["Horário", "Status", "Endereço"]
+        self._headers = ["Criado em", "Status", "Endereço"]
         self._data: List[DeliveryRowModel] = []
         self._id_map: Dict[str, int] = {}  # For fast lookups
 
@@ -147,7 +168,9 @@ class DeliveryTableModel(QAbstractTableModel):
         if role == Qt.UserRole:
             return self._data[index.row()].id
         if role == Qt.ToolTipRole:
-            return self._data[index.row()].order.sync_details
+            item = self._data[index.row()]
+            details = (STATUS_DETAILS.get(item.status), item.order.sync_details)
+            return "\n".join(filter(None, details)) or None
 
         if role == Qt.ForegroundRole:
             return self._font_data(index)
