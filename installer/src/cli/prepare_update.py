@@ -140,6 +140,15 @@ def sign_directory(directory: str, private_key_path: str, manifest_path: str):
         "hash_algorithm": "sha256",
         "files": manifest_files,
     }
+    version = os.environ.get("MIDDLEWARE_RELEASE_VERSION", "").strip()
+    minimum = os.environ.get("MIDDLEWARE_MINIMUM_VERSION", "").strip()
+    if version:
+        manifest_data["release_version"] = version
+    if minimum:
+        from packaging.version import Version
+        if not version or Version(minimum) > Version(version):
+            raise ValueError("The required version cannot exceed the signed release")
+        manifest_data["minimum_version"] = minimum
 
     # Step 4: Write the manifest JSON file to disk
     try:

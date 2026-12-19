@@ -1,4 +1,4 @@
-from PyQt5.QtWidgets import QLabel, QWidget, QVBoxLayout
+from PyQt5.QtWidgets import QLabel, QWidget, QVBoxLayout, QPushButton
 from visual.components.loading_icon import LoadingIcon
 from visual.fonts import get_fonts
 from PyQt5.QtCore import Qt, QPropertyAnimation, pyqtProperty, QTimer  # type: ignore[attr-defined]
@@ -38,6 +38,10 @@ class UpdateScreen(QWidget):
         main_layout.addWidget(self.loading_icon, alignment=Qt.AlignHCenter)
         main_layout.addSpacing(48)
         main_layout.addWidget(self.info_label, alignment=Qt.AlignHCenter)
+        self.defer = QPushButton("Atualizar mais tarde")
+        self.defer.setFont(self._fonts["regular"])
+        self.defer.hide()
+        main_layout.addWidget(self.defer, alignment=Qt.AlignHCenter)
         main_layout.addStretch()
 
         self.setLayout(main_layout)

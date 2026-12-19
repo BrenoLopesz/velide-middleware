@@ -22,6 +22,7 @@ from packaging.version import Version, parse, InvalidVersion
 from PyQt5.QtCore import pyqtSignal, QRunnable, QObject
 
 from models.config import InstallerConfig
+from utils.update_policy import check_release
 
 
 class UpdateCheckerSignals(QObject):
@@ -30,8 +31,8 @@ class UpdateCheckerSignals(QObject):
     """
 
     # Emitted when a new version with the required assets is found.
-    # Provides: installer_url, manifest_url, signature_url, new_version_string
-    update_found = pyqtSignal(str, str, str, str)
+    # Provides: installer URL, signed file digest, target version
+    update_found = pyqtSignal(str, str, str)
 
     # Emitted when no newer stable release is available.
     no_update_found = pyqtSignal()
@@ -81,13 +82,15 @@ class UpdateCheckWorker(QRunnable):
 
             releases = response.json()
 
+            if not isinstance(releases, list):
+                raise ValueError("Invalid release list")
             if not releases:
                 self.logger.info("Não há versões disponíveis no repositório.")
                 self.signals.no_update_found.emit()
                 return
 
             # Filter out pre-releases
-            stable_releases = [r for r in releases if not r.get("prerelease", False)]
+            stable_releases = [r for r in releases if not r.get("prerelease") and not r.get("draft")]
 
             if not stable_releases:
                 self.logger.info("Não há versões estáveis disponíveis no repositório.")
@@ -103,7 +106,7 @@ class UpdateCheckWorker(QRunnable):
             if not latest_version_str:
                 msg = "Última versão encontrada mas não possui 'tag_name'."
                 self.signals.error.emit(
-                    msg, "Resposta da API está faltando 'tag_name'."
+                    "version", msg
                 )
                 return
 
@@ -140,13 +143,27 @@ class UpdateCheckWorker(QRunnable):
                     elif asset_name == "manifest.sig":
                         signature_url = asset.get("browser_download_url")
 
-                if installer_url and manifest_url and signature_url:
+                if manifest_url and signature_url:
                     self.logger.info(
                         "Assets do instalador, manifesto e assinatura encontrados."
                     )
-                    self.signals.update_found.emit(
-                        installer_url, manifest_url, signature_url, latest_version_str
-                    )
+                    try:
+                        with httpx.Client(timeout=15.0) as client:
+                            digest = check_release(
+                                client, manifest_url, signature_url, latest_version_str, installer_name
+                            )
+                    except httpx.HTTPError:
+                        raise
+                    except OSError:
+                        self.signals.error.emit("disk", traceback.format_exc())
+                        return
+                    except Exception:
+                        self.signals.error.emit("authenticity", traceback.format_exc())
+                        return
+                    if installer_url:
+                        self.signals.update_found.emit(installer_url, digest, latest_version_str)
+                    else:
+                        self.signals.error.emit("incomplete", "Installer URL missing")
                 else:
                     msg = (
                         f"Nova versão {latest_version_str} não "
@@ -158,7 +175,7 @@ class UpdateCheckWorker(QRunnable):
                         f"Assinatura encontrada: {bool(signature_url)}."
                     )
                     self.logger.error(f"{msg} ({details})")
-                    self.signals.error.emit(msg, details)
+                    self.signals.error.emit("incomplete", details)
             else:
                 self.logger.info("Nenhuma atualização disponível.")
                 self.signals.no_update_found.emit()
@@ -166,12 +183,12 @@ class UpdateCheckWorker(QRunnable):
         except InvalidVersion:
             msg = "O conteúdo não corresponde a um formato de versão válido (SemVer)."
             self.logger.error(msg, exc_info=True)
-            self.signals.error.emit(msg, traceback.format_exc())
+            self.signals.error.emit("version", traceback.format_exc())
 
         except httpx.RequestError:
             msg = "Erro de conexão: Falha ao conectar com o servidor."
             self.logger.error(msg, exc_info=True)
-            self.signals.error.emit(msg, traceback.format_exc())
+            self.signals.error.emit("check", traceback.format_exc())
 
         except httpx.HTTPStatusError as exc:
             code = exc.response.status_code
@@ -181,15 +198,16 @@ class UpdateCheckWorker(QRunnable):
                 msg = "Tentativas excedidas. Por favor tente novamente depois."
             else:
                 msg = f"Erro HTTP encontrado: {code}."
-            self.logger.error(f"{msg} Resposta: {exc.response.text}", exc_info=True)
-            self.signals.error.emit(msg, traceback.format_exc())
+            self.logger.error(msg, exc_info=True)
+            denied = code == 401 or (code == 403 and exc.response.headers.get("X-RateLimit-Remaining") != "0")
+            self.signals.error.emit("denied" if denied else "check", traceback.format_exc())
 
         except ValueError:  # Catches json.JSONDecodeError
             msg = "Resposta inválida do servidor: Não foi possível decodificar o JSON."
             self.logger.error(msg, exc_info=True)
-            self.signals.error.emit(msg, traceback.format_exc())
+            self.signals.error.emit("version", traceback.format_exc())
 
         except Exception:
             msg = "Um erro inesperado ocorreu."
             self.logger.error(msg, exc_info=True)
-            self.signals.error.emit(msg, traceback.format_exc())
+            self.signals.error.emit("check", traceback.format_exc())

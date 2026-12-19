@@ -18,6 +18,7 @@ jobs:
       # Select the variable name first: a missing staging URL must never fall back to production.
       MIDDLEWARE_SERVICE_BASE_URL: ${{ vars[contains(github.ref_name, '-') && 'MIDDLEWARE_STAGING_SERVICE_BASE_URL' || 'MIDDLEWARE_SERVICE_BASE_URL'] }}
       MIDDLEWARE_RELEASE_VERSION: ${{ github.ref_name }}
+      MIDDLEWARE_MINIMUM_VERSION: ${{ vars.MIDDLEWARE_MINIMUM_VERSION }}
       PYTHONUTF8: "1"
 
     steps:
