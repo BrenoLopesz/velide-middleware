@@ -767,9 +767,11 @@ class SyncJournal:
             if evidence.get("presale_void"):
                 logger.info("Pedido %s: %s", internal, evidence["reason"])
             elif evidence["accepted"] and evidence.get("cancelled_items"):
+                from utils.log_messages import cancellation_summary
                 logger.info("Pedido %s: %s/%s itens cancelados (%.1f%%). %s", internal,
                             evidence["cancelled_items"], evidence["total_items"], evidence["percentage"],
-                            "Cancelamento identificado no Farmax." if evidence["decision"] == "CANCEL" else "A entrega permanece ativa.")
+                            "Cancelamento identificado no Farmax." if evidence["decision"] == "CANCEL" else "A entrega permanece ativa.",
+                            extra=cancellation_summary(internal, evidence))
             elif evidence.get("decision") in ("UNRESOLVED", "REMOVAL_CANDIDATE") or not evidence["accepted"]:
                 logger.warning("Pedido %s: %s", internal, evidence.get("reason"))
         return dict(evidence, changed=changed, request_cancel=request_cancel, conflict_payload=conflict_payload,

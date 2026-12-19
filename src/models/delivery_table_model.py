@@ -43,7 +43,11 @@ class DeliveryRowStatus(Enum):
     DELIVERED = "Entregue"
     INDETERMINATE = "Sem confirmação"
     RECONCILED_COMPLETED = "Entregue s/ hora"
-    DELETING = "Deletando..."
+    DELETING = "Cancelando…"
+    ROUTE_WAIT = "Aguarda rota"
+    CANCEL_REVIEW = "Rever cancel."
+    WITHDRAWN = "Não enviado"
+    REMOVED = "Removida"
     CANCELLED = "Cancelado"
     ERROR = "Erro"
     PARTIAL = "Farmax: parcial"
@@ -51,6 +55,11 @@ class DeliveryRowStatus(Enum):
 
 
 STATUS_DETAILS = {
+    DeliveryRowStatus.DELETING: "Aguardando o Velide confirmar o cancelamento.",
+    DeliveryRowStatus.ROUTE_WAIT: "Cancelado no Farmax. No Velide, aguarda sair da rota ativa.",
+    DeliveryRowStatus.CANCEL_REVIEW: "Confira o cancelamento no Velide antes de continuar.",
+    DeliveryRowStatus.WITHDRAWN: "Cancelado antes do envio ao Velide.",
+    DeliveryRowStatus.REMOVED: "Entrega removida no Velide.",
     DeliveryRowStatus.RETRY: "Nova tentativa automática agendada. Aguarde.",
     DeliveryRowStatus.UNCONFIRMED: "Envio não confirmado. Confira no Velide antes de reenviar.",
     DeliveryRowStatus.ADDRESS: "Confira o endereço no sistema de origem e no Velide.",
@@ -103,6 +112,10 @@ STATUS_COLORS: Dict[DeliveryRowStatus, Optional[QBrush]] = {
     DeliveryRowStatus.MISSING: QBrush(QColor(161, 161, 161)),
     DeliveryRowStatus.ERROR: QBrush(QColor(231, 98, 104)),
     DeliveryRowStatus.DELETING: QBrush(QColor(233, 149, 33)),
+    DeliveryRowStatus.ROUTE_WAIT: QBrush(QColor(5, 129, 206)),
+    DeliveryRowStatus.CANCEL_REVIEW: QBrush(QColor(190, 99, 0)),
+    DeliveryRowStatus.WITHDRAWN: None,
+    DeliveryRowStatus.REMOVED: None,
     DeliveryRowStatus.CANCELLED: QBrush(QColor(211, 118, 0)),
     DeliveryRowStatus.PARTIAL: QBrush(QColor(211, 118, 0)),
     DeliveryRowStatus.UNSUPPORTED: QBrush(QColor(211, 118, 0)),
@@ -135,6 +148,8 @@ def checkout_minutes(row):
 
 
 def projection_details(row):
+    if row.get("cancellation") in ("REQUESTED", "CONFLICT"):
+        return STATUS_DETAILS.get(sync_row_status(row))
     if row.get("submission") == "RETRY" and row.get("cancellation") == "NONE":
         return "Há uma nova tentativa automática agendada. Aguarde."
     facts = json.loads(row.get("effect_authority") or "{}").get("facts", {})
@@ -175,9 +190,15 @@ def projection_details(row):
 
 def sync_row_status(row) -> DeliveryRowStatus:
     if row.get("cancellation") == "CONFLICT":
-        return DeliveryRowStatus.ERROR
+        return DeliveryRowStatus.CANCEL_REVIEW
     if row.get("source_review"):
         return DeliveryRowStatus.REVIEW
+    if row.get("cancellation") == "REQUESTED":
+        state = json.loads(row.get("remote_state") or "{}")
+        if (state.get("code") == "CANCELLATION_DEFERRED" or
+                "aguardando a entrega sair da rota ativa" in (row.get("last_error") or "").lower()):
+            return DeliveryRowStatus.ROUTE_WAIT
+        return DeliveryRowStatus.DELETING
     if row.get("cancellation") in (None, "NONE"):
         submission = row.get("submission")
         remote = json.loads(row.get("remote_state") or "{}")
@@ -204,9 +225,12 @@ def sync_row_status(row) -> DeliveryRowStatus:
             return DeliveryRowStatus.REVIEW
     if row.get("projection_outcome") in ("PARTIAL", "UNSUPPORTED"):
         return DeliveryRowStatus[row["projection_outcome"]]
-    if row.get("cancellation") == "REQUESTED":
-        return DeliveryRowStatus.DELETING
     if row.get("cancellation") == "ACKNOWLEDGED":
+        if (row.get("submission") == "QUEUED" and row.get("attempts") == 0
+                and not any(row.get(key) for key in ("external_id", "job_id", "request"))):
+            return DeliveryRowStatus.WITHDRAWN
+        if json.loads(row.get("remote_state") or "{}").get("deleted"):
+            return DeliveryRowStatus.REMOVED
         return DeliveryRowStatus.CANCELLED
     if row.get("projection_blocker") == "MAPPING_MISSING":
         return DeliveryRowStatus.LINK_COURIER
