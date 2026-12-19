@@ -127,15 +127,15 @@ br.FarmaxConfigTitle=Configuração do Farmax
 es.FarmaxConfigTitle=Configuración de Farmax
 
 en.FarmaxConfigDescription=Configure database connection settings.
-br.FarmaxConfigDescription=Configure as configurações de conexão com o banco de dados.
+br.FarmaxConfigDescription=Informe os dados de acesso ao Farmax.
 es.FarmaxConfigDescription=Configure los ajustes de conexión a la base de datos.
 
 en.FarmaxHostLabel=Host Address:
-br.FarmaxHostLabel=Endereço do Host:
+br.FarmaxHostLabel=Servidor:
 es.FarmaxHostLabel=Dirección del Host:
 
 en.FarmaxFileLabel=Database File (.fdb):
-br.FarmaxFileLabel=Arquivo do Banco de Dados (.fdb):
+br.FarmaxFileLabel=Arquivo do banco (.fdb):
 es.FarmaxFileLabel=Archivo de Base de Datos (.fdb):
 
 en.FarmaxUserLabel=User:
@@ -150,9 +150,35 @@ en.FarmaxSelectDBTitle=Select Firebird Database
 br.FarmaxSelectDBTitle=Selecione o Banco de Dados Firebird
 es.FarmaxSelectDBTitle=Seleccionar Base de Datos Firebird
 
-en.FarmaxErrorMissing=Please fill in all Farmax connection details.
-br.FarmaxErrorMissing=Por favor, preencha todos os detalhes de conexão do Farmax.
-es.FarmaxErrorMissing=Por favor, complete todos los detalles de conexión de Farmax.
+en.FarmaxFileFilter=Firebird database (*.fdb)|*.fdb|All files (*.*)|*.*
+br.FarmaxFileFilter=Banco de dados Firebird (*.fdb)|*.fdb|Todos os arquivos (*.*)|*.*
+es.FarmaxFileFilter=Base de datos Firebird (*.fdb)|*.fdb|Todos los archivos (*.*)|*.*
+
+en.FarmaxHostRequired=Enter the Farmax server.
+br.FarmaxHostRequired=Informe o servidor do Farmax.
+es.FarmaxHostRequired=Indique el servidor de Farmax.
+en.FarmaxFileRequired=Select the Farmax database file.
+br.FarmaxFileRequired=Selecione o arquivo do banco do Farmax.
+es.FarmaxFileRequired=Seleccione el archivo de la base de datos de Farmax.
+en.FarmaxUserRequired=Enter the Farmax database user.
+br.FarmaxUserRequired=Informe o usuário do banco do Farmax.
+es.FarmaxUserRequired=Indique el usuario de la base de datos de Farmax.
+
+en.PrepareUpdateError=Could not prepare the update. Check disk space and permissions.
+br.PrepareUpdateError=Não foi possível preparar a atualização. Confira o espaço em disco e as permissões.
+es.PrepareUpdateError=No se pudo preparar la actualización. Compruebe el espacio y los permisos.
+en.MissingConfig=Previous settings not found. Ask support to restore them before continuing.
+br.MissingConfig=A configuração anterior não foi encontrada. Peça ao suporte para restaurá-la antes de continuar.
+es.MissingConfig=No se encontró la configuración anterior. Pida a soporte que la restaure antes de continuar.
+en.ReadConfigError=Could not read the previous settings. Contact support.
+br.ReadConfigError=Não foi possível ler a configuração anterior. Acione o suporte.
+es.ReadConfigError=No se pudo leer la configuración anterior. Contacte con soporte.
+en.CreateConfigError=Could not prepare the store settings. Contact support.
+br.CreateConfigError=Não foi possível preparar a configuração da loja. Acione o suporte.
+es.CreateConfigError=No se pudo preparar la configuración de la tienda. Contacte con soporte.
+en.InteractiveSetupRequired=Open the installer to configure the store system.
+br.InteractiveSetupRequired=Abra o instalador para configurar o sistema da loja.
+es.InteractiveSetupRequired=Abra el instalador para configurar el sistema de la tienda.
 
 ; --- Common Controls ---
 en.SelectFolder=Select folder:
