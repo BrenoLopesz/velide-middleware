@@ -34,22 +34,18 @@ class ErrorScreen(QWidget):
         self.button.setCursor(QCursor(Qt.PointingHandCursor))
         self.button.clicked.connect(self.retry)
 
-        self.skip_label = QLabel(
-            '<span style="text-decoration: underline">Pular atualização</span>'
-        )
-        self.skip_label.setCursor(QCursor(Qt.PointingHandCursor))
-        self.skip_label.setTextFormat(Qt.RichText)
-        self.skip_label.setFont(fonts["light"])
-        self.skip_label.setAlignment(Qt.AlignCenter)
-        self.button.clicked.connect(self.skip)
+        self.open_installed = QPushButton("Abrir versão instalada")
+        self.open_installed.setCursor(QCursor(Qt.PointingHandCursor))
+        self.open_installed.setFont(fonts["regular"])
+        self.open_installed.clicked.connect(self.skip)
 
         self.main_layout.addStretch()
         self.main_layout.addWidget(self.main_title, alignment=Qt.AlignHCenter)
-        self.main_layout.addSpacing(96)
-        self.main_layout.addWidget(self.error_description, alignment=Qt.AlignHCenter)
-        self.main_layout.addSpacing(96)
+        self.main_layout.addSpacing(36)
+        self.main_layout.addWidget(self.error_description)
+        self.main_layout.addSpacing(36)
         self.main_layout.addWidget(self.button, alignment=Qt.AlignHCenter)
-        self.main_layout.addWidget(self.skip_label, alignment=Qt.AlignHCenter)
+        self.main_layout.addWidget(self.open_installed, alignment=Qt.AlignHCenter)
         self.main_layout.addStretch()
 
         self.setLayout(self.main_layout)

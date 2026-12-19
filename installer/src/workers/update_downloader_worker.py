@@ -138,13 +138,13 @@ class UpdateDownloaderWorker(QRunnable):
         except httpx.HTTPStatusError as exc:
             code = exc.response.status_code
             msg = f"Erro HTTP {code} ao tentar baixar o arquivo."
-            self.logger.error(f"{msg} Resposta: {exc.response.text}", exc_info=True)
+            self.logger.error(msg, exc_info=True)
             self.signals.error.emit(msg, traceback.format_exc())
 
         except (IOError, OSError):
             msg = "Erro de arquivo: Verifique as permissões ou o espaço em disco."
             self.logger.error(msg, exc_info=True)
-            self.signals.error.emit(msg, traceback.format_exc())
+            self.signals.error.emit("disk", traceback.format_exc())
 
         except Exception:
             msg = "Um erro inesperado ocorreu durante o download."
