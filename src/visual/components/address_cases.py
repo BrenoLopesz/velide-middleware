@@ -33,10 +33,11 @@ def explanation(row, native):
     detail = {
         "CONFLICT": "Confira a origem e o cancelamento com o suporte. Não reenvie.",
         "LINKED": "Entrega vinculada e confirmada no Velide.",
-        "REVIEWED": "Conferido manualmente. Isso não confirma criação, entrega ou cancelamento.",
-        "PENDING": ("Corrija no Velide Web, na loja de origem." if native else
-                    "A tentativa recusada não criou uma entrega. Confira se já foi atendida no Velide. "
-                    "Se necessário, corrija o endereço no Farmax e leia a venda novamente."),
+        "REVIEWED": "Conferido sem enviar. Nenhuma entrega foi vinculada. "
+                    "A rota de uma entrega manual não atualiza esta venda no Farmax.",
+        "PENDING": ("Confira o pedido no Velide, na loja de origem. " if native else
+                    "O envio recusado não criou uma entrega. Confira no Velide Legado antes de corrigir a venda no Farmax. ")
+                   + "Marcar como conferido não vincula uma entrega manual nem atualiza o Farmax.",
         "PROCESSING": "Correção em processamento. Aguarde a confirmação do Velide.",
         "UNCERTAIN": "Resultado sem confirmação. Confira no Velide. Não reenvie.",
     }[state]
@@ -152,7 +153,7 @@ class AddressInbox(QObject):
         selected = self.selected()
         self.list.clear()
         self.visible = [row for row in self.rows if self.resolved(row) == self.history]
-        owner = "Novo Velide" if self.native else "Legado"
+        owner = "Velide" if self.native else "Velide Legado"
         index = 0
         for i, row in enumerate(self.visible):
             if selected and selected["internal_id"] == row["internal_id"]:
@@ -211,9 +212,9 @@ class AddressInbox(QObject):
         def confirm(payload):
             prompt = QMessageBox(self.dialog)
             prompt.setTextFormat(Qt.PlainText)
-            prompt.setWindowTitle("Confirmar correção no legado")
+            prompt.setWindowTitle("Confirmar correção no Velide Legado")
             prompt.setText(f"Pedido {row['internal_id']}\nOriginal: {address(json.loads(row['original_payload']))}"
-                           f"\nNovo: {address(payload)}\n\nConfira se já existe uma entrega no Velide antes de enviar.")
+                           f"\nNovo: {address(payload)}\n\nConfira se já existe uma entrega no Velide Legado antes de enviar.")
             send = prompt.addButton("Conferi e quero enviar", QMessageBox.AcceptRole)
             cancel = prompt.addButton("Voltar", QMessageBox.RejectRole)
             prompt.setDefaultButton(cancel)

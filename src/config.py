@@ -127,7 +127,7 @@ class NativeApiConfig(BaseModel):
         parsed = urlsplit(value)
         if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
                 or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
-            raise ValueError("Informe a origem HTTPS do Velide Web.")
+            raise ValueError("Informe a origem HTTPS do Velide.")
         return value.rstrip("/")
 
     @field_validator("merchant_id", "connection_id")
