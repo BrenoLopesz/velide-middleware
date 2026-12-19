@@ -15,11 +15,12 @@ def progress(repo):
 
 
 def test_v5_migration_preserves_native_cancellation_receipt_identity():
-    # Minimal v5 relations touched by the additive v6 migration.
+    # Minimal v5 relations touched by the additive migrations.
     with sqlite3.connect(":memory:") as conn:
         conn.executescript("""
             CREATE TABLE SyncOrders(scope TEXT,internal_id TEXT,cancellation TEXT,effect_authority TEXT);
             CREATE TABLE SyncEffects(scope TEXT,state TEXT);
+            CREATE TABLE SyncFarmaxEvents(sequence INTEGER PRIMARY KEY,scope TEXT,internal_id TEXT,evidence TEXT);
             INSERT INTO SyncOrders VALUES('https://native.invalid|Farmax|merchant|source','123','REQUESTED',NULL);
             INSERT INTO SyncOrders VALUES('https://legacy.invalid|Farmax','456','REQUESTED',NULL);
             PRAGMA user_version=5;

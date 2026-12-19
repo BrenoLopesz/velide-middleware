@@ -693,14 +693,24 @@ class SyncJournal:
             if self._presale_void(conn, row, evidence, previous):
                 evidence.update(decision="CANCEL", presale_void=True,
                                 reason="Pré-venda de entrega cancelada no Farmax antes da saída.")
-            changed = encode(evidence) != encode(previous)
+            # The last observation can be a rejection. It interrupts the
+            # cancellation sequence but must never replace the accepted ledger.
+            latest = conn.execute(
+                "SELECT sequence,evidence FROM SyncFarmaxEvents WHERE scope=? AND internal_id=? "
+                "ORDER BY sequence DESC LIMIT 1", (self.scope, internal)
+            ).fetchone()
+            serialized = encode(evidence)
+            changed = not latest or latest[1] != serialized
             if changed:
-                conn.execute("INSERT INTO SyncFarmaxEvents(scope,internal_id,evidence) VALUES(?,?,?)", (self.scope, internal, encode(evidence)))
+                conn.execute("INSERT INTO SyncFarmaxEvents(scope,internal_id,evidence) VALUES(?,?,?)", (self.scope, internal, serialized))
                 # Failed observations don't erase the last complete item ledger.
                 if evidence["accepted"]:
-                    conn.execute("UPDATE SyncOrders SET farmax_progress=? WHERE scope=? AND internal_id=?", (encode(evidence), self.scope, internal))
+                    conn.execute("UPDATE SyncOrders SET farmax_progress=? WHERE scope=? AND internal_id=?", (serialized, self.scope, internal))
                     if evidence["source_context"].get("delivery_date") is not None:
                         conn.execute("UPDATE SyncOrders SET source_context=? WHERE scope=? AND internal_id=?", (encode(evidence["source_context"]), self.scope, internal))
+            elif not evidence["accepted"]:
+                conn.execute("UPDATE SyncFarmaxEvents SET repeats=repeats+1,last_seen=CURRENT_TIMESTAMP "
+                             "WHERE sequence=?", (latest[0],))
             if evidence["accepted"] and payload:
                 current = evidence["source_context"]
                 # Physical removal has no delivery date. Preserve the original
