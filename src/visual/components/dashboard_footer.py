@@ -1,4 +1,5 @@
-from PyQt5.QtWidgets import QWidget, QHBoxLayout, QPushButton
+from datetime import datetime
+from PyQt5.QtWidgets import QWidget, QHBoxLayout, QPushButton, QLabel
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QCursor
 
@@ -24,6 +25,10 @@ class DashboardFooter(QWidget):
 
         # 2. Left Component: Connection Status
         self.connection_status = ConnectionStatus()
+        self.last_read = None
+        self.freshness = QLabel("Sem leitura")
+        self.freshness.setFont(self.fonts["regular_small"])
+        self.freshness.setAlignment(Qt.AlignCenter)
         
         # 3. Right Component: Settings Link
         self.deliverymen_settings_btn = QPushButton("Configurar Entregadores")
@@ -52,7 +57,7 @@ class DashboardFooter(QWidget):
 
         # 4. Assembly
         layout.addWidget(self.connection_status)
-        layout.addStretch() # This pushes the next item to the far right
+        layout.addWidget(self.freshness, 1)
         layout.addWidget(self.deliverymen_settings_btn)
 
     # --- Public API for the Presenter ---
@@ -60,6 +65,19 @@ class DashboardFooter(QWidget):
     def update_connection_state(self, state: ConnectionState):
         """Passes the state down to the child component."""
         self.connection_status.set_status(state)
+
+    def read_success(self, _count):
+        self.last_read = datetime.now()
+        self.freshness.setStyleSheet("")
+        self.freshness.setText("Lista: " + self.last_read.strftime("%H:%M"))
+        self.freshness.setToolTip(self.last_read.strftime("Entregas atualizadas em %d/%m às %H:%M:%S."))
+
+    def read_failed(self, _reason):
+        when = self.last_read.strftime(" · %H:%M") if self.last_read else ""
+        self.freshness.setStyleSheet("color: #a34100;")
+        self.freshness.setText("Em atraso" + when)
+        self.freshness.setToolTip("Não foi possível atualizar as entregas. Mostrando os últimos dados." +
+                                  (self.last_read.strftime(" Última leitura: %d/%m às %H:%M:%S.") if self.last_read else ""))
 
     def connect_settings_action(self, callback):
         """Allows the presenter to attach a function to the settings button."""
