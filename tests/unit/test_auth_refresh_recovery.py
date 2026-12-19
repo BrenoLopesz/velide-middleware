@@ -29,6 +29,30 @@ def test_renewal_guidance_and_recovery(qtbot, monkeypatch, status, expected):
     auth.invalidate_session()
 
 
+@pytest.mark.parametrize("width", [600, 320])
+def test_expired_code_instructions_fit_after_screen_switch(qtbot, monkeypatch, width):
+    from PyQt5.QtGui import QFont
+    from PyQt5.QtWidgets import QStackedWidget, QWidget
+    from visual.screens.device_code_error_screen import ErrorScreen
+
+    monkeypatch.setattr("visual.fonts.fonts", {"regular": QFont("Arial", 12), "bold": QFont("Arial", 12, QFont.Bold)})
+    stack = QStackedWidget()
+    qtbot.addWidget(stack)
+    stack.setFixedSize(width, 600)
+    stack.addWidget(QWidget())
+    screen = ErrorScreen()
+    stack.addWidget(screen)
+    stack.show()
+    screen.set_error_title("Este código venceu")
+    screen.set_error_description("Gere outro código para entrar no Velide.")
+    stack.setCurrentWidget(screen)
+    qtbot.waitUntil(screen.isVisible)
+    for label in (screen.main_title, screen.error_description):
+        assert label.height() >= label.heightForWidth(label.width()) > 0
+        assert screen.rect().contains(label.geometry())
+    assert screen.error_description.geometry().bottom() < screen.button.y()
+
+
 def test_failed_device_login_can_request_fresh_code(qtbot):
     from PyQt5.QtCore import QStateMachine
     from types import SimpleNamespace
