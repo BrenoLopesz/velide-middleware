@@ -35,7 +35,7 @@ def explanation(row, native):
         "LINKED": "Entrega vinculada e confirmada no Velide.",
         "REVIEWED": "Conferido sem enviar. Nenhuma entrega foi vinculada. "
                     "A rota de uma entrega manual não atualiza esta venda no Farmax.",
-        "PENDING": ("Confira o pedido no Velide, na loja de origem. " if native else
+        "PENDING": ("Já criou a entrega? Em “Corrigir no Velide”, procure “Vincular a uma entrega existente”. " if native else
                     "O envio recusado não criou uma entrega. Confira no Velide Legado antes de corrigir a venda no Farmax. ")
                    + "Marcar como conferido não vincula uma entrega manual nem atualiza o Farmax.",
         "PROCESSING": "Correção em processamento. Aguarde a confirmação do Velide.",
