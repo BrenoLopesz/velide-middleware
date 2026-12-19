@@ -14,17 +14,8 @@ que o endereço foi recusado. Cancelamentos conflitantes precisam de conferênci
   envio recusado e uma cópia separada da correção. Se a resposta se perder, somente essa cópia é
   repetida, com a chave original. Edições posteriores não criam outra entrega.
 * **Velide:** **Corrigir no Velide** abre o pedido na loja de origem. Entre na mesma loja com
-  permissão para criar entregas. Se a entrega já foi criada manualmente, não crie outra.
-  Antes de iniciar a rota, use **Vincular a uma entrega existente** quando disponível.
-  Confira a conexão, o número da venda, o horário e o endereço. Escolha a entrega e clique em
-  **Confirmar vínculo**. Se a opção ou a entrega não aparecer, confira a loja e as permissões
-  com o responsável. Se já marcou como conferido, use **Histórico → Reabrir pendência**.
-
-O vínculo exige permissão para consultar, criar e editar entregas. Ele só está disponível para
-entregas manuais elegíveis, sem vínculo, sem bloqueio e que ainda não saíram para entrega.
-O Velide confirma o vínculo para a integração mesmo após reiniciar. Com a venda ativa e o
-entregador configurado, a saída e o retorno seguem as mesmas regras de atualização do Farmax
-que os demais pedidos. Cancelar a venda no Farmax também pode cancelar a entrega vinculada.
+  permissão para criar entregas. A integração confere o resultado automaticamente, mesmo após
+  reiniciar. Só um vínculo confirmado no Velide encerra a pendência como entrega localizada.
 
 Cada conexão tem seu próprio histórico. Trocar a entrada de novos pedidos não transfere pendências.
 O destino padrão é `https://novo.velide.com.br`; outras instalações podem configurar a origem HTTPS
