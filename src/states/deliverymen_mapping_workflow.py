@@ -45,6 +45,8 @@ class DeliverymenMappingWorkflow(QState):
         self.final_state = QFinalState(self)
 
         self.setInitialState(self.check_mapping_state)
+        for loading in (self.gathering_deliverymen_state, self.retrieving_mappings_state):
+            loading.addTransition(self.services.deliverymen_retriever.cancel_mappings, self.final_state)
 
         # --- Transitions ---
 

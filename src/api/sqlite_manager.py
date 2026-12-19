@@ -272,9 +272,7 @@ class SQLiteManager:
         """
         conn = self._get_conn()
         if not mappings:
-            self.logger.warning(
-                "Nenhuma mapeamento fornecido para os entregadores."
-            )
+            self.logger.info("Nenhum entregador selecionado.")
             return 0
 
         try:
