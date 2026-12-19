@@ -83,7 +83,8 @@ def migrate(conn):
 
 
 def classify(row):
-    if row["source_review"] or row["cancellation"] == "CONFLICT" or row["authority_conflict_revision"]:
+    if (row["source_review"] or row["cancellation"] == "CONFLICT" or row["authority_conflict_revision"]
+            or (row["mapped_delivery"] and row["mapped_delivery"] != row["external_id"])):
         return "CONFLICT"
     if row["external_id"]:
         return "LINKED"
@@ -98,8 +99,9 @@ def classify(row):
 
 def cases(journal, conn, internal=None):
     sql = """SELECT o.*, c.version, c.reviewed, c.original_payload, c.original_job,
-        c.corrected_payload, c.corrected_request, c.reason AS address_reason
-        FROM SyncAddressCases c JOIN SyncOrders o USING(scope,internal_id) WHERE c.scope=?"""
+        c.corrected_payload, c.reason AS address_reason, m.external_delivery_id AS mapped_delivery
+        FROM SyncAddressCases c JOIN SyncOrders o USING(scope,internal_id)
+        LEFT JOIN DeliveryMapping m ON m.internal_delivery_id=c.internal_id WHERE c.scope=?"""
     if internal is not None:
         sql += " AND c.internal_id=?"
     rows = journal._rows(conn, sql + " ORDER BY c.rowid DESC", () if internal is None else (internal,))
@@ -124,7 +126,7 @@ def edited_payload(row, repository):
     from connectors.farmax.farmax_mapper import FarmaxMapper
     internal = row["internal_id"]
     if (not row["scope"].endswith("|Farmax") or len(row["scope"].split("|")) != 2
-            or row["job_id"] or rejection(row) != "INVALID_ADDRESS"):
+            or row["job_id"] or not rejection(row)):
         raise ValueError("Confira o pedido na conexão de origem.")
     deliveries = repository.fetch_deliveries_by_id((int(internal),), pending_only=True)
     if len(deliveries) != 1:
@@ -181,5 +183,6 @@ def correction_link(native, row):
     if (not native or not row["original_job"] or row["case_state"] != "PENDING"
             or row["scope"].split("|")[2:] != [native.merchant_id, native.connection_id]):
         return None
+    # The web failure list deliberately excludes replacement jobs.
     return native.correction_web_url + "/?" + urlencode({
         "merchant": native.merchant_id, "correctImport": row["original_job"]})

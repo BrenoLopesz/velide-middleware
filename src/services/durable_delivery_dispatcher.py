@@ -161,7 +161,7 @@ class DurableDeliveryDispatcher(QObject):
                 order = Order.model_validate(json.loads(row["payload"]))
                 order.ui_status_hint = sync_row_status(row)
                 from models.delivery_table_model import projection_details
-                order.sync_details = order.sync_details or projection_details(row)
+                order.sync_details = projection_details(row)
                 self.order_restored.emit(order, row["external_id"])
         self._pump()
 

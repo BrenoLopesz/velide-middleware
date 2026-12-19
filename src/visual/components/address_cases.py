@@ -40,7 +40,7 @@ def explanation(row, native):
         "PROCESSING": "Correção em processamento. Aguarde a confirmação do Velide.",
         "UNCERTAIN": "Resultado sem confirmação. Confira no Velide. Não reenvie.",
     }[state]
-    scheduled = row["submission"] in ("QUEUED", "RETRY") and row["cancellation"] == "NONE"
+    scheduled = state == "PROCESSING" and row["submission"] in ("QUEUED", "RETRY")
     parts = ["Endereço original: " + address(json.loads(row["original_payload"])),
              "Motivo da recusa: " + ADDRESS_CODES[row["address_reason"]]]
     if row["corrected_payload"]:
@@ -95,8 +95,14 @@ class AddressInbox(QObject):
         self.dispatcher.delivery_success.connect(self.schedule)
         deliveries.delivery_update.connect(self.status_changed)
         if deliveries._recovery:
-            deliveries._recovery.order_state.connect(self.schedule)
+            deliveries._recovery.order_state.connect(self.remote_changed)
         self.schedule()
+
+    def remote_changed(self, state):
+        if state.get("_address_case"):
+            self.schedule()
+        else:
+            self.status_changed(state["externalOrderId"], None)
 
     def status_changed(self, internal, _status):
         if any(row["internal_id"] == internal for row in self.rows):
@@ -107,7 +113,10 @@ class AddressInbox(QObject):
             self.timer.start(400)
 
     def refresh(self):
-        if self.busy or getattr(self.store, "_rollout_sealed", False) or self.dispatcher._rollout_paused:
+        if self.busy:
+            self.schedule()
+            return
+        if getattr(self.store, "_rollout_sealed", False) or self.dispatcher._rollout_paused:
             return
         self.busy = True
         self.review.setEnabled(False)

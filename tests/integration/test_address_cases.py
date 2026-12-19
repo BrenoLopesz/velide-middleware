@@ -14,6 +14,7 @@ from connectors.farmax.farmax_mapper import FarmaxMapper
 from repositories.deliveries_repository import DeliveryRepository
 from services.deliveries_service import DeliveriesService
 from services.sync_journal_service import SyncJournalService
+from test_firebird_dialect import firebird  # noqa: F401
 
 
 LEGACY = "https://legacy.invalid|Farmax"
@@ -106,6 +107,66 @@ def test_cancellation_or_changed_items_fence_a_preview(rejected):
     assert journal.address_history()[0]["case_state"] == "CONFLICT"
     with pytest.raises(ValueError):
         journal.review_address("123", 1, True)
+    assert not journal.claim()
+
+
+def test_firebird_correction_tracks_edited_sale_without_rewriting_the_receipt(firebird, tmp_path):  # noqa: F811
+    from connectors.farmax.cancellation import cancellation_progress
+    from connectors.farmax.farmax_repository import FarmaxRepository
+    _, engine = firebird
+    journal = SyncJournal(str(tmp_path / "real.db"), LEGACY)
+    repo = FarmaxRepository(engine, journal)
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE ENTREGAS SET STATUS='S', CD_ENTREGADOR=NULL, HORA_SAIDA=NULL"))
+    journal.accept("123", payload(repo))
+    journal.claim()
+    journal.freeze_request("123", dict(metadata=dict(integrationName="Farmax", customerName="Fixture"),
+                                       address="Rua A, 1", timestamp=1794405600000, idempotencyKey="123"))
+    journal.needs_review("123", "ADD", "rejected", 1, "INVALID_ADDRESS")
+    original = journal.get_order("123")
+    edit(engine, "Rua Nova, 10")
+    observation = cancellation_progress(repo.fetch_sales_statuses_by_id((123,)))
+    assert not journal.record_farmax_progress("123", observation)["accepted"]
+    assert not journal.claim()
+    preview = journal.reread_address("123", 1, repo)
+    journal.reread_address("123", 1, repo, preview)
+    assert journal.record_farmax_progress("123", observation)["accepted"]
+    assert journal.get_order("123")["payload"] == original["payload"]
+    assert json.loads(journal.claim()["request"])["address"] == "Rua Nova, 10"
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT COUNT(*) FROM DELIVERYLOG")).scalar() == 1
+        assert conn.execute(text("SELECT STATUS,ID_OPERADOR_CAIXA_ORIGINAL FROM ENTREGAS")).fetchone() == ("S", 90)
+
+
+@pytest.mark.parametrize("when", ["preview", "queued", "claimed"])
+def test_existing_local_link_prevents_a_second_delivery(rejected, when):
+    from api.sqlite_manager import DeliveryStatus
+    journal, repo, engine = rejected
+    edit(engine, "Rua B, 2")
+    preview = journal.reread_address("123", 1, repo)
+    if when != "preview":
+        journal.reread_address("123", 1, repo, preview)
+    if when == "claimed":
+        attempt = journal.claim()["attempts"]
+    with journal._db() as db:
+        assert db.add_delivery_mapping("already-handled", "123", DeliveryStatus.ADDED)
+    if when == "preview":
+        with pytest.raises(ValueError):
+            journal.reread_address("123", 1, repo, preview)
+    if when == "claimed":
+        assert not journal.dispatch_is_current("123", attempt, "ADD")
+    assert journal.address_history()[0]["case_state"] == "CONFLICT"
+    assert not journal.claim()
+
+
+def test_cancel_before_first_corrected_send_never_recovers_the_refusal(rejected):
+    journal, repo, engine = rejected
+    edit(engine, "Rua B, 2")
+    journal.reread_address("123", 1, repo, journal.reread_address("123", 1, repo))
+    journal.cancel("123")
+    with pytest.raises(ValueError):
+        journal.retry_work("123")
+    assert journal.address_history()[0]["case_state"] == "CONFLICT"
     assert not journal.claim()
 
 

@@ -414,10 +414,14 @@ class SyncJournal:
         with self._db() as db:
             conn = db._get_conn()
             rows = self._rows(conn, """SELECT * FROM SyncOrders WHERE scope=? AND retry_at<=?
-                AND cancellation<>'ACKNOWLEDGED' AND submission<>'TERMINAL'
+                AND cancellation IN ('NONE','REQUESTED') AND submission<>'TERMINAL'
+                AND NOT EXISTS (SELECT 1 FROM SyncAddressCases c JOIN DeliveryMapping m
+                    ON m.internal_delivery_id=c.internal_id WHERE c.scope=SyncOrders.scope
+                    AND c.internal_id=SyncOrders.internal_id AND SyncOrders.external_id IS NULL)
                 AND ((cancellation='REQUESTED' AND (external_id IS NOT NULL OR ? OR
                      (request IS NOT NULL AND payload IS NOT NULL AND submission IN ('SUBMITTING','RETRY','NEEDS_REVIEW'))))
-                     OR (submission IN ('QUEUED','SUBMITTING','RETRY') AND payload IS NOT NULL AND source_review IS NULL))
+                     OR (cancellation='NONE' AND submission IN ('QUEUED','SUBMITTING','RETRY')
+                         AND payload IS NOT NULL AND source_review IS NULL))
                 ORDER BY rowid""", (time.time(), native))
             rows = self._owned_rows(rows, executable=True)
             # The dispatcher can lose recovery readiness while queued behind
@@ -450,6 +454,10 @@ class SyncJournal:
             row = rows[0]
             if operation == "DELETE":
                 return row["cancellation"] == "REQUESTED"
+            if db._get_conn().execute("""SELECT 1 FROM SyncAddressCases c JOIN DeliveryMapping m
+                    ON m.internal_delivery_id=c.internal_id WHERE c.scope=? AND c.internal_id=?""",
+                    (self.scope, internal)).fetchone():
+                return False
             recovery = (len(self.scope.split("|")) == 2 and row["cancellation"] == "REQUESTED"
                         and row["request"] is not None)
             return row["submission"] == "SUBMITTING" and (row["cancellation"] == "NONE" or recovery) and row["source_review"] is None and row["external_id"] is None and row["job_id"] is None
@@ -483,13 +491,16 @@ class SyncJournal:
     def address_rejected(row):
         # Never replay a rejected ADD to discover an ID for cancellation.
         # A timeout, including one that exhausted its budget, is different.
-        if row["submission"] != "NEEDS_REVIEW" or row["external_id"] or row["job_id"]:
-            return False
-        try:
-            error = json.loads(row["last_error"] or "{}")
-        except ValueError:
-            return False
-        return isinstance(error, dict) and error.get("code") == "INVALID_ADDRESS"
+        return not row["job_id"] and bool(address_cases.rejection(row))
+
+    def _refused_or_unsent_correction(self, conn, row):
+        # A queued correction can have many historical attempts and a request
+        # from the refusal. No response is outstanding for that refusal.
+        return self.address_rejected(row) or (
+            row["submission"] == "QUEUED" and not row["add_attempts"]
+            and conn.execute("""SELECT 1 FROM SyncAddressCases
+                WHERE scope=? AND internal_id=? AND corrected_request IS NOT NULL""",
+                (self.scope, row["internal_id"])).fetchone() is not None)
 
     def needs_review(self, internal_id, operation, error, attempt=None, code=None):
         """Return the committed outcome, including any concurrent cancellation or source hold."""
@@ -759,7 +770,10 @@ class SyncJournal:
                 # receipt identity; no writer will run for cancellation intent.
                 if current.get("delivery_date") is not None:
                     payload["source_context"] = current
-                    conn.execute("UPDATE SyncOrders SET payload=? WHERE scope=? AND internal_id=?", (encode(payload), self.scope, internal))
+                    conn.execute("""UPDATE SyncOrders SET payload=? WHERE scope=? AND internal_id=?
+                        AND NOT EXISTS (SELECT 1 FROM SyncAddressCases c WHERE c.scope=SyncOrders.scope
+                          AND c.internal_id=SyncOrders.internal_id AND c.corrected_request IS NOT NULL)""",
+                        (encode(payload), self.scope, internal))
             request_cancel = False
             conflict_payload = None
             if evidence["accepted"] and evidence["decision"] == "CANCEL":
@@ -772,7 +786,7 @@ class SyncJournal:
                 if row["cancellation"] == "NONE" and row["cancellation_evidence"] is None:
                     unsent = (row["submission"] == "QUEUED" and row["attempts"] == 0 and not row["request"] and not row["job_id"] and not row["external_id"])
                     disposition = "ACKNOWLEDGED" if unsent else "REQUESTED"
-                    if self.address_rejected(row):
+                    if self._refused_or_unsent_correction(conn, row):
                         disposition = "CONFLICT"
                     conn.execute("""UPDATE SyncOrders SET cancellation=?,cancellation_request_id=?,cancellation_evidence=?,
                         retry_at=0,add_attempts=CASE WHEN external_id IS NULL AND request IS NOT NULL THEN 0 ELSE add_attempts END
@@ -943,7 +957,8 @@ class SyncJournal:
                 WHEN submission='QUEUED' AND attempts=0 AND request IS NULL AND job_id IS NULL AND external_id IS NULL AND ? IS NULL
                     THEN 'ACKNOWLEDGED' ELSE 'REQUESTED' END
                 WHERE scope=? AND internal_id=?""",
-                (external_id, bool(rows and not external_id and self.address_rejected(rows[0])), external_id, self.scope, internal_id))
+                (external_id, bool(rows and not external_id and self._refused_or_unsent_correction(conn, rows[0])),
+                 external_id, self.scope, internal_id))
             self._invalidate_effects(conn, internal_id)
             return self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=? AND internal_id=?", (internal_id,))[0]
 
@@ -1286,7 +1301,7 @@ class SyncJournal:
             if row["source_review"]:
                 raise ValueError("Resolve the source review explicitly before retrying synchronization")
             if row["cancellation"] == "CONFLICT":
-                if self.address_rejected(row):
+                if self._refused_or_unsent_correction(conn, row):
                     raise ValueError("O envio foi recusado por endereço inválido. Confira o cancelamento no Velide antes de continuar.")
                 conn.execute("UPDATE SyncOrders SET cancellation='REQUESTED',add_attempts=0,delete_attempts=0,retry_at=0 WHERE scope=? AND internal_id=?", (self.scope, internal_id))
                 row["retry_operation"] = "LOCAL"
