@@ -1,4 +1,5 @@
 """Qt startup/discovery/device-login bridge for the headless rollout coordinator."""
+import logging
 import queue
 import threading
 import time
@@ -33,7 +34,7 @@ class QtMiddlewareTransport(MiddlewareTransport):
         loop.exec_()
         timer.stop()
         if self.cancel_requested:
-            raise MiddlewareError("CANCELLED", "Atualização cancelada; a conexão legada continuará ativa", True)
+            raise MiddlewareError("CANCELLED", "Atualização cancelada; a conexão com o Velide Legado continuará ativa", True)
         result, error = completed.get_nowait()
         if error is not None:
             raise error
@@ -105,8 +106,10 @@ class RolloutController(QObject):
                 self.show_state(state)
             if hasattr(getattr(self.coordinator.graph, "resumed", None), "connect"):
                 self.coordinator.graph.resumed.connect(self._resumed)
-        except (ValueError, OSError) as error:
-            self.message.setText(str(error))
+        except (ValueError, OSError):
+            logging.getLogger(__name__).exception("Rollout setup failed", extra={"diagnostic_only": True})
+            self.message.setText("Não foi possível preparar a atualização da conexão. Acione o suporte.")
+            self.cancel_button.setText("Fechar")
             self.retry.setEnabled(False)
             return
         for name, profile in runtime.runtimes.items():
@@ -153,24 +156,47 @@ class RolloutController(QObject):
             self._handoff_if_committed(result)
             return result
         except Exception as error:
-            # Invalidation disk failure deliberately leaves the graph blocked;
-            # never claim resumed service or enable another final inventory.
-            self.message.setText("Não foi possível concluir a atualização: " + str(error))
-            if not self._handoff_if_committed() and self.coordinator.state["state"] in {
-                    "PAUSING", "WAITING", "READY", "APPLYING"}:
-                self.message.setText("Recuperação necessária antes de continuar: " + str(error))
+            logging.getLogger(__name__).exception("Rollout operation failed", extra={"diagnostic_only": True})
+            if not self._handoff_if_committed():
+                self._show_failure(error)
             return None
         finally:
             self.busy = False
             self.transport.cancel_requested = False
             if not self._retired:
                 state = self.coordinator.state["state"]
-                self.retry.setEnabled(state not in {"PAUSING", "WAITING", "READY", "APPLYING"} and
+                self.retry.setEnabled(state not in {"PAUSING", "WAITING", "READY", "APPLYING", "ACK_PENDING", "APPLIED"} and
                                       getattr(self.coordinator.graph, "state", "running") == "running")
                 self.login.setEnabled(state in {"AWAITING_LOGIN", "PREPARED"})
                 # PREPARED may be a receipt from a previous session, even
                 # when verification of the replacement login just failed.
                 self.finish.setEnabled(succeeded and state == "PREPARED")
+
+    def _show_failure(self, error):
+        state = self.coordinator.state["state"]
+        code = getattr(error, "code", None)
+        if state in {"APPLIED", "ACK_PENDING"}:
+            # The receipt already committed. Retrying its acknowledgment is
+            # independent of activation and must not invite a second migration.
+            self.show_state(self.coordinator.state)
+            return
+        if self.coordinator._paused or state in {"PAUSING", "WAITING", "READY", "APPLYING"}:
+            message = "A sincronização continua pausada. Acione o suporte antes de continuar."
+        elif code == "ERP_EFFECTS_PENDING":
+            message = "Há alterações sem confirmação no sistema da loja. Aguarde antes de tentar de novo."
+        elif state == "INVALIDATED" and code in {"ATTEMPT_EXPIRED", "TIMEOUT"}:
+            message = "Tempo esgotado. A nova conexão não foi ativada."
+        elif code in {"OFFLINE", "TIMEOUT"}:
+            message = "Não foi possível verificar a atualização. Confira a conexão e tente novamente."
+        elif code in {"LOGIN_REQUIRED", "LOGIN_BUSY", "NOT_PREPARED", "TOKEN_BINDING", "FORBIDDEN", "UNAUTHORIZED"}:
+            message = "Confira a conta autorizada para esta loja e entre novamente no Velide."
+        elif state in {"AWAITING_LOGIN", "PREPARED"} and code != "TARGET_CHANGED":
+            message = "Não foi possível confirmar o acesso. Confira a conta e entre novamente no Velide."
+        elif code == "TARGET_CHANGED":
+            message = "A configuração mudou. Clique em “Verificar novamente” antes de entrar."
+        else:
+            message = "Não foi possível atualizar a conexão. Acione o suporte se o problema persistir."
+        self.message.setText(message)
 
     def discover(self):
         if self._retired:
@@ -217,33 +243,39 @@ class RolloutController(QObject):
     def _resumed(self):
         if self._retired:
             return
-        self.message.setText("A sincronização legada foi retomada. Verifique novamente para iniciar outra tentativa.")
+        self.message.setText("A sincronização com o Velide Legado foi retomada. Verifique novamente para iniciar outra tentativa.")
         self.retry.setEnabled(True)
 
     def show_state(self, state):
         labels = {
-            "DISABLED": "A conexão legada está ativa. A atualização ainda não foi habilitada. "
+            "DISABLED": "A conexão com o Velide Legado está ativa. A atualização ainda não foi habilitada. "
                         "O login ficará disponível após a liberação pelo servidor.",
-            "AWAITING_LOGIN": "Entre no Velide para preparar a atualização. A conexão legada continua funcionando.",
+            "AWAITING_LOGIN": "Entre no Velide para preparar a atualização. O Velide Legado continua funcionando.",
             "PREPARED": "Conexão com o Velide autorizada. Clique em “Concluir atualização” para sincronizar o inventário final.",
             "PAUSING": "Preparando a atualização e aguardando as operações em andamento…",
-            "WAITING": "Inventário final enviado. Aguardando preparação no servidor (prazo limitado)…",
+            "WAITING": ("Dados enviados. Aguardando a conferência final…" if state.get("inventory_received")
+                        else "Enviando os dados para a conferência final. Aguarde…"),
             "READY": "Pacote validado pelo servidor. Preparando aplicação…",
             "APPLYING": "Ativando a conexão com o Velide…",
             "ACK_PENDING": "Conexão com o Velide ativa. A confirmação será reenviada automaticamente.",
             "APPLIED": "Conexão com o Velide ativa.",
-            "INVALIDATED": "Tentativa encerrada. A conexão legada pode continuar; verifique novamente para uma nova tentativa.",
+            "INVALIDATED": "Tentativa encerrada. Continue usando o Velide Legado ou verifique novamente para tentar outra vez.",
         }
         if state.get("future_only"):
             labels.update(
-                AWAITING_LOGIN="Teste somente com novos pedidos. Os pedidos existentes continuam no legado. Entre no Velide.",
-                PREPARED="Ao concluir, a conexão será adicionada sem transferir pedidos. O legado continuará selecionado. "
+                AWAITING_LOGIN="Teste somente com novos pedidos. Os pedidos existentes continuam no Velide Legado. Entre no Velide.",
+                PREPARED="Ao concluir, a conexão será adicionada sem transferir pedidos. O Velide Legado continuará selecionado. "
                          "Configure os entregadores antes de escolher “Novos pedidos: Velide” no menu.",
                 ACK_PENDING="Conexão adicionada sem transferir pedidos. A confirmação será reenviada automaticamente.",
                 APPLIED="Conexão adicionada. Use “Abrir conexão: Velide” para configurar os entregadores "
                         "e “Novos pedidos” para escolher a conexão. Os pedidos anteriores mantêm sua conexão.",
             )
-        self.message.setText(labels.get(state["state"], state["state"]))
+        committed = state["state"] in {"ACK_PENDING", "APPLIED"}
+        self.cancel_button.setText("Fechar" if committed else "Cancelar atualização")
+        self.retry.setVisible(not committed)
+        self.finish.setVisible(not committed)
+        self.login.setVisible(not committed)
+        self.message.setText(labels.get(state["state"], "Verificando a atualização da conexão…"))
 
     def start_login(self):
         if self._retired or self.busy or not self.coordinator or not self.login.isEnabled():
@@ -327,15 +359,19 @@ class RolloutController(QObject):
         self.schedule()
 
     def cancel(self):
-        if self._retired or not self.coordinator:
+        if self._retired:
+            return
+        if not self.coordinator or self.coordinator.state["state"] in {"ACK_PENDING", "APPLIED"}:
+            self.dialog.hide()
             return
         if self.busy:
             self.transport.cancel_requested = True
             try:
                 self.coordinator.request_cancel()
-                self.message.setText("Tentativa cancelada. Aguardando as operações já iniciadas para retomar o legado…")
+                self.message.setText("Tentativa cancelada. Aguardando as operações já iniciadas para retomar o Velide Legado…")
             except (ValueError, OSError) as error:
-                self.message.setText("Recuperação necessária: " + str(error))
+                logging.getLogger(__name__).exception("Rollout cancellation failed", extra={"diagnostic_only": True})
+                self._show_failure(error)
             return
         if self.native_auth:
             self.native_auth.invalidate_session()

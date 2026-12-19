@@ -57,9 +57,9 @@ def test_restarted_pilot_requires_login_before_finish_and_explains_intake(rollou
     assert controller.login.isEnabled() and not controller.finish.isEnabled()
     assert controller.login.text() == "Entrar no Velide"
     assert controller.action.text() == "Configuração / atualização do Velide"
-    assert "pedidos existentes continuam no legado" in controller.message.text()
+    assert "pedidos existentes continuam no Velide Legado" in controller.message.text()
     controller._perform(lambda: controller.coordinator.prepare(bundle))
-    assert "legado continuará selecionado" in controller.message.text()
+    assert "Velide Legado continuará selecionado" in controller.message.text()
     assert "Novos pedidos: Velide" in controller.message.text()
     assert controller.finish.isEnabled()
 
@@ -129,7 +129,7 @@ def test_pilot_device_login_can_retry_without_rediscovery_or_stale_grant(
     controller.login.click()
     qtbot.waitUntil(controller.finish.isEnabled)
     assert server.calls[calls:] == [("verify", bundle["access_token"])]
-    assert "legado continuará selecionado" in controller.message.text()
+    assert "Velide Legado continuará selecionado" in controller.message.text()
     assert legacy._bundle_access_token == "legacy-access" and not graph.paused
 
 
@@ -188,6 +188,12 @@ def test_active_native_ack_failures_retry_without_rebuilding(rollout, controller
             assert controller.coordinator.state["state"] == "ACK_PENDING"
             assert middleware_rollout.read_state(coordinator.config_path)["state"] == "ACK_PENDING"
             assert controller.timer.isActive() and controller.timer.interval() == 30000
+            assert "ativa" in controller.message.text() and "reenviada automaticamente" in controller.message.text()
+            assert controller.retry.isHidden() and controller.finish.isHidden()
+            assert controller.cancel_button.text() == "Fechar"
+            controller.dialog.show()
+            controller.cancel_button.click()
+            assert controller.dialog.isHidden() and controller.timer.isActive()
 
     server.fail_ack = False
     controller.tick()

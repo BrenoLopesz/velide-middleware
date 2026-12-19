@@ -29,6 +29,10 @@ from utils.source_identity import (
 )
 
 
+PACKAGE_WARNING = ("Peça ao suporte para conferir a atualização. "
+                   "A configuração atual continua ativa e os dados foram preservados.")
+
+
 @dataclass
 class UpgradeResult:
     settings: object
@@ -43,6 +47,14 @@ class UpgradeResult:
     instructions: list = field(default_factory=list)
     token_path: str = None
     ownership_path: str = None
+
+    def report_instructions(self, logger):
+        for message in self.instructions:
+            if message == PACKAGE_WARNING:
+                logger.warning("Migration package rejected: %s", self.package_error,
+                               extra={"user_message": message})
+            else:
+                logger.info(message)
 
 
 def _connect(path, readonly=False):
@@ -439,7 +451,7 @@ def _publish_profiles(config_path, raw, document, package, result, identity, sta
     result.token_path = new_settings.token_path
     result.instructions.append(
         "A conexão foi preparada. Entre no Velide para iniciar a sincronização; "
-        "a sessão da conexão legada foi preservada.")
+        "a sessão do Velide Legado foi preservada.")
 
 
 def _cds_observation_options(result):
@@ -508,13 +520,9 @@ def upgrade_installation(config_path, bundle_dir=None, package_path=None, before
                 package = json.loads(package_path.read_text(encoding="utf-8-sig"))
                 _native_cutover(config_path, raw, document, database, package, result, before_commit)
             except Exception as exc:
-                # Keep the technical cause for CLI/support diagnostics; main
-                # logs instructions at INFO and QLogHandler shows them verbatim.
+                # Keep the technical cause separate from the dashboard notice.
                 result.package_error = str(exc)
-                result.instructions.append(
-                    "Não foi possível concluir a migração para o Velide. "
-                    "A configuração atual continua ativa e os dados foram preservados. "
-                    "Solicite ao suporte a revisão do pacote de atualização.")
+                result.instructions.append(PACKAGE_WARNING)
         conn = _connect(result.database_path, readonly=True)
         try:
             result.unresolved_cds = conn.execute("SELECT count(*) FROM UpgradeCdsFiles WHERE resolution IS NULL").fetchone()[0]

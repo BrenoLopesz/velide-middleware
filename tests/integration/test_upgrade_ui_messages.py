@@ -8,16 +8,16 @@ from test_automatic_upgrade import installed, package_for, receipt, supply
 from utils.log_handler import QLogHandler
 
 
-def dashboard_messages(instructions):
+def dashboard_messages(result):
     model = LogTableModel()
     handler = QLogHandler()
     handler.new_log.connect(model.add_log_entry)
     logger = logging.Logger("test.upgrade.dashboard", level=logging.INFO)
     logger.addHandler(handler)
     try:
-        # Match main's existing INFO loop, without a special renderer/extra flag.
-        for instruction in instructions:
-            logger.info(instruction)
+        result.report_instructions(logger)
+        if result.package_error:
+            assert model.data(model.index(0, 1)) == "Aviso"
         return [model.data(model.index(row, 2)) for row in range(model.rowCount())]
     finally:
         logger.removeHandler(handler)
@@ -34,9 +34,9 @@ def test_deferred_upgrade_info_reaches_real_qloghandler_in_portuguese_and_keeps_
     result = upgrade_installation(config, tmp_path)
     assert result.package_error == "Migration package does not match this installation/configuration"
     assert config.read_bytes() == original and result.settings.api.native is None
-    messages = dashboard_messages(result.instructions)
+    messages = dashboard_messages(result)
     assert messages == result.instructions and len(messages) == 1
-    assert "Não foi possível concluir a migração" in messages[0]
+    assert messages[0].startswith("Peça ao suporte para conferir a atualização.")
     assert "configuração atual continua ativa" in messages[0]
     assert "dados foram preservados" in messages[0] and "suporte" in messages[0]
     assert result.package_error not in messages[0] and "Native cutover" not in messages[0]
@@ -48,7 +48,7 @@ def test_cds_history_info_reaches_real_qloghandler_as_confirmation_not_processin
     for index in range(count):
         receipt(folder, "ent{}.json".format(index))
     result = upgrade_installation(config, tmp_path)
-    messages = dashboard_messages(result.instructions)
+    messages = dashboard_messages(result)
     assert result.unresolved_cds == count and len(messages) == 1
     assert messages == result.instructions
     assert "Histórico do CDS: {} arquivo".format(count) in messages[0]
