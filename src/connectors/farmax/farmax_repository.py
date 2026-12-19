@@ -12,8 +12,8 @@ import pytz
 from pydantic import ValidationError
 from sqlalchemy import text
 
-from connectors.farmax.identity import normalize_farmax_id
 from connectors.farmax.intake_window import intake_timestamp
+from connectors.farmax.identity import normalize_farmax_id
 from connectors.farmax.errors import FarmaxDeliveryMissing, FarmaxEvidenceError, FarmaxWaitingError, FarmaxMappingMissing
 from connectors.farmax.sale_status import ACTIVE, PRESALE_TYPES, item_status
 from models.farmax_models import DeliveryLog, FarmaxDelivery, FarmaxDeliveryman, FarmaxSale

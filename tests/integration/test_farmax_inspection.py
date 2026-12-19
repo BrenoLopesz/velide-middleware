@@ -134,3 +134,14 @@ def test_window_uses_the_earlier_day_and_requires_an_unambiguous_clock():
     for headers in ([], [delivery, delivery], [dict(delivery, filial=2)]):
         assert _current_timestamp(dict(snapshot, entregas_ate_duas=headers)) is None
     assert _current_timestamp(dict(snapshot, itens=[item, dict(item, hora=time(12))])) is None
+
+
+def test_existing_mapping_takes_precedence_over_current_dates(tmp_path):
+    config, database, _, _ = installed(tmp_path, mappings=True)
+    settings = upgrade_installation(config, tmp_path).settings
+    _, profiles = prepare_profile_state(settings, tmp_path)
+    profile = profiles["legacy"]
+    with sqlite3.connect(str(database)) as db:
+        db.execute("UPDATE UpgradeInstallation SET adopted_at='2026-11-11 14:10:00'")
+    report = _journal(profile, "123", configured_source_identity(profile), datetime(2026, 11, 11, 11), None)
+    assert report["mapeado"] and "vínculo" in report["janela_entrada"]["orientacao"]
