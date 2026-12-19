@@ -144,13 +144,33 @@ def test_unknown_errors_and_third_party_warnings_remain_visible(configured_logs)
     third_party.info("Routine request detail")
     third_party.warning("Unexpected proxy response ZX-91")
     log_sync_error(logger, "Unknown remote condition ZX-92", "Pedido 123")
-    logger.error("Falha no cadastro do entregador. Confira os dados.")
+    logger.error("Falha no cadastro do entregador. Confira os dados.", extra={
+        "user_message": "Falha no cadastro do entregador. Confira os dados."})
     assert receiver.model.rowCount() == 3
-    assert "ZX-91" in messages(receiver)[0]
-    assert "ZX-92" in messages(receiver)[1]
+    assert "ZX-91" not in messages(receiver)[0]
+    assert "ZX-92" not in messages(receiver)[1]
+    assert "Pedido 123" in messages(receiver)[1]
+    assert "ZX-91" in (folder / "app.log").read_text(encoding="utf-8")
     assert "consulte o suporte" in messages(receiver)[1]
     assert "Falha no cadastro" in messages(receiver)[2]
     assert "Unknown remote condition ZX-92" in (folder / "error.log").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("cause", [
+    "Não foi possível: get_orders() https://internal.invalid/private",
+    "Falha: UnknownThing(private)", "Erro X: private",
+    "Traceback (most recent call last)\nThingError: private",
+    {"code": "INVALID_ADDRESS", "message": "private"},
+    {"code": "UNKNOWN", "message": "private"},
+])
+def test_untrusted_diagnostics_never_become_operator_text(configured_logs, cause):
+    logger, _, receiver, folder = configured_logs
+    log_sync_error(logger, cause, "4310")
+    logger.warning("Falha ao atualizar: %s", cause)
+    assert "4310" in messages(receiver)[0]
+    assert "private" not in "".join(messages(receiver))
+    assert "private" in (folder / "error.log").read_text(encoding="utf-8")
+    assert "Velide" not in humanize_error("local timeout")
 
 
 def test_setup_replaces_owned_handlers_without_duplicate_dashboard_rows(configured_logs):
