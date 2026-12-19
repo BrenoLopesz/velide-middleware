@@ -3,6 +3,7 @@ import json
 import os
 from typing import Optional
 from utils.source_identity import cds_file_identity
+from utils.cds_messages import describe_hold, reference
 from utils.log_messages import humanize_error
 from PyQt5.QtCore import QThreadPool
 from pydantic import ValidationError
@@ -106,8 +107,8 @@ class CdsStrategy(IConnectableStrategy):
             else:
                 previous = self._local_orders.get(normalized_order.internal_id)
                 if previous is not None and previous != payload:
-                    message = "Os dados deste pedido CDS foram alterados após a leitura. Confira o pedido antes de reenviar."
-                    self.logger.error(message)
+                    message = f"Não reenvie. {reference(delivery_data['_source_file'])}: dados alterados. Confira no Velide."
+                    self.logger.error(message, extra={"user_message": message})
                     self.synchronization_failed.emit(normalized_order.internal_id, message)
                     return
                 if previous is None:
@@ -122,12 +123,14 @@ class CdsStrategy(IConnectableStrategy):
                 self._invalid_files[filename] = signature
                 self.logger.exception(
                     "O arquivo CDS %s contém dados incompletos ou inválidos. "
-                    "Confira os dados do pedido no CDS; a leitura será tentada novamente.", filename)
+                    "Confira os dados do pedido no CDS; a leitura será tentada novamente.", filename,
+                    extra={"user_message": f"{reference(filename)}: confira os dados. A leitura será repetida."})
             return
         except Exception:
             self.logger.exception(
                 "Não foi possível preparar o pedido CDS. A leitura será tentada novamente. "
-                "Se o problema continuar, consulte o suporte com os registros de diagnóstico."
+                "Se o problema continuar, consulte o suporte com os registros de diagnóstico.",
+                extra={"user_message": "CDS: falha ao preparar o pedido. A leitura será repetida."}
             )
             return
 
@@ -145,7 +148,8 @@ class CdsStrategy(IConnectableStrategy):
         if row["submission"] != "TERMINAL" and row["cancellation"] != "ACKNOWLEDGED":
             if order.internal_id not in self._announced:
                 self._announced.add(order.internal_id)
-                self.logger.info("Pedido CDS de %s recebido e salvo para sincronização.", order.customer_name)
+                self.logger.info("Pedido CDS %s salvo.", order.internal_id, extra={
+                    "user_message": f"{reference(getattr(order, '_cds_source_file', None), order.created_at)}: recebido para envio."})
             self.order_normalized.emit(order)
 
     def _accept_failed(self, order, error, observation=None, origin=None):
@@ -168,6 +172,7 @@ class CdsStrategy(IConnectableStrategy):
         # Display the saved receipt, not an edited/reprinted replacement of it.
         order = Order.model_validate(json.loads(row["payload"])) if row.get("payload") else observed_order
         order.ui_status_hint = sync_row_status(row)
+        notice = describe_hold(order, row, getattr(observed_order, "_cds_source_file", None))
         self.order_restored.emit(order, row.get("external_id"))
         review = row.get("source_review") or {}
         if isinstance(review, str):
@@ -175,7 +180,7 @@ class CdsStrategy(IConnectableStrategy):
         error = row.get("last_error") or review.get("message") or review.get("kind") or "Source review is required"
         if self._reported_holds.get(order.internal_id) != error:
             self._reported_holds[order.internal_id] = error
-            self.synchronization_failed.emit(order.internal_id, humanize_error(error))
+            self.synchronization_failed.emit(order.internal_id, notice)
 
     def _transform(self, cds_order: CdsOrder, source_file: str) -> Order:
         """Transforms a source-specific CdsOrder into the common Order model."""
@@ -201,5 +206,6 @@ class CdsStrategy(IConnectableStrategy):
         if len(splitted_address) != 6:
             self.logger.warning(
                 "O endereço do pedido CDS de %s está fora do formato esperado. "
-                "Confira o endereço e o bairro no Velide.", cds_order.nome_cliente)
+                "Confira o endereço e o bairro no Velide.", source_file,
+                extra={"user_message": f"{reference(source_file)}: confira o endereço e o bairro no Velide."})
         return order

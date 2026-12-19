@@ -258,9 +258,8 @@ class CdsLogsListenerWorker(QRunnable):
             except (OSError, ValueError) as error:
                 if attempt == 4 and self._reported_errors.get(path) != str(error):
                     self._reported_errors[path] = str(error)
-                    message = ("Não foi possível ler o pedido CDS no arquivo {}. "
-                               "Verifique se o CDS terminou de gravá-lo e se a pasta permite leitura. "
-                               "A leitura será tentada novamente.").format(os.path.basename(path))
+                    from utils.cds_messages import reference
+                    message = f"{reference(path)}: nova leitura agendada. Confira o arquivo se persistir."
                     self.logger.exception("CDS %s: %s", path, error, extra={"user_message": message})
                     self.signals.error.emit(message)
                 # The periodic scan tries again; source files are never deleted.
@@ -273,7 +272,8 @@ class CdsLogsListenerWorker(QRunnable):
             self.logger.info(
                 "Monitoramento CDS preparado: %s arquivo(s) já estavam na pasta antes do início. "
                 "Como na versão anterior, eles não serão importados automaticamente. "
-                "Se houver pedidos pendentes entre eles, solicite a conferência ao suporte.", len(self._baseline))
+                "Se houver pedidos pendentes entre eles, solicite a conferência ao suporte.", len(self._baseline),
+                extra={"user_message": f"CDS: arquivos anteriores fora da importação automática: {len(self._baseline)}. Confira com o suporte."})
 
     def run(self):
         try:
@@ -285,7 +285,8 @@ class CdsLogsListenerWorker(QRunnable):
             self._observer = Observer()
             self._observer.schedule(_NewFileHandler(self.enqueue, self.forget), self.folder_path, recursive=False)
             self._observer.start()
-            self.logger.info("Monitoramento CDS iniciado. Aguardando novos pedidos na pasta: %s", self.folder_path)
+            self.logger.info("Monitoramento CDS iniciado. Aguardando novos pedidos na pasta: %s", self.folder_path,
+                             extra={"user_message": "CDS: aguardando novos pedidos."})
             scan_at, entries = 0, None
             while not self._stop.is_set():
                 if entries is None and time.monotonic() >= scan_at:
@@ -312,7 +313,8 @@ class CdsLogsListenerWorker(QRunnable):
             message = ("O monitoramento CDS foi interrompido. Verifique se a pasta CDS está disponível "
                        "e se a integração tem permissão para acessar seus arquivos locais. Depois, conecte novamente. "
                        "Se o problema continuar, consulte o suporte com os registros de diagnóstico.")
-            self.logger.exception("CDS watcher stopped: %s", error, extra={"user_message": message})
+            self.logger.exception("CDS watcher stopped: %s", error, extra={
+                "user_message": "CDS parado. Confira a pasta e as permissões. Depois, conecte novamente."})
             self.signals.error.emit(message)
         finally:
             if 'entries' in locals() and entries is not None:
