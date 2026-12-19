@@ -304,7 +304,8 @@ class NativeReconciliationService(QObject):
         if not self._batches:
             self._finish_pass()
             self._audit_ok = True
-            if self.change_feed is None and self._read_count or self._feed_current and self._recovery_announced:
+            if ((self.change_feed is None and self._read_count)
+                    or (self._feed_current and self._recovery_announced)):
                 self.sync_finished.emit(self._read_count)
             return
         worker = NativeApiWorker(self.gateway, "order_states", self._batches.pop(0))
