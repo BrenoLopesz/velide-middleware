@@ -219,14 +219,17 @@ class FarmaxStatusTracker(QObject):
         if self._last_logged_progress.get(internal_id) == summary:
             return
         self._last_logged_progress[internal_id] = summary
+        from utils.log_messages import cancellation_summary
         if progress["decision"] == CancellationDecision.CANCEL:
             self._logger.info("Pedido %s: %s (%s/%s itens cancelados).",
-                              internal_id, progress["reason"], progress["cancelled_items"], progress["total_items"])
+                              internal_id, progress["reason"], progress["cancelled_items"], progress["total_items"],
+                              extra=cancellation_summary(internal_id, progress))
         elif progress["decision"] != CancellationDecision.ACTIVE:
             self._logger.warning("Pedido %s: %s Aguardando nova consulta.", internal_id, progress["reason"])
         elif progress["cancelled_items"]:
             self._logger.info("Pedido %s: %s/%s itens cancelados (%.1f%%); entrega permanece ativa.",
-                              internal_id, progress["cancelled_items"], progress["total_items"], progress["percentage"])
+                              internal_id, progress["cancelled_items"], progress["total_items"], progress["percentage"],
+                              extra=cancellation_summary(internal_id, progress))
 
     def _status_error_extra(self):
         """Show one alert per poll, retaining diagnostics for every failed batch."""
