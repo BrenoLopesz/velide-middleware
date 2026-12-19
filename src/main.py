@@ -383,8 +383,7 @@ def main():
     from local_upgrade import upgrade_installation
     upgrade = upgrade_installation(config_path, BUNDLE_DIR)
     install_effective_settings(config, upgrade.settings)
-    for message in upgrade.instructions:
-        logging.getLogger(__name__).info(message)
+    upgrade.report_instructions(logging.getLogger(__name__))
 
     # Each profile owns its auth, services and ERP obligations. The selector
     # changes new intake only; the other profile remains available for recovery.

@@ -254,7 +254,7 @@ class RolloutCoordinator:
             if inventory["binding"]["installation_id"] != self.state["installation_id"]:
                 raise MiddlewareError("INSTALLATION_CHANGED", "Installed source changed during preparation")
             inventory_json = json.dumps(inventory, ensure_ascii=False, separators=(",", ":"))
-            self._save("WAITING", inventory_sha256=sha256_text(inventory_json),
+            self._save("WAITING", inventory_received=False, inventory_sha256=sha256_text(inventory_json),
                        inventory_binding=inventory["binding"], inventory_state_sha256=inventory["state_sha256"])
             self._check_deadline()
             # Server window is bounded by REMAINING local pause, never extended.
@@ -281,7 +281,7 @@ class RolloutCoordinator:
                 raise ValueError()
         except (ValueError, KeyError, TypeError):
             raise MiddlewareError("ATTEMPT_EXPIRED", "Server inventory attempt expired", True)
-        self._save(status["state"], package_sha256=status.get("package_sha256"),
+        self._save(status["state"], inventory_received=True, package_sha256=status.get("package_sha256"),
                    retry_after_seconds=max(1, min(10, status.get("retry_after_seconds", 2))))
         return status
 

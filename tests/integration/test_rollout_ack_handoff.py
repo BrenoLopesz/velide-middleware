@@ -188,6 +188,12 @@ def test_active_native_ack_failures_retry_without_rebuilding(rollout, controller
             assert controller.coordinator.state["state"] == "ACK_PENDING"
             assert middleware_rollout.read_state(coordinator.config_path)["state"] == "ACK_PENDING"
             assert controller.timer.isActive() and controller.timer.interval() == 30000
+            assert "ativa" in controller.message.text() and "reenviada automaticamente" in controller.message.text()
+            assert controller.retry.isHidden() and controller.finish.isHidden()
+            assert controller.cancel_button.text() == "Fechar"
+            controller.dialog.show()
+            controller.cancel_button.click()
+            assert controller.dialog.isHidden() and controller.timer.isActive()
 
     server.fail_ack = False
     controller.tick()
