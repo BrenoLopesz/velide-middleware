@@ -3,7 +3,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 def migrate_sync_schema(conn, path):
@@ -114,6 +114,9 @@ def migrate_sync_schema(conn, path):
             conn.execute("ALTER TABLE SyncFarmaxEvents ADD COLUMN repeats INTEGER NOT NULL DEFAULT 0")
             conn.execute("ALTER TABLE SyncFarmaxEvents ADD COLUMN last_seen TEXT")
             conn.execute("CREATE INDEX sync_farmax_latest ON SyncFarmaxEvents(scope,internal_id,sequence)")
+        if version < 8:
+            conn.execute("ALTER TABLE SyncOrders ADD COLUMN projection_blocker TEXT")
+            conn.execute("ALTER TABLE SyncOrders ADD COLUMN projection_since REAL")
         conn.execute("PRAGMA user_version={}".format(SCHEMA_VERSION))
         conn.commit()
     except Exception:

@@ -339,7 +339,7 @@ class SyncJournal:
                 conn.execute("UPDATE SyncDirtyOrders SET invalidation=?,retry_at=0 WHERE scope=?",
                              (invalidation, self.scope))
                 conn.execute("""UPDATE SyncOrders SET effect_generation=effect_generation+1,effect_authority=NULL,
-                    projection_outcome='PENDING',projection_reason=NULL WHERE scope=?""",
+                    projection_outcome='PENDING',projection_reason=NULL,projection_blocker=NULL,projection_since=NULL WHERE scope=?""",
                              (self.scope,))
                 conn.execute("UPDATE SyncEffects SET state='SUPERSEDED' WHERE scope=? AND state='PENDING'", (self.scope,))
                 return True
@@ -633,7 +633,8 @@ class SyncJournal:
 
     def _invalidate_effects(self, conn, internal):
         conn.execute("""UPDATE SyncOrders SET effect_generation=effect_generation+1,effect_authority=NULL,
-            projection_outcome='PENDING',projection_reason=NULL WHERE scope=? AND internal_id=?""", (self.scope, internal))
+            projection_outcome='PENDING',projection_reason=NULL,projection_blocker=NULL,projection_since=NULL
+            WHERE scope=? AND internal_id=?""", (self.scope, internal))
         conn.execute("UPDATE SyncEffects SET state='SUPERSEDED' WHERE scope=? AND internal_id=? AND state='PENDING'", (self.scope, internal))
 
     def source_review(self, internal, evidence):
@@ -834,11 +835,29 @@ class SyncJournal:
                 VALUES(?,?,'projection',?,?,?,?) ON CONFLICT(scope,internal_id,effect_key) DO UPDATE SET
                 operation=excluded.operation,payload=excluded.payload,generation=excluded.generation,
                 application_id=excluded.application_id,state='PENDING',retry_at=0,last_error=NULL,
-                observation=NULL,observed_at=NULL""",
+                observation=NULL,observed_at=NULL,attempts=0""",
                 (self.scope, internal, operation, encode(effect), generation, application))
-            conn.execute("UPDATE SyncOrders SET projection_outcome='PENDING',projection_reason=NULL WHERE scope=? AND internal_id=?",
-                         (self.scope, internal))
+            self._begin_projection(conn, internal, operation, mapping)
         return None
+
+    def _begin_projection(self, conn, internal, operation, mapping):
+        blocker = "MAPPING_MISSING" if operation != "WAITING" and not mapping else None
+        conn.execute("""UPDATE SyncOrders SET projection_outcome='PENDING',projection_reason=NULL,
+            projection_blocker=?,projection_since=? WHERE scope=? AND internal_id=?""",
+            (blocker, time.time() if blocker else None, self.scope, internal))
+
+    def wake_mapped_effects(self):
+        """Only a committed link in this database can wake its pending writes."""
+        with self._db() as db:
+            conn = db._get_conn()
+            rows = self._rows(conn, """SELECT E.* FROM SyncEffects E JOIN SyncOrders O
+                ON E.scope=O.scope AND E.internal_id=O.internal_id AND E.generation=O.effect_generation
+                WHERE E.scope=? AND E.state='PENDING' AND O.projection_blocker='MAPPING_MISSING'
+                AND O.cancellation='NONE' AND O.source_review IS NULL""")
+            for row in self._owned_rows(rows, executable=True):
+                courier = json.loads(row["payload"]).get("courier")
+                if conn.execute("SELECT 1 FROM DeliverymenMapping WHERE velide_id=?", (courier,)).fetchone():
+                    conn.execute("UPDATE SyncEffects SET retry_at=0 WHERE sequence=?", (row["sequence"],))
 
     def _cancellation_receipt(self, conn, row, disposition, revision=None):
         request = row.get("cancellation_request_id")
@@ -1026,8 +1045,10 @@ class SyncJournal:
             value["source_context"] = json.loads(row["payload"] or "{}").get("source_context") or value.get("source_context")
             conn.execute("""INSERT INTO SyncEffects(scope,internal_id,effect_key,operation,payload,generation) VALUES(?,?,?,?,?,?)
                 ON CONFLICT(scope,internal_id,effect_key) DO UPDATE SET payload=excluded.payload,generation=excluded.generation,
-                state='PENDING',retry_at=0,last_error=NULL WHERE SyncEffects.generation<>excluded.generation""",
+                state='PENDING',retry_at=0,last_error=NULL,attempts=0 WHERE SyncEffects.generation<>excluded.generation""",
                 (self.scope, internal_id, key, operation, encode(value), generation))
+            if authority != previous:
+                self._begin_projection(conn, internal_id, operation, mapping)
             return True
 
     def next_effect(self):
@@ -1070,11 +1091,11 @@ class SyncJournal:
                 payload["courier_local_id"] = normalize_farmax_id(mapping[0])
                 effect["payload"] = encode(payload)
                 conn.execute("UPDATE SyncEffects SET payload=? WHERE scope=? AND sequence=?", (effect["payload"], self.scope, sequence))
-            if not mapping:
-                raise FarmaxMappingMissing("O entregador ainda não está relacionado ao Farmax. Confira o vínculo de entregadores.")
-            if normalize_farmax_id(payload.get("courier_local_id")) != normalize_farmax_id(mapping[0]):
+            if mapping and normalize_farmax_id(payload.get("courier_local_id")) != normalize_farmax_id(mapping[0]):
                 raise FarmaxEvidenceError("Historical courier mapping changed; review its provenance")
-            return effect
+        if not mapping:
+            raise FarmaxMappingMissing("Abra Configurar Entregadores e vincule o entregador ao Farmax.")
+        return effect
 
     def effect_is_current(self, sequence, generation):
         with self._db() as db:
@@ -1082,11 +1103,18 @@ class SyncJournal:
                 row = db._get_conn().execute("SELECT internal_id FROM SyncEffects WHERE sequence=?", (sequence,)).fetchone()
                 if not row or not self._executable(row[0]):
                     return False
-            return db._get_conn().execute("""SELECT 1 FROM SyncEffects E JOIN SyncOrders O
+            current = db._get_conn().execute("""SELECT E.operation,E.payload FROM SyncEffects E JOIN SyncOrders O
                 ON O.scope=E.scope AND O.internal_id=E.internal_id
                 WHERE E.scope=? AND E.sequence=? AND E.generation=? AND O.effect_generation=?
                 AND E.state='PENDING' AND O.cancellation='NONE' AND O.source_review IS NULL""",
-                (self.scope, sequence, generation, generation)).fetchone() is not None
+                (self.scope, sequence, generation, generation)).fetchone()
+            if not current or current[0] == "WAITING":
+                return bool(current)
+            payload = json.loads(current[1])
+            mapping = db._get_conn().execute("SELECT local_id FROM DeliverymenMapping WHERE velide_id=?",
+                                             (payload["courier"],)).fetchone()
+            return bool(mapping and payload.get("courier_local_id") is not None and
+                        normalize_farmax_id(mapping[0]) == normalize_farmax_id(payload["courier_local_id"]))
 
     def apply_effect(self, sequence, generation, repository, timezone, current):
         with self._effect_lock:
@@ -1121,14 +1149,19 @@ class SyncJournal:
     def effect_result(self, sequence, error=None, generation=None, observation=None, error_kind="TRANSIENT"):
         with self._db() as db:
             conn = db._get_conn()
-            row = conn.execute("""SELECT E.internal_id,E.generation,O.effect_generation,O.cancellation,O.source_review,E.state,E.payload,E.operation,O.effect_authority
+            row = conn.execute("""SELECT E.internal_id,E.generation,O.effect_generation,O.cancellation,O.source_review,E.state,E.payload,E.operation,O.effect_authority,E.attempts
                 FROM SyncEffects E JOIN SyncOrders O ON O.scope=E.scope AND O.internal_id=E.internal_id
                 WHERE E.scope=? AND E.sequence=?""", (self.scope, sequence)).fetchone()
             if not row or generation is None or row[1] != generation or row[2] != generation or row[3] != "NONE" or row[4] is not None or row[5] != "PENDING":
                 return False
             if not self._executable(row[0]):
                 return False
+            now = time.time()
+            blocker = error_kind if error is not None else None
             if error is not None:
+                conn.execute("""UPDATE SyncOrders SET projection_since=CASE WHEN projection_blocker=?
+                    THEN projection_since ELSE ? END,projection_blocker=? WHERE scope=? AND internal_id=?""",
+                    (blocker, now, blocker, self.scope, row[0]))
                 conn.execute("UPDATE SyncOrders SET projection_outcome=?,projection_reason=? WHERE scope=? AND internal_id=?",
                              ("CONFLICT" if error_kind == "SOURCE_CONFLICT" else "PENDING", error, self.scope, row[0]))
             if error is not None and error_kind == "SOURCE_CONFLICT":
@@ -1154,9 +1187,10 @@ class SyncJournal:
                 if row[7] != "WAITING" and (not mapping or payload.get("courier_local_id") is None or normalize_farmax_id(mapping[0]) != normalize_farmax_id(payload["courier_local_id"])):
                     self._latch_source_review(conn,row[0],{"kind":"SOURCE_CONFLICT","message":"Courier mapping changed during observation"})
                     return False
+            delay = min(900, 30 * 2 ** min(row[9], 5)) if blocker == "MAPPING_MISSING" else 30
             conn.execute("""UPDATE SyncEffects SET state=?,last_error=?, attempts=attempts+1,retry_at=?
                 WHERE scope=? AND sequence=?""",
-                         ("PENDING" if error else "ACKNOWLEDGED", error, time.time()+30 if error else 0, self.scope, sequence))
+                         ("PENDING" if error else "ACKNOWLEDGED", error, now+delay if error else 0, self.scope, sequence))
             if error is None:
                 conn.execute("UPDATE SyncEffects SET observation=?,observed_at=CURRENT_TIMESTAMP,verified_at=? WHERE scope=? AND sequence=?",
                              (observation, time.time(), self.scope, sequence))
@@ -1164,8 +1198,9 @@ class SyncJournal:
                 remote = json.loads(conn.execute("SELECT remote_state FROM SyncOrders WHERE scope=? AND internal_id=?", (self.scope, row[0])).fetchone()[0] or "{}")
                 if remote.get("heldAt"):
                     outcome, reason = "PARTIAL", "Farmax não representa o bloqueio de despacho do Velide."
-                conn.execute("UPDATE SyncOrders SET projection_outcome=?,projection_reason=? WHERE scope=? AND internal_id=?",
-                             (outcome, reason, self.scope, row[0]))
+                conn.execute("""UPDATE SyncOrders SET projection_outcome=?,projection_reason=?,
+                    projection_blocker=NULL,projection_since=NULL WHERE scope=? AND internal_id=?""",
+                              (outcome, reason, self.scope, row[0]))
                 if observation == "WAITING_FIELDS_MATCH":
                     conn.execute("UPDATE DeliveryMapping SET status=? WHERE internal_delivery_id=?", (DeliveryStatus.ADDED.value, row[0]))
                 if observation == "DEPARTURE_FIELDS_MATCH":

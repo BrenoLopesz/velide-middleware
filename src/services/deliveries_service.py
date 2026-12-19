@@ -331,6 +331,11 @@ class DeliveriesService(QObject):
         if not state["found"]:
             self.on_reconciliation_misses_delivery(internal_id)
             return
+        if state.get("_sync_status") == DeliveryRowStatus.LINK_COURIER:
+            if state.get("deliveryId"):
+                self._repository.link_ids(internal_id, state["deliveryId"])
+            self.delivery_update.emit(internal_id, state["_sync_status"])
+            return
         if state.get("_projection_outcome") in ("PARTIAL", "UNSUPPORTED"):
             if state.get("deliveryId"):
                 self._repository.link_ids(internal_id, state["deliveryId"])
