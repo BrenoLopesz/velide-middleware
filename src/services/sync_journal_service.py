@@ -23,7 +23,8 @@ class _Work(QRunnable):
             result = method(*self.args)
             self.signals.done.emit((self, result, None))
         except Exception as error:
-            logging.getLogger(__name__).exception("Durable synchronization operation failed")
+            logging.getLogger(__name__).exception("Durable synchronization operation failed",
+                extra={"profile": getattr(getattr(self.journal, "ownership", None), "name", None)})
             self.signals.done.emit((self, None, str(error)))
 
 

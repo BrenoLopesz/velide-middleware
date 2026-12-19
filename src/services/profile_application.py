@@ -1,5 +1,6 @@
 """Run both provisioned connections; select intake without abandoning either."""
 from types import SimpleNamespace
+import logging
 
 from PyQt5.QtCore import QObject, QTimer
 from PyQt5.QtWidgets import QAction, QActionGroup, QMessageBox
@@ -10,6 +11,7 @@ from presenters.app_presenter import AppPresenter
 from utils.bundle_dir import APP_ICON_PATH
 from utils.tray_manager import AppTrayIcon
 from utils.tray_guard import TrayGuard
+from utils.log_handler import bind_logger, PROFILE_LABELS
 from visual.main_view import MainView
 
 
@@ -26,14 +28,27 @@ class ProfileApplication(QObject):
         self.registry, profiles = prepare_profile_state(settings, bundle_dir)
         self.runtimes = {}
         selected = self.registry.selected()
+        handler = getattr(primary_view, "dashboard_log", None)
+        if handler:
+            handler.shared = len(profiles) > 1
         for name, profile in profiles.items():
             view = primary_view if name == selected else MainView()
+            if handler and view is not primary_view:
+                handler.new_log.connect(view.dashboard_screen.log_table.add_row)
             view.setWindowTitle("Velide Middleware — legado" if name == "legacy" else "Velide Middleware")
             local = UpgradeResult(profile, profile.sqlite_path, upgrade.installation_id)
             _cds_observation_options(local)
             services = service_builder(profile, local, ownership_for(self.registry, name))
             strategy = strategy_builder(profile, services)
             presenter = AppPresenter(view, services, strategy)
+            for component in (services.deliveries, services.tracking_persistence, services.websockets,
+                              services.reconciliation, services.deliverymen_retriever, services.velide_action_handler,
+                              services.sqlite, strategy, getattr(presenter, "_dashboard_presenter", None),
+                              getattr(services.deliveries, "_dispatcher", None)):
+                bind_logger(component, name)
+            for field in ("_ingestor", "_updater", "_status_tracker", "_repository"):
+                bind_logger(getattr(strategy, field, None), name)
+            services.auth.log_profile = name
             self.runtimes[name] = SimpleNamespace(settings=profile, services=services,
                                                  strategy=strategy, presenter=presenter, view=view)
         self.tray = AppTrayIcon(APP_ICON_PATH,
@@ -90,8 +105,14 @@ class ProfileApplication(QObject):
             selected = select_backend(self.config_path, self.bundle_dir, name,
                                       registry=self.registry, runtime_settings=self.settings)
             install_effective_settings(self.settings, selected)
-        except Exception as error:
-            QMessageBox.warning(self.runtimes[name].view, "Conexão não alterada", str(error))
+        except Exception:
+            actual = PROFILE_LABELS[self.registry.selected()]
+            notice = f"Não foi possível concluir a troca. Novos pedidos: {actual}."
+            logging.getLogger(__name__).exception("Intake switch failed", extra={"user_message": notice})
+            QMessageBox.warning(self.runtimes[name].view, "Confira a conexão", notice)
+        else:
+            actual = PROFILE_LABELS[self.registry.selected()]
+            logging.getLogger(__name__).info("Novos pedidos: %s. Os anteriores continuam na conexão de origem.", actual)
         for backend, action in self._selection_actions.items():
             action.setChecked(backend == self.registry.selected())
         self.show_selected()

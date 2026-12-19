@@ -92,12 +92,17 @@ def test_real_cds_scanners_preserve_owner_across_switch_and_logged_out_intake(tm
 
 
 def test_profile_application_constructs_two_presenters_and_selection_not_order_migration(tmp_path, qtbot, qapp, monkeypatch):
+    import logging
+    from types import SimpleNamespace
+    from utils.log_handler import QLogHandler
     config, _, upgrade = dual_cds(tmp_path)
     import services.profile_application as module
     class View(QWidget):
         def __init__(self):
             super().__init__()
             qtbot.addWidget(self)
+            self.events = []
+            self.dashboard_screen = SimpleNamespace(log_table=SimpleNamespace(add_row=lambda *args: self.events.append(args[-1])))
         def set_tray_icon(self, tray): self.tray_icon = tray
     # Real services/strategies are composed; avoid platform monitor/tray geometry
     # and presentation state machines for this lifecycle wiring assertion.
@@ -113,8 +118,12 @@ def test_profile_application_constructs_two_presenters_and_selection_not_order_m
     monkeypatch.setattr(module.TrayGuard, "register", lambda _: None)
     monkeypatch.setattr(qapp, "quit", Mock())
     previous = qapp.quitOnLastWindowClosed()
+    primary = View()
+    handler = primary.dashboard_log = QLogHandler(primary)
+    handler.new_log.connect(primary.dashboard_screen.log_table.add_row)
+    logging.getLogger().addHandler(handler)
     runtime = ProfileApplication(qapp, upgrade.settings, upgrade,
-                                 config, tmp_path, View(), build_services, setup_strategy)
+                                 config, tmp_path, primary, build_services, setup_strategy)
     try:
         for profile in runtime.runtimes.values():
             monkeypatch.setattr(profile.services.auth, "load_stored_token", lambda: None)
@@ -130,6 +139,15 @@ def test_profile_application_constructs_two_presenters_and_selection_not_order_m
         assert Settings.from_yaml(config).active_backend == "legacy"
 
         legacy, native = (runtime.runtimes[name].view for name in ("legacy", "native"))
+        runtime.runtimes["native"].services.websockets.logger.warning("test", extra={"user_message": "Conexão interrompida."})
+        runtime.runtimes["legacy"].services.deliveries.logger.warning("test", extra={"user_message": "Pedido 4310 pendente."})
+        for view in (legacy, native):
+            assert view.events[-2:] == ["Velide · Conexão interrompida.", "Legado · Pedido 4310 pendente."]
+        monkeypatch.setattr(module, "select_backend", Mock(side_effect=RuntimeError("sensitive diagnostic")))
+        monkeypatch.setattr(module.QMessageBox, "warning", Mock())
+        runtime.select("native")
+        assert "Novos pedidos: Legado." in legacy.events[-1] and "diagnostic" not in legacy.events[-1]
+        assert actions["Novos pedidos: legado"].isChecked()
         assert native.windowTitle() == "Velide Middleware"
         assert legacy.windowTitle() == "Velide Middleware — legado"
         legacy.hide()
@@ -145,6 +163,7 @@ def test_profile_application_constructs_two_presenters_and_selection_not_order_m
         assert all(not profile.services.deliveries._listening for profile in runtime.runtimes.values())
         qapp.quit.assert_called_once()
     finally:
+        logging.getLogger().removeHandler(handler)
         qapp.setQuitOnLastWindowClosed(previous)
         runtime.shutdown()
         for profile in runtime.runtimes.values():

@@ -33,6 +33,25 @@ class PackageFilter(logging.Filter):
             record.name == name or record.name.startswith(name + ".") for name in self.excluded_packages)
 
 
+PROFILE_LABELS = {"legacy": "Legado", "native": "Velide"}
+
+
+class ProfileLogger(logging.LoggerAdapter):
+    def process(self, msg, kwargs):
+        kwargs["extra"] = dict(kwargs.get("extra") or {}, **self.extra)
+        return msg, kwargs
+
+
+def bind_logger(component, name):
+    """Bind a runtime instance, never the shared module logger or current intake."""
+    if component is None:
+        return
+    for key in ("logger", "_logger"):
+        logger = getattr(component, key, None)
+        if isinstance(logger, logging.Logger):
+            setattr(component, key, ProfileLogger(logger, {"profile": name}))
+
+
 class QLogHandler(logging.Handler, QObject):
     # Define a new signal that emits a list of strings
     new_log = pyqtSignal(str, str, str)
@@ -40,6 +59,7 @@ class QLogHandler(logging.Handler, QObject):
     def __init__(self, parent=None):
         logging.Handler.__init__(self)
         QObject.__init__(self, parent)
+        self.shared = False
 
     def emit(self, record):
         """
@@ -51,6 +71,10 @@ class QLogHandler(logging.Handler, QObject):
         try:
             timestamp = datetime.fromtimestamp(record.created).strftime("%d/%m %H:%M:%S")
             level = LOG_LEVEL_MAP.get(record.levelname, record.levelname)
-            self.new_log.emit(timestamp, level, dashboard_message(record))
+            message = dashboard_message(record)
+            if self.shared:
+                label = PROFILE_LABELS.get(getattr(record, "profile", None), "Aplicativo")
+                message = f"{label} · {message}"
+            self.new_log.emit(timestamp, level, message)
         except Exception:
             self.handleError(record)

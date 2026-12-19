@@ -68,6 +68,8 @@ class VelideWebsocketsService(QObject):
         
         # Connect Data & Lifecycle Signals
         worker = self._worker
+        from utils.log_handler import bind_logger
+        bind_logger(worker, getattr(self.auth_service, "log_profile", None))
         self._worker.signals.action_received.connect(
             lambda action: self.action_received.emit(action)
             if not self._rollout_paused and worker is self._worker else None)
