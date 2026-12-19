@@ -24,7 +24,7 @@ separate journals/tokens/mappings, and a common durable ERP-order ownership ledg
 The existing installation-bound package supplies native endpoints, IDs and changed
 authentication; no customer-side YAML editing is required.
 
-Use the tray's **Novos pedidos: legado** or **Novos pedidos: Velide** to change future
+Use the tray's **Novos pedidos: Velide Legado** or **Novos pedidos: Velide** to change future
 intake. Existing queued/imported orders, cancellations and ERP effects stay with
 their owner and both provisioned connections continue recovery. Open either
 connection from the tray to sign in or inspect its work. Native outages do not

@@ -100,6 +100,8 @@ class AuthService(QObject):
         revision = self._credential_revision
         worker = AuthorizationFlowWorker(self._auth_config, commit_token=lambda bundle: self._commit_token(generation, bundle, revision))
         self._authorization_flow_worker = worker
+        from utils.log_handler import bind_logger
+        bind_logger(worker, getattr(self, "log_profile", None))
         worker.signals.device_code.connect(lambda code: self.device_code.emit(code) if generation == self._session_generation else None)
         # Connect to internal handler, not directly to signal
         worker.signals.authenticated.connect(lambda access, refresh: self._on_access_token_received(access, refresh, generation, revision+1))
