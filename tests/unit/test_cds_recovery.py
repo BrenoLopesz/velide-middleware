@@ -237,6 +237,13 @@ def test_real_journal_keeps_distinct_files_and_conflict_hold_without_reimport(tm
     worker._read_file(str(tmp_path / "ent1.json"))
     assert len(received) == 2
     assert "evitar duplicidade" in failures[-1]
+    assert failures[-1].startswith("Não reenvie. CDS · ent1.json")
+    from utils.cds_messages import describe_hold
+    row = journal.journal.get_order(first_id)
+    assert describe_hold(received[0], row) == failures[-1]
+    row["source_review"] = {"kind": "SOURCE_CONFLICT"}
+    fallback = describe_hold(received[0], row)
+    assert "Não reenvie" in fallback and ":" in fallback and first_id not in fallback
     assert journal.journal.get_order(first_id)["source_review"]
     assert str(tmp_path / "ent1.json") in worker._seen
     assert len(journal.journal.restore()) == 2
@@ -422,7 +429,8 @@ def test_unknown_original_cds_receipt_reaches_real_dashboard_pipeline_without_di
         assert model.rowCount() == 1
         assert model.data(model.index(0, 1)) == "Erro"
         assert model.data(model.index(0, 2)) == "Rua A"
-        assert len(logs) == 1 and "envio anterior ainda não foi confirmado" in logs[0][2]
+        assert len(logs) == 1 and logs[0][2].startswith("Não reenvie. CDS · ent-original.json")
+        assert "envio antigo sem confirmação" in logs[0][2]
         dispatch.assert_not_called()
         assert str(path) in worker._seen
         worker._read_file(str(path))

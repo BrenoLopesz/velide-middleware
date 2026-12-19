@@ -249,6 +249,7 @@ class SyncJournal:
             if before != after:
                 conflict = True
                 self._latch_source_review(conn, internal_id, {"kind": "SOURCE_CONFLICT",
+                    **({"filename": source_file} if source_file else {}),
                     "message": "Source payload conflicts with an already accepted order", "observed_payload": normalized})
             else:
                 conn.execute("UPDATE SyncOrders SET payload=?,source_receipt_raw=COALESCE(source_receipt_raw,?) WHERE scope=? AND internal_id=?",
