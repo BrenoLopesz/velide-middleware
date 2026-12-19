@@ -1,5 +1,6 @@
 # models/log_table_model.py
 
+import re
 from typing import Any, List, Optional
 from PyQt5.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PyQt5.QtGui import QBrush, QColor
@@ -11,6 +12,27 @@ STATUS_COLORS = {
     "Erro": QBrush(QColor(231, 98, 104)),
     "Aviso": QBrush(QColor(211, 118, 0)),
 }
+
+
+def compact_message(message):
+    """Keep order and next action in the two-line preview. Details stay verbatim."""
+    message = re.sub(r"^(Erro: |Aviso: )+", "", message)
+    match = re.search(r"Sincronização pendente \(([^)]+)\): (.*)", message, re.S)
+    if not match:
+        return message
+    order, detail = match.groups()
+    for fragment, guidance in (
+        ("alterados após", "dados alterados. Confira no Velide antes de reenviar."),
+        ("informações diferentes", "dados divergentes. Peça ajuda ao suporte antes de reenviar."),
+        ("fuso horário", "horário incerto. Confira o fuso da loja com o suporte."),
+        ("espaço", "libere espaço neste computador e tente novamente."),
+        ("ocupado", "histórico ocupado. Aguarde a próxima tentativa."),
+        ("endereço", "confira o endereço na origem e no Velide."),
+    ):
+        if fragment in detail:
+            detail = guidance
+            break
+    return message[:match.start()] + ("" if order.startswith("Pedido ") else "Pedido ") + order + ": " + detail
 
 
 class LogRowModel(BaseModel):
@@ -33,7 +55,7 @@ class LogTableModel(QAbstractTableModel):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self._headers = ["Horário", "Tipo", "Mensagem"]
+        self._headers = ["Horário", "Tipo", "Mensagem · Enter para detalhes"]
         self._data: List[LogRowModel] = []
 
     def rowCount(self, parent=QModelIndex()) -> int:
@@ -65,7 +87,7 @@ class LogTableModel(QAbstractTableModel):
         if role == Qt.ForegroundRole:
             return self._font_data(index)
 
-        if role == Qt.ToolTipRole and index.column() == 2:
+        if role in (Qt.ToolTipRole, Qt.AccessibleTextRole) and index.column() == 2:
             return self._data[index.row()].message
 
         if role != Qt.DisplayRole:
@@ -80,7 +102,7 @@ class LogTableModel(QAbstractTableModel):
         elif col == 1:
             return item.level
         elif col == 2:
-            return item.message
+            return compact_message(item.message)
 
         return None
 

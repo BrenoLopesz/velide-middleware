@@ -116,7 +116,7 @@ def test_threaded_operation_signals_compose_with_dashboard_model(configured_logs
 def test_existing_main_screen_pipeline_translates_wrapped_failure(configured_logs):
     logger, handler, receiver, folder = configured_logs
     logger.error("Sincronização pendente (%s): %s", "123", "database is locked")
-    assert messages(receiver)[0].startswith("Sincronização pendente (123): O armazenamento local está ocupado.")
+    assert messages(receiver)[0] == "Pedido 123: histórico ocupado. Aguarde a próxima tentativa."
     assert "database is locked" in (folder / "error.log").read_text(encoding="utf-8")
 
 
@@ -222,11 +222,40 @@ def test_dashboard_batches_warning_bursts_and_keeps_latest_rows(qtbot, monkeypat
     assert model.data(model.index(0, 2)) == f"Pedido {2001 - retained}"
 
 
+def test_reader_keeps_place_and_access_to_full_action(qtbot, monkeypatch):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtGui import QFont
+    from PyQt5.QtWidgets import QPlainTextEdit
+    from visual.components.log_table import LogTable
+
+    monkeypatch.setattr("visual.components.log_table.get_fonts", lambda: {"regular_small": QFont()})
+    table = LogTable()
+    qtbot.addWidget(table)
+    table.resize(600, 180)
+    table.show()
+    for n in range(500):
+        table.add_row("12:00", "Aviso", f"Sincronização pendente ({n}): Dados alterados após o envio.")
+    qtbot.waitUntil(lambda: table.model().rowCount() == 500)
+    table.verticalScrollBar().setValue(10)
+    first = table.model().index(table.rowAt(0), 2).data()
+    assert "Confira no Velide" in first
+    table.add_row("12:01", "Aviso", "Última")
+    qtbot.waitUntil(lambda: table.model().index(499, 2).data() == "Última")
+    index = table.model().index(table.rowAt(0), 2)
+    assert index.data() == first
+    table.setCurrentIndex(index)
+    qtbot.keyClick(table, Qt.Key_Return)
+    text = table.findChild(QPlainTextEdit)
+    assert text.toPlainText() == index.data(Qt.AccessibleTextRole)
+    assert "após o envio" in text.toPlainText()
+    text.window().close()
+
+
 def test_translated_signal_is_not_wrapped_again_on_its_way_to_dashboard(configured_logs):
     logger, handler, receiver, folder = configured_logs
     explanation = humanize_error("Source payload conflicts with an already accepted order")
     logger.error("Sincronização pendente (%s): %s", "123", explanation)
-    assert messages(receiver) == ["Sincronização pendente (123): " + explanation]
+    assert messages(receiver) == ["Pedido 123: dados alterados. Confira no Velide antes de reenviar."]
 
 
 def test_cancellation_failure_is_an_error_with_separate_diagnostics(configured_logs):
