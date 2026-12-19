@@ -111,13 +111,14 @@ class AsyncTokenProvider:
 
         except asyncio.TimeoutError:
             cls._logger.error(
-                f"Tempo excedido ({timeout}s) ao aguardar por token de autenticação."
+                f"Tempo excedido ({timeout}s) ao aguardar por token de autenticação.",
+                extra={"user_message": "O Velide demorou a confirmar seu acesso. Verifique a conexão."}
             )
             raise
 
         except Exception:
             # Catching generic errors to ensure logging context before re-raising
-            cls._logger.exception("Falha inesperada ao buscar token de acesso.")
+            cls._logger.exception("Falha inesperada ao buscar token de acesso.", extra={"diagnostic_only": True})
             raise
 
         finally:

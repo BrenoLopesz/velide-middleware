@@ -118,12 +118,19 @@ class AppPresenter(QObject):
             lambda: self._view.show_screen_by_index(4)
         )
 
-        # self._auth_service.error.connect(lambda err: 
-        # self._cache_error(err, "Não foi possível realizar<br/>a autenticação."))
-        # self._deliverymen_retriever_service.error.connect(
-        #     lambda err: self._cache_error(err, 
-        #     "Não foi possível buscar<br/>os entregadores.")
-        # )
+        auth = self._services.auth
+        flow = self._machine.logged_out_state.device_flow_state
+        def show_failure(title, detail):
+            self._cache_error(detail, title)
+            flow.failed_login.emit()
+
+        auth.error.connect(show_failure)
+        flow.failed.entered.connect(self._show_error_screen)
+        flow.loading_state.entered.connect(lambda: self._view.show_screen_by_index(1))
+        flow.waiting_for_login.exited.connect(self._view.device_code_screen.clear_code)
+        self._view.device_code_error_screen.retry.connect(auth.request_device_code_screen)
+        self._machine.logged_in_state.addTransition(auth.login_required, self._machine.error_state)
+        self._machine.error_state.addTransition(auth.device_code_requested, flow)
 
         # The error state's 'entered' signal has no arguments.
         # It triggers the method to show the screen using the cached message.

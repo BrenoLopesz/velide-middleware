@@ -13,12 +13,15 @@ class ErrorScreen(QWidget):
 
         self.main_layout = QVBoxLayout()
 
-        self.main_title = QLabel("Ocorreu um erro inseperado.")
+        self.main_title = QLabel("Não foi possível gerar o código")
+        self.main_title.setWordWrap(True)
+        self.main_title.setTextFormat(Qt.PlainText)
         # self.main_title = QLabel("Não foi possível realizar<br/>a autenticação.")
         self.main_title.setFont(fonts["bold"])
         self.main_title.setAlignment(Qt.AlignCenter)
 
         self.error_description = QLabel("Tente novamente.")
+        self.error_description.setTextFormat(Qt.PlainText)
         # self.error_description = QLabel("QR Code expirado.")
         self.error_description.setFont(fonts["regular"])
         self.error_description.setObjectName("error")
@@ -34,7 +37,7 @@ class ErrorScreen(QWidget):
         # fixed to whatever my content requires. DO NOT shrink me vertically."
         self.error_description.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
 
-        self.button = QPushButton("Tentar Novamente")
+        self.button = QPushButton("Gerar novo código")
         self.button.setFont(fonts["bold"])
         self.button.clicked.connect(self.retry)
 

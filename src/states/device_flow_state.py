@@ -10,6 +10,7 @@ if TYPE_CHECKING:
 
 class DeviceFlowState(QState):
     _device_code_stored = pyqtSignal()
+    failed_login = pyqtSignal()
 
     def __init__(self, services: Services, parent=None):
         super().__init__(parent)
@@ -32,7 +33,10 @@ class DeviceFlowState(QState):
         self.loading_state.addTransition(
             self._device_code_stored, self.waiting_for_login
         )
-        # TODO: Expired or error
+        self.failed = QState(self)
+        self.loading_state.addTransition(self.failed_login, self.failed)
+        self.waiting_for_login.addTransition(self.failed_login, self.failed)
+        self.failed.addTransition(self.services.auth.device_code_requested, self.idle_state)
 
     def _on_device_code_received(self, code_data: DeviceCodeDict):
         self.waiting_for_login.setProperty("device_code", code_data)
