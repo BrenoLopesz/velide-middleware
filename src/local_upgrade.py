@@ -451,7 +451,7 @@ def _publish_profiles(config_path, raw, document, package, result, identity, sta
     result.token_path = new_settings.token_path
     result.instructions.append(
         "A conexão foi preparada. Entre no Velide para iniciar a sincronização; "
-        "a sessão da conexão legada foi preservada.")
+        "a sessão do Velide Legado foi preservada.")
 
 
 def _cds_observation_options(result):

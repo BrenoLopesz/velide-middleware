@@ -57,9 +57,9 @@ def test_restarted_pilot_requires_login_before_finish_and_explains_intake(rollou
     assert controller.login.isEnabled() and not controller.finish.isEnabled()
     assert controller.login.text() == "Entrar no Velide"
     assert controller.action.text() == "Configuração / atualização do Velide"
-    assert "pedidos existentes continuam no legado" in controller.message.text()
+    assert "pedidos existentes continuam no Velide Legado" in controller.message.text()
     controller._perform(lambda: controller.coordinator.prepare(bundle))
-    assert "legado continuará selecionado" in controller.message.text()
+    assert "Velide Legado continuará selecionado" in controller.message.text()
     assert "Novos pedidos: Velide" in controller.message.text()
     assert controller.finish.isEnabled()
 
@@ -129,7 +129,7 @@ def test_pilot_device_login_can_retry_without_rediscovery_or_stale_grant(
     controller.login.click()
     qtbot.waitUntil(controller.finish.isEnabled)
     assert server.calls[calls:] == [("verify", bundle["access_token"])]
-    assert "legado continuará selecionado" in controller.message.text()
+    assert "Velide Legado continuará selecionado" in controller.message.text()
     assert legacy._bundle_access_token == "legacy-access" and not graph.paused
 
 

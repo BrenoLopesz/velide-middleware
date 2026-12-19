@@ -149,7 +149,7 @@ class RolloutCoordinator:
     def _bootstrap(self):
         token = self._token(self.bootstrap_token)
         if not token:
-            raise MiddlewareError("LOGIN_REQUIRED", "Entre na conexão legada para verificar a atualização", True)
+            raise MiddlewareError("LOGIN_REQUIRED", "Entre no Velide Legado para verificar a atualização", True)
         return token
 
     def discover(self):

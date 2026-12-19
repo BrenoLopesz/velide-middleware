@@ -101,7 +101,7 @@ class BackendOwnership:
         with self._db() as conn:
             old, unverified = conn.execute("SELECT principal,unverified_legacy FROM Profiles WHERE name=?", (name,)).fetchone()
             if name == "legacy" and (unverified or (old and old != principal)):
-                raise OwnershipError("Esta conta não pode assumir os pedidos da conexão legada. Entre com a conta original ou solicite revisão ao suporte.")
+                raise OwnershipError("Esta conta não pode assumir os pedidos do Velide Legado. Entre com a conta original ou solicite revisão ao suporte.")
             # Native merchant/connection binding is checked by the API. A tenant
             # migration may legitimately give its authorized user another sub.
             conn.execute("UPDATE Profiles SET principal=? WHERE name=?", (principal, name))
@@ -111,7 +111,7 @@ class BackendOwnership:
         with self._db() as conn:
             old, unverified = conn.execute("SELECT principal,unverified_legacy FROM Profiles WHERE name=?", (name,)).fetchone()
             if name == "legacy" and (unverified or old and old != principal):
-                raise OwnershipError("Esta conta não pode assumir os pedidos da conexão legada. Entre com a conta original ou solicite revisão ao suporte.")
+                raise OwnershipError("Esta conta não pode assumir os pedidos do Velide Legado. Entre com a conta original ou solicite revisão ao suporte.")
 
     def intake(self, internal, payload, source_file=None):
         encoded = json.dumps({k: v for k, v in payload.items() if v is not None}, sort_keys=True, ensure_ascii=False)

@@ -34,7 +34,7 @@ class QtMiddlewareTransport(MiddlewareTransport):
         loop.exec_()
         timer.stop()
         if self.cancel_requested:
-            raise MiddlewareError("CANCELLED", "Atualização cancelada; a conexão legada continuará ativa", True)
+            raise MiddlewareError("CANCELLED", "Atualização cancelada; a conexão com o Velide Legado continuará ativa", True)
         result, error = completed.get_nowait()
         if error is not None:
             raise error
@@ -243,14 +243,14 @@ class RolloutController(QObject):
     def _resumed(self):
         if self._retired:
             return
-        self.message.setText("A sincronização legada foi retomada. Verifique novamente para iniciar outra tentativa.")
+        self.message.setText("A sincronização com o Velide Legado foi retomada. Verifique novamente para iniciar outra tentativa.")
         self.retry.setEnabled(True)
 
     def show_state(self, state):
         labels = {
-            "DISABLED": "A conexão legada está ativa. A atualização ainda não foi habilitada. "
+            "DISABLED": "A conexão com o Velide Legado está ativa. A atualização ainda não foi habilitada. "
                         "O login ficará disponível após a liberação pelo servidor.",
-            "AWAITING_LOGIN": "Entre no Velide para preparar a atualização. A conexão legada continua funcionando.",
+            "AWAITING_LOGIN": "Entre no Velide para preparar a atualização. O Velide Legado continua funcionando.",
             "PREPARED": "Conexão com o Velide autorizada. Clique em “Concluir atualização” para sincronizar o inventário final.",
             "PAUSING": "Preparando a atualização e aguardando as operações em andamento…",
             "WAITING": ("Dados enviados. Aguardando a conferência final…" if state.get("inventory_received")
@@ -259,12 +259,12 @@ class RolloutController(QObject):
             "APPLYING": "Ativando a conexão com o Velide…",
             "ACK_PENDING": "Conexão com o Velide ativa. A confirmação será reenviada automaticamente.",
             "APPLIED": "Conexão com o Velide ativa.",
-            "INVALIDATED": "Tentativa encerrada. A conexão legada pode continuar; verifique novamente para uma nova tentativa.",
+            "INVALIDATED": "Tentativa encerrada. Continue usando o Velide Legado ou verifique novamente para tentar outra vez.",
         }
         if state.get("future_only"):
             labels.update(
-                AWAITING_LOGIN="Teste somente com novos pedidos. Os pedidos existentes continuam no legado. Entre no Velide.",
-                PREPARED="Ao concluir, a conexão será adicionada sem transferir pedidos. O legado continuará selecionado. "
+                AWAITING_LOGIN="Teste somente com novos pedidos. Os pedidos existentes continuam no Velide Legado. Entre no Velide.",
+                PREPARED="Ao concluir, a conexão será adicionada sem transferir pedidos. O Velide Legado continuará selecionado. "
                          "Configure os entregadores antes de escolher “Novos pedidos: Velide” no menu.",
                 ACK_PENDING="Conexão adicionada sem transferir pedidos. A confirmação será reenviada automaticamente.",
                 APPLIED="Conexão adicionada. Use “Abrir conexão: Velide” para configurar os entregadores "
@@ -368,7 +368,7 @@ class RolloutController(QObject):
             self.transport.cancel_requested = True
             try:
                 self.coordinator.request_cancel()
-                self.message.setText("Tentativa cancelada. Aguardando as operações já iniciadas para retomar o legado…")
+                self.message.setText("Tentativa cancelada. Aguardando as operações já iniciadas para retomar o Velide Legado…")
             except (ValueError, OSError) as error:
                 logging.getLogger(__name__).exception("Rollout cancellation failed", extra={"diagnostic_only": True})
                 self._show_failure(error)
