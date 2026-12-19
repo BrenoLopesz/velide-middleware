@@ -2,6 +2,30 @@
 from api.sqlite_manager import DeliveryStatus
 
 
+def test_bad_history_is_not_an_empty_success(persistence_stack, qtbot, caplog):
+    from utils.log_messages import dashboard_message
+    store = persistence_stack["sqlite"]
+    with persistence_stack["db_manager"] as db:
+        db.add_delivery_mapping("private-uuid", "4310", DeliveryStatus.ADDED)
+        db._get_conn().execute("PRAGMA ignore_check_constraints=ON")
+        db._get_conn().execute("UPDATE DeliveryMapping SET status='BAD'")
+    loaded = []
+    store.all_deliveries_found.connect(loaded.append)
+    with qtbot.waitSignal(store.error_occurred):
+        store.request_get_all_deliveries()
+    assert not loaded
+    messages = [dashboard_message(record) for record in caplog.records if record.name == "workers.sqlite_worker"]
+    assert len(messages) == 1 and "situação salva" in messages[0] and "BAD" not in messages[0]
+
+
+def test_local_failures_distinguish_operation_and_cause():
+    from utils.log_messages import history_failure
+    assert "ocupado" in history_failure("open", "database is locked")
+    assert "Libere espaço" in history_failure("update_delivery_status", "disk full")
+    assert "manutenção" in history_failure("prune_old_deliveries", "database is locked")
+    assert "4310" in history_failure("add_delivery_mapping", "readonly", "4310")
+
+
 class TestPersistenceIntegration:
     def test_register_new_delivery_writes_to_disk(self, persistence_stack, qtbot):
         """
