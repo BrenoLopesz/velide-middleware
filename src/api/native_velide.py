@@ -1,9 +1,11 @@
 """Direct native GraphQL transport. Acceptance and delivery creation are separate."""
 from hashlib import sha256
+from typing import List, Optional
+from uuid import UUID
 
 import httpx
 import pytz
-from pydantic import BaseModel
+from pydantic import AwareDatetime, BaseModel, Field
 
 from models.velide_delivery_models import DeliverymanResponse
 
@@ -16,6 +18,20 @@ class NativeApiError(Exception):
 
 class NativeRequest(BaseModel):
     input: dict
+
+
+class LinkCandidate(BaseModel):
+    id: UUID
+    address: str = Field(min_length=1)
+    additionalInfo: Optional[str] = None
+    createdAt: AwareDatetime
+    revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class LinkOptions(BaseModel):
+    externalOrderId: str
+    connectionName: str
+    deliveries: List[LinkCandidate]
 
 
 STATE_FIELDS = """externalOrderId found revision jobId importStatus deliveryId deliveryStatus
@@ -144,6 +160,34 @@ class NativeVelide:
 
     async def retry_order(self, external_order_id):
         return await self._order_mutation("retryIntegrationOrder", external_order_id)
+
+    def _link_order(self, internal, job_id):
+        return dict(merchantId=self.native.merchant_id, connectionId=self.native.connection_id,
+                    externalOrderId=internal, jobId=job_id)
+
+    async def delivery_link_options(self, internal, job_id):
+        result = await self._request("""query($merchantId:ID!, $connectionId:ID!, $externalOrderId:String!, $jobId:ID!) {
+            farmaxDeliveryLinkOptions(merchantId:$merchantId, connectionId:$connectionId,
+                externalOrderId:$externalOrderId, jobId:$jobId) {
+                externalOrderId connectionName deliveries { id address additionalInfo createdAt revision }
+            }
+        }""", self._link_order(internal, job_id), "farmaxDeliveryLinkOptions")
+        if result is None:
+            return None
+        preview = LinkOptions.model_validate(result)
+        if preview.externalOrderId != internal or len({d.id for d in preview.deliveries}) != len(preview.deliveries):
+            raise NativeApiError("Invalid delivery preview", "INVALID_RESPONSE")
+        return preview
+
+    async def link_existing_delivery(self, internal, job_id, candidate):
+        data = self._link_order(internal, job_id)
+        data.update(deliveryId=str(candidate.id), revision=candidate.revision)
+        result = await self._request("""mutation($input:DeliveryLinkInput!) {
+            linkExistingDelivery(input:$input) { success code retryable }
+        }""", {"input": data}, "linkExistingDelivery")
+        if not isinstance(result, dict) or result.get("success") is not True:
+            raise NativeApiError("Unconfirmed delivery link", "INVALID_RESPONSE", True)
+        return result
 
     async def _order_mutation(self, field, external_order_id):
         return await self._request("mutation($merchantId:ID!,$connectionId:ID!,$externalOrderId:String!) { "

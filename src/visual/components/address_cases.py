@@ -1,4 +1,4 @@
-"""Profile-owned exception inbox. Only an explicit, confirmed reread queues work."""
+"""Profile-owned exception inbox for reviewing, correcting and linking orders."""
 import json
 from datetime import datetime
 
@@ -35,7 +35,7 @@ def explanation(row, native):
         "LINKED": "Entrega vinculada e confirmada no Velide.",
         "REVIEWED": "Conferido sem enviar. Nenhuma entrega foi vinculada. "
                     "A rota de uma entrega manual não atualiza esta venda no Farmax.",
-        "PENDING": ("Confira o pedido no Velide, na loja de origem. " if native else
+        "PENDING": ("Já criou a entrega no Velide? Vincule-a aqui antes de iniciar a rota. " if native else
                     "O envio recusado não criou uma entrega. Confira no Velide Legado antes de corrigir a venda no Farmax. ")
                    + "Marcar como conferido não vincula uma entrega manual nem atualiza o Farmax.",
         "PROCESSING": "Correção em processamento. Aguarde a confirmação do Velide.",
@@ -73,7 +73,7 @@ class AddressInbox(QObject):
         self.pending.clicked.connect(lambda: self.open(False))
         self.archive.clicked.connect(lambda: self.open(True))
         self.dialog = QDialog(dashboard)
-        self.dialog.resize(560, 460)
+        self.dialog.resize(560, 520 if self.native else 460)
         layout = QVBoxLayout(self.dialog)
         self.list = QListWidget()
         self.details = QPlainTextEdit()
@@ -82,11 +82,17 @@ class AddressInbox(QObject):
         layout.addWidget(self.details)
         self.review = QPushButton()
         self.correct = QPushButton()
+        self.link = QPushButton("Vincular a uma entrega existente")
+        if self.native:
+            self.review.setObjectName("neutral")
+            self.correct.setObjectName("neutral")
         layout.addWidget(self.review)
         layout.addWidget(self.correct)
+        layout.addWidget(self.link)
         self.list.currentRowChanged.connect(self.show_details)
         self.review.clicked.connect(self.mark)
         self.correct.clicked.connect(self.correct_address)
+        self.link.clicked.connect(self.link_delivery)
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.refresh)
@@ -122,12 +128,14 @@ class AddressInbox(QObject):
         self.busy = True
         self.review.setEnabled(False)
         self.correct.setEnabled(False)
+        self.link.setEnabled(False)
         self.store.submit("address_history", success=self.loaded, failure=self.failed)
 
     def loaded(self, rows):
         self.busy = False
         self.review.setEnabled(True)
         self.correct.setEnabled(True)
+        self.link.setEnabled(True)
         self.rows = rows
         self.pending.setText("Pendências ({})".format(sum(not self.resolved(row) for row in rows)))
         if self.dialog.isVisible():
@@ -170,6 +178,19 @@ class AddressInbox(QObject):
         self.correct.setText("Corrigir no Velide" if self.native else "Reler endereço do Farmax")
         self.correct.setVisible(bool(row and row["case_state"] == "PENDING" and
                                      (not self.native or correction_link(self.native, row))))
+        self.link.setVisible(bool(self.native and row and row["case_state"] == "PENDING" and row["job_id"]
+                                  and row["scope"].split("|")[1:] == ["Farmax", self.native.merchant_id,
+                                                                      self.native.connection_id]))
+
+    def link_delivery(self):
+        from visual.components.delivery_link import DeliveryLinkDialog
+        row = self.selected()
+        if not row or self.busy or not self.link.isVisible():
+            return
+        dialog = DeliveryLinkDialog(self.dialog, self.dispatcher, self.repository, row,
+                                    address(json.loads(row["original_payload"])), receipt(row, self.zone))
+        dialog.finished.connect(self.schedule)
+        dialog.open()
 
     def run(self, method, *args, success=None):
         if self.busy or self.dispatcher._rollout_paused or getattr(self.store, "_rollout_sealed", False):
