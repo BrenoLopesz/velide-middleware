@@ -50,3 +50,13 @@ class DeviceCodeScreen(QWidget):
             self.device_code_display.expired.connect(self.expired.emit)
             self.stack.addWidget(self.device_code_display)
         self.stack.setCurrentIndex(1)
+
+    def clear_code(self):
+        if hasattr(self, "device_code_display"):
+            display = self.device_code_display
+            display.timer.stop()
+            self.stack.removeWidget(display)
+            display.deleteLater()
+            del self.device_code_display
+        self.device_code = None
+        self.stack.setCurrentIndex(0)

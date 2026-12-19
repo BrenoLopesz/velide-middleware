@@ -3,7 +3,6 @@ from utils.device_code import DeviceCode, DeviceCodeDict
 from utils.access_token import AccessToken, AccessTokenDict
 import logging
 import time
-import traceback
 from typing import Dict, Optional
 from config import AuthenticationConfig
 from models.exceptions import NetworkError, ApiError, TokenPollingError
@@ -59,9 +58,9 @@ class AuthorizationFlowWorker(QRunnable):
         "Por favor, verifique sua conexão com a internet."
     )
     ERROR_CODE_EXPIRED = "Código do dispositivo expirado."
-    ERROR_ACCESS_DENIED = "Acesso negado."
+    ERROR_ACCESS_DENIED = "Acesso negado. Confira a loja e as permissões da conta."
     ERROR_UNEXPECTED = "Ocorreu um erro inesperado."
-    MISSING_REFRESH_TOKEN = "Erro: Token de atualização não recebido."
+    MISSING_REFRESH_TOKEN = "Não foi possível manter sua sessão neste computador."
 
     def __init__(self, config: AuthenticationConfig, commit_token=None):
         """
@@ -91,7 +90,7 @@ class AuthorizationFlowWorker(QRunnable):
             self.logger.info(text)
         else:
             self.logger.error(text, exc_info=exception, extra={"user_message": text})
-        self.signals.error.emit(message, traceback.format_exc() if exception else "")
+        self.signals.error.emit(text, "Gere outro código para entrar no Velide.")
 
     def _get_device_code(self) -> DeviceCodeDict:
         """
@@ -141,6 +140,10 @@ class AuthorizationFlowWorker(QRunnable):
         while self._is_running and time.time() < expires_at:
             try:
                 token_data = access_token_handler.request()
+                if not self._is_running:
+                    return None
+                if not token_data.get("access_token") or not token_data.get("refresh_token"):
+                    return token_data or {"access_token": ""}
                 # SUCCESS! We got the token.
                 if self._commit_token is not None:
                     if not self._commit_token(token_data):
@@ -159,7 +162,7 @@ class AuthorizationFlowWorker(QRunnable):
                 elif e.error_code == "slow_down":
                     # Server is asking us to poll less frequently
                     interval += 5  # Increase the interval
-                    self.logger.warning("Servidor solicitou para ir devagar.")
+                    self.logger.debug("Aguardando a confirmação do acesso…")
                 else:
                     raise
 
@@ -230,10 +233,7 @@ class AuthorizationFlowWorker(QRunnable):
 
         except ApiError as e:
             # Craft a more detailed message for the user
-            user_message = (
-                f"O servidor retornou um erro ({e.status_code}).<br/>"
-                f"Por favor, tente novamente mais tarde."
-            )
+            user_message = self.ERROR_ACCESS_DENIED if e.status_code == 403 else "Não foi possível confirmar o acesso. Tente novamente."
             self._emit_error(user_message, e)
 
         except Exception as e:

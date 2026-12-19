@@ -1,8 +1,83 @@
 import json
+import pytest
+import requests
 from unittest.mock import MagicMock
 
 from config import AuthenticationConfig
 from workers.refresh_token_worker import RefreshTokenWorker
+
+
+@pytest.mark.parametrize("status,expected", [(400, "expirou"), (403, "permissão"), (503, "conexão"), (200, "computador")])
+def test_renewal_guidance_and_recovery(qtbot, monkeypatch, status, expected):
+    from services.auth_service import AuthService
+    config = AuthenticationConfig(domain="auth.invalid", client_id="test", scope="openid", audience="test")
+    response = MagicMock(status_code=status, text="{}")
+    response.json.return_value = {"error": "invalid_grant"}
+    if status >= 400:
+        response.raise_for_status.side_effect = requests.HTTPError("provider diagnostic")
+    monkeypatch.setattr("workers.refresh_token_worker.requests.post", lambda *args, **kwargs: response)
+    auth = AuthService(config, MagicMock())
+    auth._thread_pool = MagicMock()
+    auth._thread_pool.start.side_effect = lambda worker: worker.run()
+    errors, login = [], []
+    auth.error.connect(lambda *args: errors.append(args))
+    auth.login_required.connect(lambda: login.append(True))
+    auth._manual_refresh_token("old")
+    assert len(errors) == 1 and expected in errors[0][1]
+    assert bool(login) == (status in (400, 403))
+    assert auth._refresh_timer.isActive() == (status == 503)
+    auth.invalidate_session()
+
+
+@pytest.mark.parametrize("width", [600, 320])
+def test_expired_code_instructions_fit_after_screen_switch(qtbot, monkeypatch, width):
+    from PyQt5.QtGui import QFont
+    from PyQt5.QtWidgets import QStackedWidget, QWidget
+    from visual.screens.device_code_error_screen import ErrorScreen
+
+    monkeypatch.setattr("visual.fonts.fonts", {"regular": QFont("Arial", 12), "bold": QFont("Arial", 12, QFont.Bold)})
+    stack = QStackedWidget()
+    qtbot.addWidget(stack)
+    stack.setFixedSize(width, 600)
+    stack.addWidget(QWidget())
+    screen = ErrorScreen()
+    stack.addWidget(screen)
+    stack.show()
+    screen.set_error_title("Este código venceu")
+    screen.set_error_description("Gere outro código para entrar no Velide.")
+    stack.setCurrentWidget(screen)
+    qtbot.waitUntil(screen.isVisible)
+    for label in (screen.main_title, screen.error_description):
+        assert label.height() >= label.heightForWidth(label.width()) > 0
+        assert screen.rect().contains(label.geometry())
+    assert screen.error_description.geometry().bottom() < screen.button.y()
+
+
+def test_failed_device_login_can_request_fresh_code(qtbot):
+    from PyQt5.QtCore import QStateMachine
+    from types import SimpleNamespace
+    from services.auth_service import AuthService
+    from states.device_flow_state import DeviceFlowState
+    auth = AuthService(MagicMock(), MagicMock())
+    machine = QStateMachine()
+    flow = DeviceFlowState(SimpleNamespace(auth=auth))
+    machine.addState(flow)
+    machine.setInitialState(flow)
+    flow.idle_state.entered.connect(auth.loading.emit)
+    auth.error.connect(lambda *_: flow.failed_login.emit())
+    machine.start()
+    qtbot.waitUntil(flow.loading_state.active)
+    auth.error.emit("Falha", "")
+    qtbot.waitUntil(flow.failed.active)
+    for code in ("FIRST", "SECOND"):
+        auth.request_device_code_screen()
+        qtbot.waitUntil(flow.loading_state.active)
+        auth.device_code.emit({"user_code": code})
+        qtbot.waitUntil(flow.waiting_for_login.active)
+        assert flow.waiting_for_login.property("device_code")["user_code"] == code
+        auth.error.emit("Este código venceu", "")
+        qtbot.waitUntil(flow.failed.active)
+    machine.stop()
 
 
 def test_rotated_refresh_token_is_stored_before_being_emitted(qtbot, monkeypatch):

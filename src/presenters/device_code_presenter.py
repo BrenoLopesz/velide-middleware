@@ -26,5 +26,7 @@ class DeviceCodePresenter(QObject):
         self._view.set_device_code_and_qr(code_data)
 
     def on_expire(self):
-        # TODO: Remove this
-        self.error.emit("Código do dispositivo expirado.")
+        if self._device_flow_state.waiting_for_login.active():
+            auth = self._device_flow_state.services.auth
+            auth.invalidate_session()
+            auth.error.emit("Este código venceu", "Gere outro código para entrar no Velide.")

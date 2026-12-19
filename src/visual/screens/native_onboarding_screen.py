@@ -327,7 +327,9 @@ class NativeOnboardingScreen(QDialog):
     def _auth_error(self, title, details):
         if self._closing or self._busy:
             return
-        self.status.setText("Entre no Velide para continuar ou renovar a sessão.")
+        self.device_code.clear()
+        self.device_link.clear()
+        self.status.setText(title + " " + details)
         self.login_button.setEnabled(True)
 
     def _authenticated(self, token):
