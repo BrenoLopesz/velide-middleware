@@ -42,7 +42,7 @@ class DeliveryRowStatus(Enum):
     CANCELLED = "Cancelado"
     ERROR = "Erro"
     PARTIAL = "Farmax: parcial"
-    UNSUPPORTED = "Farmax: sem equivalente"
+    UNSUPPORTED = "Só no Velide"
 
 
 STATUS_DETAILS = {
@@ -120,6 +120,17 @@ def checkout_minutes(row):
 
 def projection_details(row):
     facts = json.loads(row.get("effect_authority") or "{}").get("facts", {})
+    remote = json.loads(row.get("remote_state") or "{}") or facts
+    outcome = row.get("projection_outcome")
+    if outcome == "UNSUPPORTED":
+        action = "removida" if remote.get("deleted") else "cancelada"
+        return f"Entrega {action} no Velide. Essa alteração não cancela a venda no Farmax."
+    if outcome == "PARTIAL":
+        if remote.get("heldAt"):
+            return "Saída em espera no Velide. O Farmax não mostra esse bloqueio. Confira antes de despachar."
+        status = {"IN_TRANSIT": "Em rota", "COMPLETED": "Entregue", "PENDING": "Aguardando saída"}
+        return (status.get(remote.get("deliveryStatus"), "Situação atualizada") +
+                " no Velide. O Farmax manteve a situação de itens da venda. Confira os itens no Farmax.")
     if row.get("projection_blocker") == "CHECKOUT_PENDING":
         completed = (facts.get("execution") or {}).get("completedAt")
         when = ""
@@ -135,6 +146,12 @@ def projection_details(row):
         return "Em rota no Velide. Saída pendente no Farmax."
     if row.get("projection_outcome") == "PENDING" and facts.get("deliveryStatus") == "COMPLETED":
         return "Entregue no Velide. Retorno sem confirmação no Farmax."
+    if outcome == "MATCHED":
+        return "Situação da entrega conferida no Farmax."
+    if outcome == "CONFLICT":
+        return "Confira a venda no Farmax com o suporte antes de continuar."
+    if outcome == "PENDING":
+        return "Aguardando confirmação da atualização no Farmax."
     return None
 
 
