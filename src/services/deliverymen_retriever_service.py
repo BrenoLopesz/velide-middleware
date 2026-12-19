@@ -57,10 +57,7 @@ class DeliverymenRetrieverService(QObject):
         self, external_id: str
     ) -> Optional[BaseLocalDeliveryman]:
         if not self._local_deliverymen:
-            self.logger.warning(
-                f"Busca por entregador falhou ({external_id})! "
-                "Lista ainda não foi inicializada."
-            )
+            self.logger.debug("Aguardando a lista de entregadores do Farmax.")
             return None
         
         # O(1) Lookup: Get internal ID from the dictionary
@@ -99,7 +96,7 @@ class DeliverymenRetrieverService(QObject):
     def request_deliverymen_mapping_exit(self) -> None:
         """Called by the Presenter when user clicks 
         the cancel button on mappings screen."""
-        self.logger.info("Nenhuma alteração realizada na relação dos entregadores.")
+        self.logger.info("Vínculos de entregadores mantidos.")
         self.cancel_mappings.emit()
 
     def mark_mapping_as_finished(self) -> None:
@@ -178,17 +175,20 @@ class DeliverymenRetrieverService(QObject):
             )
             return
 
+        self._velide_deliverymen = self._local_deliverymen = None
         velide_deliverymen_retriever = VelideWorker.for_get_deliverymen(
             self._gateway
         )
         velide_deliverymen_retriever.signals.deliverymen_retrieved.connect(
             self._on_receive_velide_deliverymen
         )
-        velide_deliverymen_retriever.signals.error.connect(self.error.emit)
+        velide_deliverymen_retriever.signals.error.connect(
+            lambda *_: self.error.emit("Não foi possível consultar os entregadores do Velide."))
         self.thread_pool.start(velide_deliverymen_retriever)
 
         self._strategy.fetch_deliverymen(
-            self._on_receive_local_deliverymen, self.error.emit
+            self._on_receive_local_deliverymen,
+            lambda *_: self.error.emit("Não foi possível consultar os entregadores do Farmax.")
         )
 
     def pause_for_rollout(self):
