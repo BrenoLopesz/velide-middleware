@@ -130,17 +130,22 @@ class FarmaxRepository:
     def _snapshot(self, conn, sale_id, lock=False):
         branch = self._branch(conn)
         suffix = " WITH LOCK" if lock and self._engine.dialect.name.startswith("firebird") else ""
-        deliveries = conn.execute(text("SELECT " + self.DELIVERY_FIELDS + " FROM ENTREGAS WHERE CD_VENDA=:id" + suffix), {"id": sale_id}).fetchall()
+        deliveries = conn.execute(text("SELECT " + self.DELIVERY_FIELDS + " FROM ENTREGAS WHERE CD_VENDA=:id" + suffix), {"id": sale_id})
+        delivery = self._delivery_row([_record(row) for row in deliveries], branch)
+        sales = [_record(row) for row in conn.execute(text("SELECT " + self.SALE_FIELDS + " FROM VENDAS WHERE CD_VENDA=:id" + suffix), {"id": sale_id})]
+        context = self._sale_context(sales, branch, delivery)
+        return delivery, sales, context
+
+    @staticmethod
+    def _delivery_row(deliveries, branch):
         if not deliveries:
             raise FarmaxDeliveryMissing("Nenhuma entrega encontrada para esta venda no Farmax.")
         if len(deliveries) > 1:
             raise FarmaxEvidenceError("Mais de uma entrega encontrada para esta venda. Confira as filiais no Farmax.")
-        delivery = _record(deliveries[0])
+        delivery = deliveries[0]
         if normalize_farmax_id(delivery["cd_filial"]) != branch:
             raise FarmaxEvidenceError("Delivery is not in the configured branch")
-        sales = [_record(row) for row in conn.execute(text("SELECT " + self.SALE_FIELDS + " FROM VENDAS WHERE CD_VENDA=:id" + suffix), {"id": sale_id})]
-        context = self._sale_context(sales, branch, delivery)
-        return delivery, sales, context
+        return delivery
 
     @staticmethod
     def _sale_context(sales, branch, delivery=None):
@@ -570,13 +575,34 @@ class FarmaxRepository:
                         result.append(FarmaxSale(cd_venda=sale_id, status=None, evidence_complete=False))
             return result
 
+    def _detail_groups(self, conn, ids, branch):
+        """Contacts belong to the local branch. Keep multiple matches for review."""
+        for batch in self._sale_batches(conn, ids):
+            customers = {headers[0]["cd_cliente"] for _, _, headers in batch
+                         if len(headers) == 1 and headers[0]["cd_filial"] == int(branch)
+                         and headers[0]["cd_cliente"] is not None}
+            contacts = defaultdict(list)
+            if customers:
+                placeholders, params = self._build_in_clause_params(customers)
+                params["branch"] = int(branch)
+                query = text("SELECT CD_CLIENTE,FONE FROM CLIENTES WHERE CD_FILIAL=:branch "
+                             "AND CD_CLIENTE IN (" + placeholders + ")")
+                for customer, phone in conn.execute(query, params):
+                    contacts[customer].append(phone)
+            for key, sales, headers in batch:
+                yield key, sales, headers, contacts
+
     def fetch_deliveries_by_id(self, cd_vendas, pending_only=True):
+        if not cd_vendas:
+            return []
         valid = []
         since = self._journal.farmax_since if pending_only and self._journal else None
         with self._engine.connect() as conn:
-            for sale_id in cd_vendas:
+            branch = self._branch(conn)
+            for sale_id, sales, headers, phones in self._detail_groups(conn, cd_vendas, branch):
                 try:
-                    delivery, sales, context = self._snapshot(conn, sale_id)
+                    delivery = self._delivery_row(headers, branch)
+                    context = self._sale_context(sales, branch, delivery)
                     if pending_only:
                         # Also fence old SyncSource retries and overlapping log
                         # pages. Restoration of an existing mapping is separate.
@@ -591,13 +617,12 @@ class FarmaxRepository:
                     details = {(row["tempendereco"], row["tempreferencia"], str(row["hora"])) for row in sales}
                     if len(details) != 1:
                         raise FarmaxEvidenceError("Conflicting item address/reference/time values")
-                    contacts = conn.execute(text("SELECT FONE FROM CLIENTES WHERE CD_CLIENTE=:customer AND CD_FILIAL=:branch"),
-                                            {"customer": delivery["cd_cliente"], "branch": delivery["cd_filial"]}).fetchall()
+                    contacts = phones[delivery["cd_cliente"]]
                     if len(contacts) > 1:
                         raise FarmaxEvidenceError("Ambiguous composite customer identity")
                     address, reference, hour = next(iter(details))
                     data = dict(delivery, tempendereco=address, tempreferencia=reference, hora=hour,
-                                fone=contacts[0][0] if contacts else None, source_context=context)
+                                fone=contacts[0] if contacts else None, source_context=context)
                     valid.append(FarmaxDelivery.model_validate(data))
                 except (ValueError, TypeError) as error:
                     if not self._journal:

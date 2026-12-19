@@ -5,7 +5,9 @@ from contextlib import contextmanager
 import pytest
 from sqlalchemy import event, text
 
+from api.sync_journal import SyncJournal
 from connectors.farmax.cancellation import cancellation_progress
+from connectors.farmax.farmax_repository import FarmaxRepository
 from test_firebird_dialect import firebird  # noqa: F401
 
 
@@ -70,3 +72,49 @@ def test_status_groups_keep_ambiguities_and_log_evidence_local(farmax_stack):
     assert len(rows) == 11 and not rows[0].item_present
     decisions = [cancellation_progress([r for r in rows if r.id == key])["decision"] for key in range(123, 129)]
     assert decisions == ["ACTIVE", "UNRESOLVED", "UNRESOLVED", "CANCEL", "UNRESOLVED", "UNRESOLVED"]
+
+
+@pytest.mark.parametrize("backend", ["farmax_stack", "firebird"])
+def test_intake_and_restoration_read_bounded_pages(request, backend):
+    repo, engine = request.getfixturevalue(backend)
+    ids = seed_sales(engine, 101)
+    with engine.begin() as db:
+        db.execute(text("INSERT INTO CLIENTES VALUES(11,1,'222')"))
+        for table in ("ENTREGAS", "VENDAS"):
+            db.execute(text("UPDATE " + table + " SET CD_CLIENTE=11 WHERE CD_VENDA=124"))
+            db.execute(text("UPDATE " + table + " SET CD_CLIENTE=12 WHERE CD_VENDA=125"))
+        db.execute(text("UPDATE ENTREGAS SET STATUS='R' WHERE CD_VENDA=223"))
+    with selects(engine) as queries:
+        orders = repo.fetch_deliveries_by_id(ids[:100])
+    assert queries == {"PARAMETROS": 1, "VENDAS": 1, "ENTREGAS": 1, "CLIENTES": 1}
+    assert [row.sale_id for row in orders] == list(ids[:100])
+    assert [row.customer_contact for row in orders[:4]] == ["111", "222", None, "111"]
+    assert orders[1].source_context["customer_id"] == "11"
+    with selects(engine) as queries:
+        restored = repo.fetch_deliveries_by_id(ids + (123.0,), pending_only=False)
+    assert queries == {"PARAMETROS": 1, "VENDAS": 2, "ENTREGAS": 2, "CLIENTES": 2}
+    assert [row.sale_id for row in restored] == list(ids)
+    assert restored[:100] == orders
+
+
+def test_detail_review_does_not_poison_valid_neighbors(tmp_path, farmax_stack):
+    _, engine = farmax_stack
+    ids = seed_sales(engine, 7)
+    journal = SyncJournal(str(tmp_path / "intake.db"), "legacy|Farmax")
+    repo = FarmaxRepository(engine, journal)
+    journal.observe_source([("farmax:" + str(key), {"sale_id": str(key)}) for key in ids], None, True)
+    with engine.begin() as db:
+        db.execute(text("INSERT INTO ENTREGAS(CD_VENDA, CD_FILIAL) VALUES(124,2)"))
+        db.execute(text("UPDATE VENDAS SET TEMPENDERECO='other' WHERE CD_VENDA=125 AND ORDEM=2"))
+        db.execute(text("DELETE FROM ENTREGAS WHERE CD_VENDA=126"))
+        db.execute(text("UPDATE VENDAS SET CD_FILIAL=2 WHERE CD_VENDA=127 AND ORDEM=1"))
+        db.execute(text("ALTER TABLE CLIENTES RENAME TO PREVIOUS"))
+        db.execute(text("CREATE TABLE CLIENTES AS SELECT * FROM PREVIOUS"))
+        db.execute(text("INSERT INTO CLIENTES VALUES(11,1,'222'),(11,1,'333')"))
+        db.execute(text("UPDATE ENTREGAS SET CD_CLIENTE=11 WHERE CD_VENDA=128"))
+        db.execute(text("UPDATE VENDAS SET CD_CLIENTE=11 WHERE CD_VENDA=128"))
+    assert [row.sale_id for row in repo.fetch_deliveries_by_id(ids)] == [123, 129]
+    with journal._db() as db:
+        failed = dict(db._get_conn().execute("SELECT source_id,last_error FROM SyncSource WHERE last_error IS NOT NULL"))
+    assert set(failed) == {"farmax:" + str(i) for i in range(124, 129)}
+    assert failed["farmax:128"] == "Ambiguous composite customer identity"
