@@ -1,7 +1,6 @@
 import json
 
 from PyQt5.QtCore import QObject, QTimer, QThreadPool, pyqtSignal
-from api.sync_journal import SyncJournal
 from api.velide_gateway import freeze_gateway
 from config import TargetSystem
 from models.velide_delivery_models import Order
@@ -136,9 +135,10 @@ class DurableDeliveryDispatcher(QObject):
     def _standalone_address_rejection(self, row):
         # An address lookup failed before a legacy delivery was created.
         # Other review obligations still need to be visible on the dashboard.
-        return (not self.native and self.gateway.target == TargetSystem.FARMAX
+        from api.address_cases import rejection
+        return (self.gateway.target == TargetSystem.FARMAX
                 and row["cancellation"] == "NONE" and not row.get("source_review")
-                and SyncJournal.address_rejected(row))
+                and bool(rejection(row)))
 
     def _restored(self, rows, ticket):
         if not self._current(ticket):

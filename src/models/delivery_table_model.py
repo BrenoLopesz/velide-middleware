@@ -215,8 +215,8 @@ def sync_row_status(row) -> DeliveryRowStatus:
         if submission == "UNKNOWN":
             return DeliveryRowStatus.UNCONFIRMED
         if submission == "NEEDS_REVIEW":
-            if code in ("INVALID_ADDRESS", "AMBIGUOUS_ADDRESS", "ADDRESS_AMBIGUOUS",
-                        "ADDRESS_NOT_IDENTIFIED", "ADDRESS_TOO_BROAD"):
+            from api.address_cases import ADDRESS_CODES
+            if isinstance(code, str) and code in ADDRESS_CODES:
                 return DeliveryRowStatus.ADDRESS
             if row.get("job_id") and not row.get("external_id") and remote.get("retryable") is True:
                 return DeliveryRowStatus.RETRY_JOB

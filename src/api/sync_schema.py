@@ -3,7 +3,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 def migrate_sync_schema(conn, path):
@@ -117,6 +117,9 @@ def migrate_sync_schema(conn, path):
         if version < 8:
             conn.execute("ALTER TABLE SyncOrders ADD COLUMN projection_blocker TEXT")
             conn.execute("ALTER TABLE SyncOrders ADD COLUMN projection_since REAL")
+        if version < 9:
+            from api.address_cases import migrate
+            migrate(conn)
         conn.execute("PRAGMA user_version={}".format(SCHEMA_VERSION))
         conn.commit()
     except Exception:

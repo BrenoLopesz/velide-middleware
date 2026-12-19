@@ -118,6 +118,17 @@ class NativeApiConfig(BaseModel):
     connection_id: str
     timezone: str
     reconcile_interval_ms: int = Field(default=15000, ge=1000)
+    correction_web_url: str = "https://novo.velide.com.br"
+
+    @field_validator("correction_web_url")
+    @classmethod
+    def correction_origin(cls, value):
+        from urllib.parse import urlsplit
+        parsed = urlsplit(value)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+                or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+            raise ValueError("Informe a origem HTTPS do Velide.")
+        return value.rstrip("/")
 
     @field_validator("merchant_id", "connection_id")
     @classmethod

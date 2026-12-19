@@ -245,7 +245,7 @@ class FarmaxStrategy(IConnectableStrategy):
                 # The address rejection alone was hidden. A new cancellation
                 # conflict needs review, but must never trigger a dispatch.
                 order = Order.model_validate(result["conflict_payload"])
-                order.ui_status_hint = DeliveryRowStatus.ERROR
+                order.ui_status_hint = DeliveryRowStatus.CANCEL_REVIEW
                 self.order_restored.emit(order, result["external_id"])
             elif result.get("request_cancel"):
                 self.cancellation_committed.emit(internal_id, result)

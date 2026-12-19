@@ -337,6 +337,11 @@ class NativeReconciliationService(QObject):
             if row:
                 state = dict(state, _sync_status=sync_row_status(row), _projection_outcome=row.get("projection_outcome"),
                              _projection_reason=row.get("projection_reason"))
+            from api.address_cases import rejection
+            if (self.target == TargetSystem.FARMAX and row.get("cancellation") == "NONE"
+                    and not row.get("source_review") and rejection(row)):
+                self.order_state.emit(dict(state, _address_case=True))
+                continue
             if row and row["payload"] and (
                 (row["submission"] != "TERMINAL"
                  and row["cancellation"] != "ACKNOWLEDGED")
