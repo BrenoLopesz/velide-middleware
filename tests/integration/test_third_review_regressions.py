@@ -51,11 +51,11 @@ def test_t2_both_publication_signals_keep_source_hold_visible(stack,status):
     for _ in range(2):  # normal publication and a restart-equivalent reconstruction
         rows = journal.journal.native_states([state],farmax=False)
         reconciler._publish([state],rows)
-        assert table._data[0].status == DeliveryRowStatus.ERROR
+        assert table._data[0].status == DeliveryRowStatus.REVIEW
         assert service.get_order("cds-1") is not None
         assert "conflicts" in journal.journal.get_order("cds-1")["last_error"]
     service._dispatcher._restored(journal.journal.restore(),service._dispatcher._ticket())
-    assert table._data[0].status == DeliveryRowStatus.ERROR
+    assert table._data[0].status == DeliveryRowStatus.REVIEW
 
 
 def test_native_poll_repeats_error_status_but_not_notifications(stack):
@@ -68,7 +68,7 @@ def test_native_poll_repeats_error_status_but_not_notifications(stack):
     for revision in ("1", "2", "3"):
         state["revision"] = revision
         reconciler._publish([state], journal.journal.native_states([state], farmax=False))
-        assert table._data[0].status == DeliveryRowStatus.ERROR
+        assert table._data[0].status == DeliveryRowStatus.ADDRESS
     assert failed == [("cds-1", state["error"])]
     service.on_native_state(dict(state, error=None, code=None, importStatus="PROCESSING"))
     service.on_native_state(state)
@@ -103,6 +103,9 @@ def test_t1_hold_blocks_retry_before_any_worker_is_created(stack,qtbot,monkeypat
 @pytest.mark.parametrize("conflict",[True,False])
 def test_t1_retry_preflight_rechecks_hold_before_transport(stack,qtbot,monkeypatch,conflict):
     journal,service,_,_,gateway = stack
+    journal.journal.native_states([dict(externalOrderId="cds-1", found=True, jobId="job", importStatus="FAILED",
+        deliveryId=None, deliveryStatus=None, deleted=False, cancellation="NONE", revision="1",
+        error="service unavailable", retryable=True)], farmax=False)
     calls = []
     class Client:
         async def __aenter__(self): return self
@@ -130,4 +133,4 @@ def test_acceptance_receipt_does_not_hide_hold(stack,qtbot):
     service._on_import_accepted("cds-1","job")
     journal.pool.waitForDone()
     qtbot.wait(10)
-    assert table._data[0].status == DeliveryRowStatus.ERROR
+    assert table._data[0].status == DeliveryRowStatus.REVIEW

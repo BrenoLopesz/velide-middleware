@@ -225,7 +225,7 @@ class DurableDeliveryDispatcher(QObject):
             return
         if row.get("payload"):
             recovered = Order.model_validate(json.loads(row["payload"]))
-            recovered.ui_status_hint = sync_row_status(row)
+            recovered.ui_status_hint = sync_row_status(dict(row, submission="SUBMITTING") if row["operation"] == "ADD" else row)
             self.order_restored.emit(recovered, row["external_id"])
         store = getattr(gateway, "recovery_store", None)
         if not self.native and row["operation"] == "ADD" and store is not None:
@@ -357,11 +357,12 @@ class DurableDeliveryDispatcher(QObject):
                 self.task_failed.emit(row["internal_id"], error["message"])
             self._release(ticket)
         args = (row["internal_id"], row["operation"], error["message"], row["attempts"])
-        if not self.native and error.get("code") == "INVALID_ADDRESS" and not error["retryable"]:
-            args += ("INVALID_ADDRESS",)
+        if error.get("code") and not error["retryable"] and row["operation"] == "ADD":
+            args += (error["code"],)
         if error["retryable"]:
             config = config or self.gateway.config
-            args += (max(1, config.add_delivery_max_retries), config.add_delivery_initial_delay, config.add_delivery_backoff_factor)
+            args += (max(1, config.add_delivery_max_retries), config.add_delivery_initial_delay,
+                     config.add_delivery_backoff_factor, error.get("code"))
         self.journal.submit(method, *args, success=committed, failure=lambda message: self._storage_error(message, ticket))
 
     def _release(self, ticket):

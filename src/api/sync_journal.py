@@ -950,7 +950,9 @@ class SyncJournal:
                          (self.scope, internal_id))
             return True
 
-    def failed(self, internal_id, operation, error, attempt=None, max_attempts=None, initial_delay=2, backoff_factor=2):
+    def failed(self, internal_id, operation, error, attempt=None, max_attempts=None, initial_delay=2, backoff_factor=2, code=None):
+        if operation == "ADD" and code:
+            error = encode({"code": code, "message": error})
         with self._db() as db:
             conn = db._get_conn()
             row = self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=? AND internal_id=?", (internal_id,))[0]
@@ -1246,7 +1248,7 @@ class SyncJournal:
                                  (DeliveryStatus.DELIVERED.value, row[0]))
             return True
 
-    def retry_work(self, internal_id):
+    def retry_work(self, internal_id, from_table=False):
         if not self._executable(internal_id):
             raise ValueError("A sincronização deve usar a conexão proprietária e resolver a revisão do pedido.")
         with self._db() as db:
@@ -1255,6 +1257,10 @@ class SyncJournal:
             if not rows:
                 raise ValueError("Unknown local order")
             row = rows[0]
+            if from_table:
+                from models.delivery_table_model import DeliveryRowStatus, sync_row_status
+                if sync_row_status(row) != DeliveryRowStatus.RETRY_JOB:
+                    raise ValueError("Esta entrega não permite uma nova tentativa manual.")
             if row["source_review"]:
                 raise ValueError("Resolve the source review explicitly before retrying synchronization")
             if row["cancellation"] == "CONFLICT":

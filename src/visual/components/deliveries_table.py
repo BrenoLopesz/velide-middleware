@@ -88,8 +88,13 @@ class DeliveriesTable(QTableView):
             return
         if not self.retry_enabled:
             return
+        if self._model.index(index.row(), 1).data() != DeliveryRowStatus.RETRY_JOB.value:
+            menu.addAction("Nova tentativa manual indisponível").setEnabled(False)
+            menu.exec_(self.viewport().mapToGlobal(position))
+            return
         action = menu.addAction("Tentar sincronização novamente")
-        if menu.exec_(self.viewport().mapToGlobal(position)) == action and index.isValid():
+        if (menu.exec_(self.viewport().mapToGlobal(position)) == action and index.isValid()
+                and self._model.index(index.row(), 1).data() == DeliveryRowStatus.RETRY_JOB.value):
             self.retry_requested.emit(index.data(Qt.UserRole))
 
     def configure_table(self):
