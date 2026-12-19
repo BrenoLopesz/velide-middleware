@@ -401,3 +401,15 @@ dirty identities remaining, including locally queued orders. Feed progress trigg
 a lifecycle-fenced readiness check against one durable SQLite snapshot. An
 invalidated checkpoint is reloaded from SQLite, and retired callbacks cannot release
 a replacement pass or announce recovery for it.
+### Pré-venda em aberto no Farmax
+
+`farmax.checkout_warning_minutes` define o aviso da loja em minutos (padrão
+30; de 1 a 10080). A saída pode ocorrer antes do caixa. **Aguardando caixa**
+significa que o Velide confirmou a entrega, mas o Farmax ainda tem uma
+pré-venda aberta. **Conferir pré-venda** pede que a loja confira o número e o
+fechamento no Farmax. Se a venda não for convertida, confira o cancelamento ou
+a correção da rota na origem e acione o suporte. Não reenvie o pedido.
+
+O tempo desde a primeira espera é preservado ao reiniciar. O aviso não altera
+vendas, pagamentos, notas, cancelamentos ou prazos de migração. Mudanças na
+origem antecipam a conferência. Sem mudança, o intervalo cresce até 15 minutos.
