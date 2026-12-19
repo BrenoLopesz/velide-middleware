@@ -34,11 +34,11 @@ def payload(created="2026-11-11T11:00:00"):
 
 
 @pytest.mark.parametrize("submission,external,error,expected",[
-    ("QUEUED",None,None,DeliveryRowStatus.SENDING),
+    ("QUEUED",None,None,DeliveryRowStatus.ACKNOWLEDGE),
     ("ACCEPTED",None,None,DeliveryRowStatus.PROCESSING),
     ("IMPORTED","remote",None,DeliveryRowStatus.ADDED),
-    ("NEEDS_REVIEW",None,"source changed",DeliveryRowStatus.ERROR),
-    ("TERMINAL","remote","source changed",DeliveryRowStatus.ERROR),
+    ("NEEDS_REVIEW",None,"source changed",DeliveryRowStatus.REVIEW),
+    ("TERMINAL","remote","source changed",DeliveryRowStatus.REVIEW),
 ])
 def test_r1_real_restoration_signals_and_table_are_enum_typed(tmp_path,qtbot,submission,external,error,expected):
     journal = SyncJournalService(str(tmp_path/"restore.db"),"test",source_timezone="America/Sao_Paulo")
