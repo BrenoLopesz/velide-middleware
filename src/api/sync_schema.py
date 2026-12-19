@@ -3,6 +3,8 @@ import os
 import sqlite3
 from pathlib import Path
 
+SCHEMA_VERSION = 7
+
 
 def migrate_sync_schema(conn, path):
     # The version decision belongs inside the write lock. Another first opener
@@ -10,7 +12,7 @@ def migrate_sync_schema(conn, path):
     conn.execute("BEGIN IMMEDIATE")
     try:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version > 6:
+        if version > SCHEMA_VERSION:
             raise RuntimeError("Synchronization database is newer than this application")
         if version == 0:
             if path != ":memory:" and conn.execute("SELECT 1 FROM DeliveryMapping UNION ALL SELECT 1 FROM DeliverymenMapping LIMIT 1").fetchone():
@@ -108,7 +110,11 @@ def migrate_sync_schema(conn, path):
             # Require a fresh authoritative snapshot before using the new writer.
             conn.execute("UPDATE SyncEffects SET state='SUPERSEDED' WHERE scope LIKE '%|Farmax|%'")
             conn.execute("UPDATE SyncOrders SET effect_authority=NULL WHERE scope LIKE '%|Farmax|%'")
-        conn.execute("PRAGMA user_version=6")
+        if version < 7:
+            conn.execute("ALTER TABLE SyncFarmaxEvents ADD COLUMN repeats INTEGER NOT NULL DEFAULT 0")
+            conn.execute("ALTER TABLE SyncFarmaxEvents ADD COLUMN last_seen TEXT")
+            conn.execute("CREATE INDEX sync_farmax_latest ON SyncFarmaxEvents(scope,internal_id,sequence)")
+        conn.execute("PRAGMA user_version={}".format(SCHEMA_VERSION))
         conn.commit()
     except Exception:
         conn.rollback()
