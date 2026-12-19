@@ -147,6 +147,8 @@ def test_rejected_unknown_order_is_not_published(reconciler):
 
 def test_refresh_waits_for_all_batches_before_reloading(reconciler, qtbot):
     h = reconciler
+    finished = []
+    h.service.sync_finished.connect(finished.append)
     start(h)
     first = load_orders(h, count=101)
     h.service.trigger_reconciliation()
@@ -154,8 +156,10 @@ def test_refresh_waits_for_all_batches_before_reloading(reconciler, qtbot):
     assert h.journal.count("active_orders") == 1
     assert len(h.workers) == 2
     assert h.workers[-1].args == (["100"],)
+    assert not finished
 
     complete_read(h, h.workers[-1], revision=2)
+    assert finished == [101]
     qtbot.waitUntil(lambda: h.journal.count("active_orders") == 2)
     load_orders(h, count=0)
     QCoreApplication.processEvents()

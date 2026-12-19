@@ -101,6 +101,12 @@ class DashboardPresenter(QObject):
             # A profile can connect while the courier setup screen is still open.
             # Create the indicator before any socket state can reach the presenter.
             self._dashboard_view.footer_enabled = True
+            footer = self._dashboard_view.footer
+            self._services.reconciliation.sync_finished.connect(footer.read_success)
+            self._services.reconciliation.sync_error.connect(footer.read_failed)
+            self._services.websockets.incomplete_update.connect(footer.read_failed)
+            self._services.websockets.incomplete_update.connect(
+                lambda _: self._services.reconciliation.trigger_reconciliation())
             self._dashboard_view.deliverymen_settings_clicked.connect(
                 self._services.deliverymen_retriever.request_deliverymen_mapping_screen
             )

@@ -20,6 +20,8 @@ class VelideWebsocketsService(QObject):
     sig_connected = pyqtSignal()
     sig_disconnected = pyqtSignal()
     sig_error = pyqtSignal()
+    incomplete_update = pyqtSignal(str)
+    access_refused = pyqtSignal(str)
 
     # Data Signal
     action_received = pyqtSignal(LatestAction)
@@ -55,7 +57,7 @@ class VelideWebsocketsService(QObject):
         if self._rollout_paused:
             return
         if self.is_running:
-            self.logger.warning(
+            self.logger.debug(
                 "Tentativa de iniciar o WebSocket Service, mas ele já foi iniciado."
             )
             return
@@ -79,7 +81,8 @@ class VelideWebsocketsService(QObject):
         # Connect Status & Error Signals
         self._worker.signals.connection_state_changed.connect(self._dispatch_status_signal)
         # CHANGED: Connect directly to the signal that accepts string
-        self._worker.signals.error_occurred.connect(lambda _: self.sig_error.emit())
+        self._worker.signals.error_occurred.connect(
+            lambda message: self._socket_error(message) if worker is self._worker and not self._rollout_paused else None)
         
         # Launch in background thread
         self._thread_pool.start(self._worker)
@@ -94,6 +97,19 @@ class VelideWebsocketsService(QObject):
             self._worker.stop()
         else:
             self.logger.debug("Stop chamado, mas nenhum worker está ativo.")
+
+    def _socket_error(self, message):
+        if message == "INCOMPLETE_UPDATE":
+            self.incomplete_update.emit(message)
+            notice = "O Velide enviou dados incompletos. A lista pode estar desatualizada."
+        else:
+            self.sig_error.emit()
+            if message == "Acesso ao canal do Velide recusado.":
+                notice = "Acesso às atualizações recusado. Confira as permissões da loja."
+                self.access_refused.emit(notice)
+            else:
+                notice = "Atualizações em tempo real interrompidas. Confira a conexão com o Velide."
+        self.logger.warning("Socket: %s", message, extra={"user_message": notice})
 
     def _dispatch_status_signal(self, state: ConnectionState):
         """

@@ -15,6 +15,7 @@ class NativeReconciliationService(QObject):
     order_state = pyqtSignal(dict)
     order_restored = pyqtSignal(Order, object)
     sync_error = pyqtSignal(str)
+    sync_finished = pyqtSignal(int)
     recovery_ready = pyqtSignal()
 
     def __init__(self, gateway, journal, target):
@@ -40,6 +41,9 @@ class NativeReconciliationService(QObject):
         self._initializing = False
         self._rollout_paused = False
         self.change_feed = None
+        self._audit_ok = False
+        self._feed_current = False
+        self._read_count = 0
         self._recovery_announced = False
         self._recovery_check = None
         self._recovery_recheck = False
@@ -60,6 +64,7 @@ class NativeReconciliationService(QObject):
         if self._rollout_paused or self._running:
             return
         self._running = True
+        self._audit_ok = self._feed_current = False
         self._generation += 1
         self._lifecycle += 1
         self._initialized = self._initializing = False
@@ -289,6 +294,7 @@ class NativeReconciliationService(QObject):
         if not self._current(ticket):
             return
         ids = [row["internal_id"] for row in rows]
+        self._read_count = len(ids)
         self._batches = [ids[i:i+100] for i in range(0, len(ids), 100)]
         self._next(ticket)
 
@@ -297,6 +303,9 @@ class NativeReconciliationService(QObject):
             return
         if not self._batches:
             self._finish_pass()
+            self._audit_ok = True
+            if self.change_feed is None and self._read_count or self._feed_current and self._recovery_announced:
+                self.sync_finished.emit(self._read_count)
             return
         worker = NativeApiWorker(self.gateway, "order_states", self._batches.pop(0))
         worker.signals.result.connect(lambda states: self._received(states, ticket))
@@ -353,7 +362,13 @@ class NativeReconciliationService(QObject):
                 self.order_restored.emit(order, row["external_id"])
             self.order_state.emit(state)
 
+    def feed_freshness(self, current):
+        self._feed_current = current
+        if current and self._audit_ok and self._recovery_announced and self._running:
+            self.sync_finished.emit(self._read_count)
+
     def _error(self, error):
+        self._audit_ok = False
         # Retain failed work, but a burst of notifications must not spin retries.
         self._refresh_pending = True
         self._finish_pass(delay=self.timer.interval())
