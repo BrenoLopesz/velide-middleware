@@ -171,7 +171,7 @@ begin
     begin
       if not CreateDir(TempInstallerDir) then
       begin
-        MsgBox('Failed to create temporary update directory. Installation cannot continue.', mbError, MB_OK);
+        SuppressibleMsgBox(CustomMessage('PrepareUpdateError'), mbError, MB_OK, IDOK);
         Result := False;
         Exit;
       end;
@@ -186,7 +186,7 @@ var
 begin
   FileName := FarmaxFileInput.Text;
   // GetOpenFileName parameters: Handle, Title, InitialDir, Filter, OutputVar
-  if GetOpenFileName(CustomMessage('FarmaxSelectDBTitle'), FileName, '', 'Firebird Database (*.fdb)|*.fdb|All Files (*.*)|*.*', FileName) then
+  if GetOpenFileName(CustomMessage('FarmaxSelectDBTitle'), FileName, '', CustomMessage('FarmaxFileFilter'), 'fdb') then
   begin
     FarmaxFileInput.Text := FileName;
   end;
@@ -196,9 +196,21 @@ end;
 // INITIALIZE WIZARD
 // Creates the custom UI pages (System Selection & CDS Config).
 // ---------------------------------------------------------------------------------
+procedure FarmaxField(const Key: String; Input: TEdit; Y, InputWidth: Integer);
+var
+  Caption: TNewStaticText;
+begin
+  Caption := TNewStaticText.Create(FarmaxConfigPage);
+  Caption.Parent := FarmaxConfigPage.Surface;
+  Caption.Caption := CustomMessage(Key);
+  Caption.SetBounds(0, Y, FarmaxConfigPage.SurfaceWidth, ScaleY(16));
+  Input.Parent := FarmaxConfigPage.Surface;
+  Input.SetBounds(0, Y + ScaleY(17), InputWidth, ScaleY(21));
+end;
+
 procedure InitializeWizard();
 var 
-  Y: Integer;
+  W: Integer;
 begin
   // 1. System Selection Page
   SystemSelectionPage := CreateCustomPage(wpSelectTasks, CustomMessage('IntegrationConfigTitle'), CustomMessage('IntegrationConfigDescription'));
@@ -242,59 +254,27 @@ begin
   CDSFolderNote.Font.Color := clGray;
 
   // 3. Farmax Configuration Page
-  FarmaxConfigPage := CreateCustomPage(SystemSelectionPage.ID, 'Farmax Configuration', 'Configure database connection settings.');
-
-  Y := ScaleY(10);
-  
-  // Host
-  TNewStaticText.Create(FarmaxConfigPage).Parent := FarmaxConfigPage.Surface;
-  TNewStaticText(FarmaxConfigPage.Surface.Controls[FarmaxConfigPage.Surface.ControlCount - 1]).Caption := CustomMessage('FarmaxHostLabel');
-  TNewStaticText(FarmaxConfigPage.Surface.Controls[FarmaxConfigPage.Surface.ControlCount - 1]).SetBounds(ScaleX(0), Y, ScaleX(150), ScaleY(20));
-  
+  FarmaxConfigPage := CreateCustomPage(SystemSelectionPage.ID, CustomMessage('FarmaxConfigTitle'), CustomMessage('FarmaxConfigDescription'));
+  W := FarmaxConfigPage.SurfaceWidth;
   FarmaxHostInput := TEdit.Create(FarmaxConfigPage);
-  FarmaxHostInput.Parent := FarmaxConfigPage.Surface;
-  FarmaxHostInput.SetBounds(ScaleX(160), Y - 3, ScaleX(250), ScaleY(21));
+  FarmaxField('FarmaxHostLabel', FarmaxHostInput, 0, W);
   FarmaxHostInput.Text := 'localhost'; // Reasonable default
 
-  Y := Y + ScaleY(35);
-
-  // Database File
-  TNewStaticText.Create(FarmaxConfigPage).Parent := FarmaxConfigPage.Surface;
-  TNewStaticText(FarmaxConfigPage.Surface.Controls[FarmaxConfigPage.Surface.ControlCount - 1]).Caption := CustomMessage('FarmaxFileLabel');
-  TNewStaticText(FarmaxConfigPage.Surface.Controls[FarmaxConfigPage.Surface.ControlCount - 1]).SetBounds(ScaleX(0), Y, ScaleX(150), ScaleY(20));
-
   FarmaxFileInput := TEdit.Create(FarmaxConfigPage);
-  FarmaxFileInput.Parent := FarmaxConfigPage.Surface;
-  FarmaxFileInput.SetBounds(ScaleX(160), Y - 3, ScaleX(175), ScaleY(21));
+  FarmaxField('FarmaxFileLabel', FarmaxFileInput, ScaleY(46), W - ScaleX(90));
 
   FarmaxBrowseButton := TButton.Create(FarmaxConfigPage);
   FarmaxBrowseButton.Parent := FarmaxConfigPage.Surface;
-  FarmaxBrowseButton.SetBounds(ScaleX(340), Y - 3, ScaleX(70), ScaleY(21));
+  FarmaxBrowseButton.SetBounds(W - ScaleX(84), ScaleY(63), ScaleX(84), ScaleY(21));
   FarmaxBrowseButton.Caption := CustomMessage('BrowseCaption');
   FarmaxBrowseButton.OnClick := @FarmaxBrowseClick; // We will define this next
 
-  Y := Y + ScaleY(35);
-
-  // User
-  TNewStaticText.Create(FarmaxConfigPage).Parent := FarmaxConfigPage.Surface;
-  TNewStaticText(FarmaxConfigPage.Surface.Controls[FarmaxConfigPage.Surface.ControlCount - 1]).Caption := CustomMessage('FarmaxUserLabel');
-  TNewStaticText(FarmaxConfigPage.Surface.Controls[FarmaxConfigPage.Surface.ControlCount - 1]).SetBounds(ScaleX(0), Y, ScaleX(150), ScaleY(20));
-
   FarmaxUserInput := TEdit.Create(FarmaxConfigPage);
-  FarmaxUserInput.Parent := FarmaxConfigPage.Surface;
-  FarmaxUserInput.SetBounds(ScaleX(160), Y - 3, ScaleX(250), ScaleY(21));
+  FarmaxField('FarmaxUserLabel', FarmaxUserInput, ScaleY(92), W);
   FarmaxUserInput.Text := 'SYSDBA'; // Standard Firebird default
 
-  Y := Y + ScaleY(35);
-
-  // Password
-  TNewStaticText.Create(FarmaxConfigPage).Parent := FarmaxConfigPage.Surface;
-  TNewStaticText(FarmaxConfigPage.Surface.Controls[FarmaxConfigPage.Surface.ControlCount - 1]).Caption := CustomMessage('FarmaxPasswordLabel');
-  TNewStaticText(FarmaxConfigPage.Surface.Controls[FarmaxConfigPage.Surface.ControlCount - 1]).SetBounds(ScaleX(0), Y, ScaleX(150), ScaleY(20));
-
   FarmaxPassInput := TNewEdit.Create(FarmaxConfigPage);
-  FarmaxPassInput.Parent := FarmaxConfigPage.Surface;
-  FarmaxPassInput.SetBounds(ScaleX(160), Y - 3, ScaleX(250), ScaleY(21));
+  FarmaxField('FarmaxPasswordLabel', FarmaxPassInput, ScaleY(138), W);
   FarmaxPassInput.Text := 'masterkey'; // Standard Firebird default
 end;
 
@@ -336,6 +316,16 @@ end;
 // NEXT BUTTON VALIDATION
 // Validates user input before proceeding to the next page.
 // ---------------------------------------------------------------------------------
+function RequiredField(Input: TEdit; const MessageKey: String): Boolean;
+begin
+  Result := Trim(Input.Text) <> '';
+  if not Result then
+  begin
+    MsgBox(CustomMessage(MessageKey), mbError, MB_OK);
+    WizardForm.ActiveControl := Input;
+  end;
+end;
+
 function NextButtonClick(CurPageID: Integer): Boolean;
 begin
   Result := True;
@@ -343,11 +333,9 @@ begin
   // Validate Farmax Inputs
   if CurPageID = FarmaxConfigPage.ID then
   begin
-    if (Trim(FarmaxHostInput.Text) = '') or (Trim(FarmaxFileInput.Text) = '') or (Trim(FarmaxUserInput.Text) = '') then
-    begin
-      MsgBox(CustomMessage('FarmaxErrorMissing'), mbError, MB_OK);
-      Result := False;
-    end;
+    Result := RequiredField(FarmaxHostInput, 'FarmaxHostRequired');
+    if Result then Result := RequiredField(FarmaxFileInput, 'FarmaxFileRequired');
+    if Result then Result := RequiredField(FarmaxUserInput, 'FarmaxUserRequired');
   end;
   
   // Note: We do not check IsUpgrade here because ShouldSkipPage
@@ -402,7 +390,7 @@ begin
     // create native onboarding config, even if config disappears during Setup.
     if (not IsFreshInstall) and (not FileExists(ConfigPath)) then
     begin
-       RaiseException('Existing config.yml is missing. Restore the installation configuration before continuing.');
+       RaiseException(CustomMessage('MissingConfig'));
     end;
 
     // Only create config if it doesn't exist (Standard Install or First Run)
@@ -453,10 +441,10 @@ begin
         if SaveStringsToUTF8File(ConfigPath, FileContent, False) then
           Log('Config generated successfully.')
         else
-          RaiseException('Error saving native setup configuration.');
+          RaiseException(CustomMessage('CreateConfigError'));
       end
       else
-        RaiseException('Error reading native setup configuration template.');
+        RaiseException(CustomMessage('CreateConfigError'));
     end
     else
     begin
@@ -475,7 +463,7 @@ begin
   Result := (not FreshInstall) and FileExists(ConfigPath);
   if not Result then Exit;
   if not LoadStringsFromFile(ConfigPath, Lines) then
-    RaiseException('Cannot read the preserved installation configuration.');
+    RaiseException(CustomMessage('ReadConfigError'));
 
   // The installer writes this top-level scalar marker. Recognize plain/quoted
   // scalars and inline comments without matching nested keys or commented text.
@@ -522,9 +510,9 @@ begin
   Result := '';
   IsFreshInstall := (not IsUpgrade) and (not HasInstallationEvidence());
   if IsUpgrade and not InstalledConfigExists() then
-    Result := 'Existing config.yml was not found in the update destination. The installation settings must be preserved.'
+    Result := CustomMessage('MissingConfig')
   else if (not IsFreshInstall) and not InstalledConfigExists() then
-    Result := 'Existing installation found without config.yml. Restore its configuration; native setup cannot replace it.'
+    Result := CustomMessage('MissingConfig')
   else if IsFreshInstall and WizardSilent() then
-    Result := 'A fresh installation requires interactive ERP configuration before native onboarding.';
+    Result := CustomMessage('InteractiveSetupRequired');
 end;
