@@ -189,14 +189,17 @@ def test_erp_observation_retries_without_mutating_source(journal, qtbot, farmax_
     updater.update_failed.connect(lambda *args: errors.append(args))
     updater.update_success.connect(lambda *args: successes.append(args))
     updater.start()
-    qtbot.waitUntil(lambda: bool(errors))
-    assert not successes
+    from models.delivery_table_model import sync_row_status, DeliveryRowStatus
+    qtbot.waitUntil(lambda: bool(journal.get_order("123")["projection_reason"]), timeout=15000)
+    assert not successes and not errors
+    journal.native_states([remote_state("IN_TRANSIT")])
+    assert sync_row_status(service.journal.restore()[0]) == DeliveryRowStatus.LINK_COURIER
     assert journal.next_effect() is None  # in backoff, not acknowledged
     with SQLiteManager(journal.path) as db:
         db.add_mapping("courier", "5")
-        db._get_conn().execute("UPDATE SyncEffects SET retry_at=0")
-    updater._pump()
-    qtbot.waitUntil(lambda: successes == [("123", "IN_ROUTE")])
+    updater._mapping_saved()
+    qtbot.waitUntil(lambda: successes == [("123", "IN_ROUTE")], timeout=15000)
+    assert journal.get_order("123")["projection_blocker"] is None
     updater.stop()
     service.pool.waitForDone()
     assert journal.next_effect() is None

@@ -58,6 +58,7 @@ class ElidingTooltipDelegate(QStyledItemDelegate):
 
 
 class DeliveriesTable(QTableView):
+    configure_courier = pyqtSignal()
     retry_requested = pyqtSignal(str)
 
     def __init__(self, parent=None):
@@ -68,13 +69,25 @@ class DeliveriesTable(QTableView):
         self.retry_enabled = False
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._retry_menu)
+        self.activated.connect(self._activate)
+
+    def _activate(self, index):
+        if index.isValid() and index.sibling(index.row(), 1).data() == DeliveryRowStatus.LINK_COURIER.value:
+            self.configure_courier.emit()
 
     def _retry_menu(self, position):
         # A rejection can remove this row while the menu's event loop is open.
         index = QPersistentModelIndex(self.indexAt(position))
-        if not self.retry_enabled or not index.isValid():
+        if not index.isValid():
             return
         menu = QMenu(self)
+        if self._model.index(index.row(), 1).data() == DeliveryRowStatus.LINK_COURIER.value:
+            action = menu.addAction("Configurar Entregadores")
+            if menu.exec_(self.viewport().mapToGlobal(position)) == action and index.isValid():
+                self._activate(self._model.index(index.row(), 1))
+            return
+        if not self.retry_enabled:
+            return
         action = menu.addAction("Tentar sincronização novamente")
         if menu.exec_(self.viewport().mapToGlobal(position)) == action and index.isValid():
             self.retry_requested.emit(index.data(Qt.UserRole))

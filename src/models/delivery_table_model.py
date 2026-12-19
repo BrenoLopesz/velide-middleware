@@ -22,6 +22,7 @@ class DeliveryIdNotFoundError(LookupError):
 
 
 class DeliveryRowStatus(Enum):
+    LINK_COURIER = "Vincular entregador"
     UNDEFINED = "Sem informação"
     ACKNOWLEDGE = "Reconhecido"
     SENDING = "Enviando..."
@@ -40,6 +41,7 @@ class DeliveryRowStatus(Enum):
 
 
 STATUS_DETAILS = {
+    DeliveryRowStatus.LINK_COURIER: "Abra Configurar Entregadores nesta conexão. Não reenvie o pedido.",
     DeliveryRowStatus.UNDEFINED: "Não foi possível identificar a situação da entrega.",
     DeliveryRowStatus.MISSING: (
         "A entrega não aparece na lista ativa do Velide. "
@@ -61,6 +63,7 @@ STATUS_DETAILS = {
 
 
 STATUS_COLORS: Dict[DeliveryRowStatus, Optional[QBrush]] = {
+    DeliveryRowStatus.LINK_COURIER: QBrush(QColor(190, 99, 0)),
     DeliveryRowStatus.UNDEFINED: None,
     DeliveryRowStatus.ACKNOWLEDGE: None,
     DeliveryRowStatus.SENDING: QBrush(QColor(0, 152, 210)),
@@ -100,6 +103,15 @@ def map_db_status_to_ui(db_status: DeliveryStatus) -> DeliveryRowStatus:
     return DB_TO_UI_MAP.get(db_status, DeliveryRowStatus.UNDEFINED)
 
 
+def projection_details(row):
+    facts = json.loads(row.get("effect_authority") or "{}").get("facts", {})
+    if row.get("projection_blocker") == "MAPPING_MISSING":
+        if facts.get("deliveryStatus") == "COMPLETED":
+            return "Entregue no Velide. Saída e retorno sem confirmação no Farmax."
+        return "Em rota no Velide. Saída pendente no Farmax."
+    return None
+
+
 def sync_row_status(row) -> DeliveryRowStatus:
     if row.get("last_error") or row.get("source_review") or row.get("submission") in ("NEEDS_REVIEW","UNKNOWN"):
         return DeliveryRowStatus.ERROR
@@ -109,6 +121,8 @@ def sync_row_status(row) -> DeliveryRowStatus:
         return DeliveryRowStatus.DELETING
     if row.get("cancellation") == "ACKNOWLEDGED":
         return DeliveryRowStatus.CANCELLED
+    if row.get("projection_blocker") == "MAPPING_MISSING":
+        return DeliveryRowStatus.LINK_COURIER
     if row.get("submission") in ("QUEUED","SUBMITTING","RETRY"):
         return DeliveryRowStatus.SENDING
     if row.get("submission") == "ACCEPTED":

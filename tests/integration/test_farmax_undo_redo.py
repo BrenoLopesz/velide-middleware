@@ -53,6 +53,39 @@ def test_committed_undo_redo_converges_and_preserves_original_times(tmp_path, fa
         assert journal.next_effect() is None
 
 
+def test_missing_link_survives_remote_completion_and_restart(tmp_path, farmax_stack, remote_state):
+    from connectors.farmax.errors import FarmaxMappingMissing
+    from models.delivery_table_model import DeliveryRowStatus, projection_details, sync_row_status
+    from test_farmax_delivery_repairs import pending
+
+    repo, engine = farmax_stack
+    pending(engine)
+    journal = seeded(tmp_path, repo)
+    with SQLiteManager(journal.path) as db:
+        db._get_conn().execute("DELETE FROM DeliverymenMapping")
+    for revision, status in enumerate(("IN_TRANSIT", "COMPLETED"), 1):
+        state = remote_state(status, revision=str(revision))
+        journal.native_states([state])
+        effect = journal.next_effect()
+        with pytest.raises(FarmaxMappingMissing) as missing:
+            apply(journal, repo)
+        assert journal.effect_result(effect["sequence"], str(missing.value), effect["generation"],
+                                     error_kind=missing.value.kind)
+        journal = SyncJournal(journal.path, journal.scope, source_timezone=ZONE)
+        journal.native_states([state])
+        row = journal.get_order("123")
+        assert sync_row_status(row) == DeliveryRowStatus.LINK_COURIER
+        assert ("retorno" in projection_details(row)) == (revision == 2)
+        assert journal.next_effect() is None
+    assert delivery(engine) == ("S", None, None, None)
+    with SQLiteManager(journal.path) as db:
+        db.add_mapping("courier", "5")
+    journal.wake_mapped_effects()
+    apply(journal, repo)
+    assert delivery(engine) == ("V", 5, "12:00:00", "13:00:00")
+    assert journal.next_effect() is None
+
+
 def test_waiting_requires_no_courier_and_restores_tracking(tmp_path, farmax_stack, remote_state):
     repo, engine = farmax_stack
     journal = seeded(tmp_path, repo)
