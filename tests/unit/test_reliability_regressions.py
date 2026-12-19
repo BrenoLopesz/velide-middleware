@@ -188,8 +188,21 @@ def test_large_partial_snapshot_summarizes_missing_without_archiving(qtbot, capl
     service._handle_snapshot_results({})
     assert len(missing) == 500
     assert len(caplog.messages) == 1 and "500" in caplog.messages[0]
+    from utils.log_messages import dashboard_message
+    assert dashboard_message(caplog.records[0]) == "Fora da lista ativa: 500. Aguardando confirmação do Velide."
     tracking.mark_as_missing.assert_not_called()
     tracking.update_status.assert_not_called()
+
+
+def test_route_with_no_courier_never_claims_a_local_departure(qtbot, caplog):
+    from utils.log_messages import dashboard_message
+    tracking = MagicMock()
+    tracking.get_active_cache_snapshot.return_value = [("4310", "remote", DeliveryStatus.ADDED)]
+    service = ReconciliationService(MagicMock(), tracking, api_config(), TargetSystem.FARMAX)
+    service._handle_snapshot_results({"remote": ("IN_TRANSIT", None)})
+    tracking.update_status.assert_not_called()
+    assert "4310" in dashboard_message(caplog.records[-1])
+    assert "confira o entregador" in dashboard_message(caplog.records[-1])
 
 
 def test_unavailable_client_emits_error_before_finished(qtbot):

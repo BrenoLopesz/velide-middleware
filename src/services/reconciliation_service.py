@@ -29,6 +29,7 @@ class RecoveryWorker(QRunnable):
         super().__init__()
         self.gateway, self.store, self.connector = gateway, store, connector
         self.generation = getattr(gateway, "generation", None)
+        self.write_failed = False
         self.signals = RecoverySignals()
 
     def run(self):
@@ -59,7 +60,11 @@ class RecoveryWorker(QRunnable):
             # Each committed delivery transaction carries complete obligations.
             # Resume them even when authentication or a later history read fails.
             # Conversely, an ERP outage must not prevent authoritative catch-up.
-            self.dispatch_pending()
+            try:
+                self.dispatch_pending()
+            except Exception:
+                self.write_failed = True
+                raise
 
     def dispatch_pending(self):
         if self.connector is None and self.store.pending():
@@ -85,6 +90,7 @@ class ReconciliationService(QObject):
                  reconciliation_config=None):
         super().__init__()
         self.logger = logging.getLogger(__name__)
+        self._worker = None
         self._gateway = gateway
         self.tracking_service = tracking_service
         self.config = reconciliation_config or ReconciliationConfig()
@@ -179,7 +185,9 @@ class ReconciliationService(QObject):
         try:
             self._refresh_tracking()
         except Exception as exc:
-            self._handle_error(str(exc))
+            self.logger.exception("Falha ao carregar a projeção persistida", extra={
+                "user_message": "Não foi possível atualizar a lista local. Confira as entregas no Velide."})
+            self.sync_error.emit(str(exc))
             return
         self.sync_finished.emit(count)
         if self._requested:
@@ -233,6 +241,10 @@ class ReconciliationService(QObject):
 
             expected_local_enum = map_velide_status_to_local(remote_status_str)
 
+            if expected_local_enum == DeliveryStatus.IN_PROGRESS and not remote_deliveryman_id:
+                self.logger.warning("Missing courier for %s", internal_id, extra={
+                    "user_message": f"Pedido {internal_id}: confira o entregador no Velide. Saída sem confirmação no Farmax."})
+                continue
             if expected_local_enum == DeliveryStatus.IN_PROGRESS and remote_deliveryman_id:
                 facts = snapshot_map[velide_id]
                 if len(facts) > 2:
@@ -244,11 +256,14 @@ class ReconciliationService(QObject):
                 continue
 
             if expected_local_enum != local_status:
-                self.logger.warning(
-                    f"Encontrado inconsistência em um pedido ({internal_id}). "
-                    f"Local: {local_status.name} -> Remoto: {remote_status_str}. "
-                    "Aplicando correções..."
-                )
+                label = {
+                    DeliveryStatus.ADDED: "aguarda saída",
+                    DeliveryStatus.DELIVERED: "consta como entregue",
+                    DeliveryStatus.CANCELLED: "consta como cancelado",
+                    DeliveryStatus.FAILED: "precisa de conferência",
+                }.get(expected_local_enum, "teve a situação alterada")
+                self.logger.info("Order %s: %s -> %s", internal_id, local_status.name, remote_status_str,
+                                 extra={"user_message": f"Pedido {internal_id}: {label} no Velide. Atualizando a lista local."})
 
                 # CRITICAL: We update the SERVICE, not the DB directly.
                 # This updates the in-memory cache AND triggers the async SQLite write.
@@ -264,6 +279,7 @@ class ReconciliationService(QObject):
             self.logger.warning(
                 "Entregas ausentes da lista ativa: %d (%s%s). Aguardando confirmação do Velide.",
                 missing_count, ", ".join(missing_sample), "…" if missing_count > len(missing_sample) else "",
+                extra={"user_message": f"Fora da lista ativa: {missing_count}. Aguardando confirmação do Velide."},
             )
         self._cleanup_cooldowns(current_time)
         self.logger.debug(f"Ciclo finalizado. {updates_count} correções aplicadas.")
@@ -294,6 +310,10 @@ class ReconciliationService(QObject):
             try:
                 self._refresh_tracking()
             except Exception:
-                self.logger.exception("Falha ao carregar a projeção persistida")
-        self.logger.error("Recuperação incompleta: %s", message)
+                self.logger.exception("Falha ao carregar a projeção persistida", extra={
+                    "user_message": "Não foi possível atualizar a lista local. Confira as entregas no Velide."})
+        write_failed = self.store is not None and getattr(self._worker, "write_failed", False)
+        notice = ("Atualização do Farmax pendente. Confira a situação da entrega antes de reenviar."
+                  if write_failed else "Não foi possível conferir as entregas no Velide. A lista pode estar desatualizada.")
+        self.logger.error("Recuperação incompleta: %s", message, extra={"user_message": notice})
         self.sync_error.emit(message)

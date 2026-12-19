@@ -48,8 +48,8 @@ class VelideActionHandler(QObject):
     def _handle_route_started(self, action: LatestAction):
         if not action.route or not action.route.deliveries or not action.deliveryman:
             self.logger.error(
-                "Não foi possível gerenciar uma rota iniciada. " \
-                "Dados necessários faltando."
+                "Missing route, deliveries or courier", extra={"user_message":
+                    "Faltam dados para registrar a saída no Farmax. Confira a rota e o entregador no Velide."}
             )
             return
 
@@ -69,8 +69,8 @@ class VelideActionHandler(QObject):
     def _handle_route_ended(self, action: LatestAction):
         if not action.route or not action.route.deliveries:
             self.logger.error(
-                "Não foi possível gerenciar uma rota finalizada. " \
-                "Dados necessários faltando."
+                "Missing completed route or deliveries", extra={"user_message":
+                    "Faltam dados para registrar o retorno no Farmax. Confira a rota no Velide."}
             )
             return
 
@@ -92,8 +92,8 @@ class VelideActionHandler(QObject):
     def _handle_deletion(self, action: LatestAction):
         if not action.delivery or not action.delivery.id:
             self.logger.error(
-                "Não foi possível gerenciar uma entrega deletada. " \
-                "Dados necessários faltando."
+                "Missing removed delivery", extra={"user_message":
+                    "Não foi possível identificar a entrega removida. Confira no Velide."}
             )
             return
         # 1. Translate External ID -> Internal ID
@@ -113,5 +113,5 @@ class VelideActionHandler(QObject):
                 "Uma entrega foi deletada no Velide, mas não está "
                 "registrada pela integração: %s. "
                 "Nenhuma ação será realizada.",
-                action.delivery.id
+                action.delivery.id, extra={"user_message": "Esta entrega do Velide não é acompanhada por esta conexão."}
             )
