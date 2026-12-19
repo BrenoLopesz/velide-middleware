@@ -413,3 +413,9 @@ a correção da rota na origem e acione o suporte. Não reenvie o pedido.
 O tempo desde a primeira espera é preservado ao reiniciar. O aviso não altera
 vendas, pagamentos, notas, cancelamentos ou prazos de migração. Mudanças na
 origem antecipam a conferência. Sem mudança, o intervalo cresce até 15 minutos.
+
+Se a leitura original ou o acompanhamento já identificou uma pré-venda `P` ou
+`E`, a transição para `S/N` pode ser parcial. A integração espera `CONCLUIDO=S`
+nos itens ativos antes do retorno, mesmo após reinício. É uma proteção para
+essa sequência de leituras, não uma suposição de que toda venda `S/N` é uma
+pré-venda. A saída não depende de emissão de nota ou de pagamento.

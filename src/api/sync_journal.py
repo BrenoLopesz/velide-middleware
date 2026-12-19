@@ -698,6 +698,14 @@ class SyncJournal:
             previous = json.loads(row["farmax_progress"] or "{}")
             expected = json.loads(row["source_context"]) if row["source_context"] else payload.get("source_context")
             evidence = correlate_progress(internal, expected, previous, progress, self._legacy_adopted(conn))
+            # Status can change before CONCLUIDO during checkout. Keep evidence
+            # across snapshots and execution changes, separate from sale identity.
+            if evidence["accepted"] and (
+                    (expected or {}).get("presale_observed") or previous.get("presale_observed")
+                    or row["projection_blocker"] == "CHECKOUT_PENDING"
+                    or any(item["status"] in ("P", "E") for snapshot in (previous, evidence)
+                           for item in snapshot.get("ledger", []))):
+                evidence["presale_observed"] = True
             if self._presale_void(conn, row, evidence, previous):
                 evidence.update(decision="CANCEL", presale_void=True,
                                 reason="Pré-venda de entrega cancelada no Farmax antes da saída.")
@@ -727,6 +735,8 @@ class SyncJournal:
                 # Physical removal has no delivery date. Preserve the original
                 # receipt identity; no writer will run for cancellation intent.
                 if current.get("delivery_date") is not None:
+                    if (payload.get("source_context") or {}).get("presale_observed"):
+                        current = dict(current, presale_observed=True)
                     payload["source_context"] = current
                     conn.execute("UPDATE SyncOrders SET payload=? WHERE scope=? AND internal_id=?", (encode(payload), self.scope, internal))
             request_cancel = False
@@ -1090,11 +1100,14 @@ class SyncJournal:
             if not self._executable(effect["internal_id"]):
                 return None
             payload = json.loads(effect["payload"])
-            order = self._rows(conn, "SELECT payload,source_context,farmax_progress FROM SyncOrders WHERE scope=? AND internal_id=?", (effect["internal_id"],))[0]
+            order = self._rows(conn, "SELECT payload,source_context,farmax_progress,projection_blocker FROM SyncOrders WHERE scope=? AND internal_id=?", (effect["internal_id"],))[0]
+            progress = json.loads(order["farmax_progress"] or "{}")
             source = (json.loads(order["source_context"]) if order["source_context"] else
-                      json.loads(order["farmax_progress"] or "{}").get("source_context") or
+                      progress.get("source_context") or
                       json.loads(order["payload"] or "{}").get("source_context"))
             if source:
+                if progress.get("presale_observed") or order["projection_blocker"] == "CHECKOUT_PENDING":
+                    source["presale_observed"] = True
                 payload["source_context"] = source
             payload["legacy_adopted"] = self._legacy_adopted(conn)
             effect["payload"] = encode(payload)
