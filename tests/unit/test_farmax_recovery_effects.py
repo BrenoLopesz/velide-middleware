@@ -15,8 +15,10 @@ def repository():
     engine = create_engine("sqlite://")
     with engine.begin() as db:
         db.execute(text("CREATE TABLE VELIDE_EFFECT_RECEIPTS (EFFECT_KEY TEXT PRIMARY KEY, PAYLOAD_HASH TEXT)"))
-        db.execute(text("CREATE TABLE ENTREGAS (CD_VENDA TEXT PRIMARY KEY,CD_ENTREGADOR TEXT,HORA_SAIDA TEXT,HORA_CHEGADA TEXT,STATUS TEXT)"))
-        db.execute(text("CREATE TABLE VENDAS (CD_VENDA TEXT,CONCLUIDO TEXT,STATUS TEXT,HORAFINAL TEXT)"))
+        db.execute(text("CREATE TABLE ENTREGAS (CD_VENDA TEXT PRIMARY KEY,CD_ENTREGADOR TEXT,HORA_SAIDA TEXT,HORA_CHEGADA TEXT,STATUS TEXT,CD_FILIAL INTEGER DEFAULT 1)"))
+        db.execute(text("CREATE TABLE VENDAS (CD_VENDA TEXT,CONCLUIDO TEXT,STATUS TEXT,HORAFINAL TEXT,CD_FILIAL INTEGER DEFAULT 1)"))
+        db.execute(text("CREATE TABLE PARAMETROS AS SELECT 1 AS CD_FILIAL"))
+        db.execute(text("CREATE TABLE VENDEDORES AS SELECT 42 AS CD_VENDEDOR,1 AS CD_FILIAL,'E' AS TIPO_FUNCIONARIO,'A' AS STATUS"))
         db.execute(text("INSERT INTO ENTREGAS(CD_VENDA) VALUES('1')"))
         db.execute(text("INSERT INTO VENDAS(CD_VENDA) VALUES('1')"))
     return FarmaxRepository(engine)
@@ -32,9 +34,9 @@ def effect(kind="COMPLETE_DELIVERY"):
 
 
 def test_idempotent_erp_receipt_and_recorded_time(repository):
-    repository.apply_integration_effect(effect("START_ROUTE"), "driver")
+    repository.apply_integration_effect(effect("START_ROUTE"), "42")
     repository.apply_integration_effect(effect())
-    repository.apply_integration_effect(effect("START_ROUTE"), "driver")
+    repository.apply_integration_effect(effect("START_ROUTE"), "42")
     repository.apply_integration_effect(effect())
     with repository._engine.connect() as db:
         assert db.execute(text("SELECT HORA_SAIDA,HORA_CHEGADA,STATUS FROM ENTREGAS")).fetchone() == (
@@ -90,7 +92,7 @@ def test_lost_dispatch_reply_can_be_confirmed_after_courier_mapping_removed(repo
 
     path = str(tmp_path / "mapping.db")
     with SQLiteManager(path) as db:
-        db.add_mapping("courier", "driver")
+        db.add_mapping("courier", "42")
     dispatch = dict(effect("START_ROUTE"), courierId="courier")
     updater = FarmaxDeliveryUpdater(repository, None, path)
     updater.apply_effect(dispatch)  # ERP committed; caller crashes before local confirmation.
@@ -101,5 +103,5 @@ def test_lost_dispatch_reply_can_be_confirmed_after_courier_mapping_removed(repo
     with repository._engine.connect() as db:
         assert db.execute(text("SELECT count(*) FROM VELIDE_EFFECT_RECEIPTS")).scalar() == 1
         assert db.execute(text("SELECT CD_ENTREGADOR,STATUS FROM ENTREGAS")).fetchone() == (
-            "driver", "R",
+            "42", "R",
         )

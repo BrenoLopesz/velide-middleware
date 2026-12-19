@@ -3,10 +3,17 @@ from types import SimpleNamespace
 
 from PyQt5.QtCore import QObject
 
+from connectors.farmax.identity import courier_key
+
 
 def choices(couriers):
     """Use the stable Farmax code even when two active names match."""
-    return {f"{item.name} · {item.id}": item.id for item in couriers}
+    options = {}
+    for item in couriers:
+        branch = getattr(item, "shared_branch", None)
+        label = f"{item.name} · {item.id}" + (f" · Filial {branch}" if branch else "")
+        options[label] = item.id
+    return options
 
 
 def validate_links(selected, saved, remote, local):
@@ -25,7 +32,7 @@ def validate_links(selected, saved, remote, local):
         links[courier] = available[label]
     # Include invisible/inactive couriers in the uniqueness check, and allow
     # explicit swaps. A blank selection never removes an existing link.
-    final = dict(saved, **links)
+    final = {key: courier_key(value) for key, value in dict(saved, **links).items()}
     if len(set(final.values())) != len(final):
         for label in selected.values():
             if list(final.values()).count(available[label]) > 1:
@@ -75,7 +82,7 @@ class DeliverymenMappingPresenter(QObject):
         self.screen.populate_table(
             source_items=remote or [],
             destination_options=[SimpleNamespace(name=label) for label in options],
-            default_mappings={key: by_id.get(value, "") for key, value in self.saved.items()},
+            default_mappings={key: by_id.get(courier_key(value), "") for key, value in self.saved.items()},
             headers=["Entregadores Velide", "Entregadores Farmax"],
         )
         self.screen.report("" if remote and local else "Confira as listas de entregadores: há uma lista vazia.")

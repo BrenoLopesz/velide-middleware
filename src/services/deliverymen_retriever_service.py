@@ -1,4 +1,5 @@
 import logging
+from connectors.farmax.identity import courier_key
 from typing import Dict, List, Optional, Tuple
 from api.velide_gateway import VelideGateway
 from config import ApiConfig, TargetSystem
@@ -71,7 +72,7 @@ class DeliverymenRetrieverService(QObject):
             (
                 local_deliveryman
                 for local_deliveryman in local_deliverymen
-                if local_deliveryman.id == internal_id
+                if courier_key(local_deliveryman.id) == courier_key(internal_id)
             ),
             None,
         )
@@ -109,7 +110,7 @@ class DeliverymenRetrieverService(QObject):
         local_deliverymen: List[BaseLocalDeliveryman],
     ) -> None:
         # 1. Create a set of valid local IDs for fast lookup
-        valid_local_ids = {d.id for d in local_deliverymen}
+        valid_local_ids = {courier_key(d.id) for d in local_deliverymen}
 
         # 2. Optimization: Convert the list of tuples to a Dict immediately.
         #    This solves the original bug and makes lookups instant (O(1)).
@@ -126,7 +127,7 @@ class DeliverymenRetrieverService(QObject):
                 return
 
             # Check 2: Is the mapped local ID actually valid?
-            if mapped_local_id not in valid_local_ids:
+            if courier_key(mapped_local_id) not in valid_local_ids:
                 # Case 2: Mapping exists, but the local_id is invalid/stale
                 self.mapping_is_incomplete.emit()
                 return

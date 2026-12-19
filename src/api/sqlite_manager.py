@@ -4,6 +4,7 @@ from typing import Optional, List, Tuple
 from enum import Enum
 from threading import RLock
 from api.sync_schema import migrate_sync_schema
+from connectors.farmax.identity import courier_key
 
 
 class DeliveryStatus(Enum):
@@ -298,12 +299,13 @@ class SQLiteManager:
                 current_local_id = existing_rows.get(v_id)
                 
                 # Condition: If it's new (None) OR the value is different
-                if current_local_id != new_local_id:
+                if courier_key(current_local_id) != courier_key(new_local_id):
                     to_insert.append((v_id, new_local_id))
 
             final_mapping = dict(conn.execute("SELECT velide_id,local_id FROM DeliverymenMapping"))
             final_mapping.update(mappings)
-            if len(set(incoming_ids)) != len(incoming_ids) or len(set(final_mapping.values())) != len(final_mapping):
+            if (len(set(incoming_ids)) != len(incoming_ids)
+                    or len({courier_key(code) for code in final_mapping.values()}) != len(final_mapping)):
                 raise ValueError("Courier mappings must be explicitly one-to-one")
 
             # 4. If nothing changed, return 0 immediately (Save DB write)
