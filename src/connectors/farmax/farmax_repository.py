@@ -13,7 +13,7 @@ from pydantic import ValidationError
 from sqlalchemy import text
 
 from connectors.farmax.identity import normalize_farmax_id
-from connectors.farmax.errors import FarmaxDeliveryMissing, FarmaxEvidenceError, FarmaxWaitingError, FarmaxMappingMissing
+from connectors.farmax.errors import FarmaxDeliveryMissing, FarmaxEvidenceError, FarmaxWaitingError, FarmaxMappingMissing, FarmaxCheckoutPending
 from connectors.farmax.sale_status import ACTIVE, PRESALE_TYPES, item_status
 from models.farmax_models import DeliveryLog, FarmaxDelivery, FarmaxDeliveryman, FarmaxSale
 from services.integration_recovery import RecoveryBlocked, digest, recorded_time
@@ -167,7 +167,7 @@ class FarmaxRepository:
         return context
 
     @staticmethod
-    def _ordinary_sale(sales, wait_for_active=False, completing=False):
+    def _ordinary_sale(sales, wait_for_active=False, completing=False, presale_observed=False):
         # C/D/I rows remain in identity/progress snapshots but are never revived.
         # CONCLUIDO and HORAFINAL are checkout-owned, independent of courier return.
         # SP_RETORNA_ENTREGAS excludes type D; it does not whitelist V/P/R/M.
@@ -183,8 +183,9 @@ class FarmaxRepository:
             if status in ACTIVE and row["tipo_venda"] != "D":
                 active.append(row)
         # Departure can precede checkout. Only Farmax can close a pré-venda.
-        if completing and any(row["status"] in PRESALE_TYPES for row in active):
-            raise FarmaxWaitingError("Aguardando a finalização da pré-venda no caixa do Farmax.")
+        if completing and any(row["status"] in PRESALE_TYPES
+                              or (presale_observed and row["concluido"] != "S") for row in active):
+            raise FarmaxCheckoutPending("Aguardando a finalização da pré-venda no caixa do Farmax.")
         if not active:
             if wait_for_active:
                 raise FarmaxWaitingError("Aguardando itens ativos para entrega no Farmax.")
@@ -300,7 +301,8 @@ class FarmaxRepository:
             context = snapshot[2]
             self._check_source_context(sale_id, context, expected, payload.get("legacy_adopted"))
             result = self._project(conn, sale_id, snapshot, operation, payload.get("courier_local_id"),
-                                   started.time(), completed.time() if completed else None, apply)
+                                   started.time(), completed.time() if completed else None, apply,
+                                   presale_observed=(expected or {}).get("presale_observed"))
             if authority_check is not None and not authority_check():
                 raise FarmaxWaitingError("A situação da rota mudou. A atualização do Farmax será refeita com os dados atuais.")
             return result
@@ -343,7 +345,8 @@ class FarmaxRepository:
             self._check_source_context(sale_id, context, payload.get("source_context"), payload.get("legacy_adopted"))
             # A restored Velide delivery can precede commercial restoration in
             # Farmax. Wait without writing or latching an identity-review hold.
-            active = self._ordinary_sale(sales, wait_for_active=True, completing=operation == "DONE")
+            active = self._ordinary_sale(sales, wait_for_active=True, completing=operation == "DONE",
+                presale_observed=(payload.get("source_context") or {}).get("presale_observed"))
             if delivery["status"] not in ("S", "R", "V"):
                 raise FarmaxEvidenceError("Unsupported delivery lifecycle state")
             before = {field: self._field_value(delivery, field) for field in desired}
@@ -436,7 +439,7 @@ class FarmaxRepository:
         value = row[field]
         return _clock(value) if value is not None and field.startswith("hora_") else value
 
-    def _project(self, conn, sale_id, snapshot, operation, courier, started, completed, apply):
+    def _project(self, conn, sale_id, snapshot, operation, courier, started, completed, apply, presale_observed=False):
         delivery, sales, context = snapshot
         if courier is None or not str(courier).strip():
             raise FarmaxMappingMissing("Verified historical courier mapping is missing")
@@ -450,7 +453,7 @@ class FarmaxRepository:
             raise FarmaxEvidenceError("Unsupported delivery lifecycle state")
         # An ERP return alone is never a synthetic Velide route completion.
         finish = operation == "DONE" or (status == "V" and completed is not None)
-        active = self._ordinary_sale(sales, completing=finish)
+        active = self._ordinary_sale(sales, completing=finish, presale_observed=presale_observed)
         if status == "V" and not finish:
             raise FarmaxWaitingError("Retorno registrado no Farmax. Aguardando a confirmação da entrega pelo Velide.")
         target = "V" if finish else "R"
@@ -484,7 +487,7 @@ class FarmaxRepository:
             current = [_record(row) for row in conn.execute(text("SELECT " + self.SALE_FIELDS + " FROM VENDAS WHERE CD_VENDA=:id"), {"id": sale_id})]
             if self._sale_context(current, context["branch_id"], delivery) != context:
                 raise FarmaxEvidenceError("Sale identity changed during delivery update")
-            for row in self._ordinary_sale(current, completing=True):
+            for row in self._ordinary_sale(current, completing=True, presale_observed=presale_observed):
                 if row["status"] == "V":
                     continue
                 type_predicate = "TIPO_VENDA IS NULL" if row["tipo_venda"] is None else "TIPO_VENDA=:sale_type"
@@ -570,6 +573,9 @@ class FarmaxRepository:
                         if delivery["status"] != "S":
                             raise FarmaxEvidenceError("Source delivery is no longer pending")
                         self._ordinary_sale(sales)
+                    if any(item_status(row["status"], row["concluido"], row["tipo_venda"]) in PRESALE_TYPES
+                           for row in sales):
+                        context["presale_observed"] = True
                     details = {(row["tempendereco"], row["tempreferencia"], str(row["hora"])) for row in sales}
                     if len(details) != 1:
                         raise FarmaxEvidenceError("Conflicting item address/reference/time values")

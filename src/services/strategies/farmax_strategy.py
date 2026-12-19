@@ -381,6 +381,8 @@ class FarmaxStrategy(IConnectableStrategy):
         elif operation == "IN_ROUTE":
             self._persistence.update_status(internal_id, DeliveryStatus.IN_PROGRESS)
             log_operation(self._logger, "route_started", internal_id)
+        if self._persistence.journal:
+            self._refresh_projection(internal_id)
 
     # --- Internal Slots ---
 
