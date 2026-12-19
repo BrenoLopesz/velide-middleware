@@ -300,7 +300,8 @@ class FarmaxStrategy(IConnectableStrategy):
         if not self._persistence.journal and not self._persistence.is_tracked(internal_id):
             self._logger.warning(
                 f"Pedido {internal_id} adicionado ao Velide, "
-                "mas não encontrado no rastreamento local."
+                "mas não encontrado no rastreamento local.",
+                extra={"user_message": f"Pedido {internal_id}: entrega localizada no Velide. Confira a lista local."}
             )
             return
 
@@ -318,7 +319,8 @@ class FarmaxStrategy(IConnectableStrategy):
         """Callback: Velide API rejected the order."""
         if internal_id:
             self._logger.warning(
-                f"Falha na integração para o ID {internal_id}. Liberando reserva."
+                f"Falha na integração para o ID {internal_id}. Liberando reserva.",
+                extra={"user_message": f"Pedido {internal_id}: envio não confirmado. Confira no Velide antes de reenviar."}
             )
             self._persistence.release_reservation(internal_id)
 
