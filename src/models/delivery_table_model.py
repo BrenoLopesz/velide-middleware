@@ -29,10 +29,15 @@ class DeliveryRowStatus(Enum):
     CHECK_PRESALE = "Conferir pré-venda"
     LINK_COURIER = "Vincular entregador"
     UNDEFINED = "Sem informação"
-    ACKNOWLEDGE = "Reconhecido"
+    ACKNOWLEDGE = "Recebido aqui"
     SENDING = "Enviando..."
-    PROCESSING = "Processando no Velide"
-    ADDED = "Adicionado"
+    PROCESSING = "Processando"
+    ADDED = "No Velide"
+    RETRY = "Nova tentativa"
+    UNCONFIRMED = "Sem resposta"
+    ADDRESS = "Rever endereço"
+    REVIEW = "A conferir"
+    RETRY_JOB = "Repetir no Velide"
     IN_PROGRESS = "Em Rota"
     MISSING = "Fora da lista"
     DELIVERED = "Entregue"
@@ -46,6 +51,12 @@ class DeliveryRowStatus(Enum):
 
 
 STATUS_DETAILS = {
+    DeliveryRowStatus.RETRY: "Nova tentativa automática agendada. Aguarde.",
+    DeliveryRowStatus.UNCONFIRMED: "Envio não confirmado. Confira no Velide antes de reenviar.",
+    DeliveryRowStatus.ADDRESS: "Confira o endereço no sistema de origem e no Velide.",
+    DeliveryRowStatus.REVIEW: "Confira os dados no Velide antes de tentar novamente.",
+    DeliveryRowStatus.RETRY_JOB: "O Velide permite repetir o processamento deste pedido.",
+    DeliveryRowStatus.PROCESSING: "Pedido recebido e em processamento no Velide.",
     DeliveryRowStatus.CHECK_PRESALE: "Confira a pré-venda no Farmax. Se não houver fechamento, acione o suporte. Não reenvie.",
     DeliveryRowStatus.CHECKOUT: "O retorno será registrado após a confirmação do caixa.",
     DeliveryRowStatus.WRITE_PENDING: "A atualização no Farmax ainda não foi confirmada.",
@@ -71,6 +82,11 @@ STATUS_DETAILS = {
 
 
 STATUS_COLORS: Dict[DeliveryRowStatus, Optional[QBrush]] = {
+    DeliveryRowStatus.RETRY: QBrush(QColor(5, 129, 206)),
+    DeliveryRowStatus.UNCONFIRMED: QBrush(QColor(190, 99, 0)),
+    DeliveryRowStatus.ADDRESS: QBrush(QColor(190, 99, 0)),
+    DeliveryRowStatus.REVIEW: QBrush(QColor(190, 99, 0)),
+    DeliveryRowStatus.RETRY_JOB: QBrush(QColor(190, 99, 0)),
     DeliveryRowStatus.CHECKOUT: QBrush(QColor(5, 129, 206)),
     DeliveryRowStatus.CHECK_PRESALE: QBrush(QColor(190, 99, 0)),
     DeliveryRowStatus.WRITE_PENDING: QBrush(QColor(190, 99, 0)),
@@ -119,6 +135,8 @@ def checkout_minutes(row):
 
 
 def projection_details(row):
+    if row.get("submission") == "RETRY" and row.get("cancellation") == "NONE":
+        return "Há uma nova tentativa automática agendada. Aguarde."
     facts = json.loads(row.get("effect_authority") or "{}").get("facts", {})
     remote = json.loads(row.get("remote_state") or "{}") or facts
     outcome = row.get("projection_outcome")
@@ -156,8 +174,34 @@ def projection_details(row):
 
 
 def sync_row_status(row) -> DeliveryRowStatus:
-    if row.get("last_error") or row.get("source_review") or row.get("submission") in ("NEEDS_REVIEW","UNKNOWN"):
+    if row.get("cancellation") == "CONFLICT":
         return DeliveryRowStatus.ERROR
+    if row.get("source_review"):
+        return DeliveryRowStatus.REVIEW
+    if row.get("cancellation") in (None, "NONE"):
+        submission = row.get("submission")
+        remote = json.loads(row.get("remote_state") or "{}")
+        error = row.get("last_error") or ""
+        try:
+            saved = json.loads(error)
+        except (TypeError, ValueError):
+            saved = {}
+        code = remote.get("code") or (saved.get("code") if isinstance(saved, dict) else None) or error
+        if submission == "RETRY":
+            if code in ("INVALID_RESPONSE", "TRANSPORT_ERROR", "TIMEOUT", "RESPONSE_LOST"):
+                return DeliveryRowStatus.UNCONFIRMED
+            return DeliveryRowStatus.RETRY
+        if submission == "UNKNOWN":
+            return DeliveryRowStatus.UNCONFIRMED
+        if submission == "NEEDS_REVIEW":
+            if code in ("INVALID_ADDRESS", "AMBIGUOUS_ADDRESS", "ADDRESS_AMBIGUOUS",
+                        "ADDRESS_NOT_IDENTIFIED", "ADDRESS_TOO_BROAD"):
+                return DeliveryRowStatus.ADDRESS
+            if row.get("job_id") and not row.get("external_id") and remote.get("retryable") is True:
+                return DeliveryRowStatus.RETRY_JOB
+            return DeliveryRowStatus.REVIEW
+        if error and submission != "SUBMITTING":
+            return DeliveryRowStatus.REVIEW
     if row.get("projection_outcome") in ("PARTIAL", "UNSUPPORTED"):
         return DeliveryRowStatus[row["projection_outcome"]]
     if row.get("cancellation") == "REQUESTED":
@@ -172,7 +216,9 @@ def sync_row_status(row) -> DeliveryRowStatus:
     facts = json.loads(row.get("effect_authority") or "{}").get("facts", {})
     if row.get("projection_outcome") == "PENDING" and facts.get("deliveryStatus") in ("IN_TRANSIT", "COMPLETED"):
         return DeliveryRowStatus.WRITE_PENDING
-    if row.get("submission") in ("QUEUED","SUBMITTING","RETRY"):
+    if row.get("submission") == "QUEUED":
+        return DeliveryRowStatus.ACKNOWLEDGE
+    if row.get("submission") == "SUBMITTING":
         return DeliveryRowStatus.SENDING
     if row.get("submission") == "ACCEPTED":
         return DeliveryRowStatus.PROCESSING

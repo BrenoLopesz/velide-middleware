@@ -23,6 +23,23 @@ def journal(tmp_path):
     return SyncJournal(str(tmp_path / "sync.db"), "test")
 
 
+@pytest.mark.parametrize("code,label", [("TRANSPORT_ERROR", "Sem resposta"), ("INVALID_RESPONSE", "Sem resposta"),
+                                        ("HTTP_429", "Nova tentativa")])
+def test_table_distinguishes_unconfirmed_and_retry_across_restart(journal, code, label):
+    from models.delivery_table_model import sync_row_status
+    journal.accept("123", payload())
+    journal.claim()
+    journal.failed("123", "ADD", "diagnostic", max_attempts=2, initial_delay=0, code=code)
+    resumed = SyncJournal(journal.path, journal.scope)
+    assert sync_row_status(resumed.restore()[0]).value == label
+    with pytest.raises(ValueError):
+        resumed.retry_work("123", from_table=True)
+    resumed.claim()
+    resumed.failed("123", "ADD", "diagnostic", max_attempts=2, initial_delay=0, code=code)
+    assert sync_row_status(resumed.restore()[0]).value == "A conferir"
+    assert not resumed.claim()
+
+
 def test_restart_preserves_frozen_request_and_uncertain_cancellation(journal):
     journal.accept("123", payload())
     request = {"idempotencyKey": "123", "offset": 100000}

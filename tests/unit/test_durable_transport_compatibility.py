@@ -232,7 +232,7 @@ def test_farmax_dashboard_omits_rejected_addresses_and_keeps_monitoring(
         assert not tracking.reserve_id("125")
         pool.run_next()
         assert not pool.jobs and requests == ["123", "127", "125", "126"]
-        assert visible() == {"124": "Em Rota", "127": "Erro", "126": "Adicionado"}
+        assert visible() == {"124": "Em Rota", "127": "Erro", "126": "No Velide"}
         assert store.journal.get_order("126")["external_id"] == "remote-126"
 
         # A later Farmax cancellation is a separate conflict. Show it immediately,
@@ -380,7 +380,7 @@ def test_configured_retry_budget_and_delays_are_persisted_once_per_http_attempt(
         assert len(calls) == attempt
         assert not journal.errors
         failed = [args for method, args in journal.calls if method == "failed"][-1]
-        assert failed[4:] == (3, 0.25, 3.0)
+        assert failed[4:] == (3, 0.25, 3.0, "TRANSPORT_ERROR")
         if delay is not None:
             assert row["retry_at"] == pytest.approx(now[0] + delay)
             dispatcher._pump()
