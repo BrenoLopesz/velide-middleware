@@ -42,6 +42,11 @@ def test_roster_and_new_departure_recheck_permission(request, backend, caplog):
         repo.update_delivery_as_in_route(123, 6, "12:00:00")
     assert delivery(engine)[1] == 5
     with engine.begin() as db:
+        db.execute(text("UPDATE ENTREGAS SET STATUS='S',CD_ENTREGADOR=6,HORA_SAIDA=NULL"))
+    with pytest.raises(FarmaxMappingMissing):
+        repo.update_delivery_as_in_route(123, 6, "12:00:00")
+    assert delivery(engine)[:3] == ("S", 6, None)
+    with engine.begin() as db:
         db.execute(text("UPDATE VENDEDORES SET VENDEOUTRALOJA='S' WHERE CD_VENDEDOR=6"))
     repo.update_delivery_as_in_route(123, 6, "12:00:00")
     assert delivery(engine)[1] == 6

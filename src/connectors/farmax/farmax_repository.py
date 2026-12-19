@@ -378,8 +378,7 @@ class FarmaxRepository:
             if not apply and (changed or item_changes):
                 raise FarmaxWaitingError("Aguardando a atualização da entrega no Farmax pelo Velide.")
             if apply and changed:
-                if changed.get("cd_entregador") is not None:
-                    self._require_courier(conn, context["branch_id"], changed["cd_entregador"])
+                self._check_departure(conn, context, delivery, desired, changed)
                 # Compare every managed field, including NULLs, under the row lock.
                 params = dict(changed, id=sale_id, branch=int(context["branch_id"]))
                 predicates = []
@@ -484,8 +483,7 @@ class FarmaxRepository:
         if not apply and (changed or pending_items):
             raise FarmaxWaitingError("Aguardando a atualização da entrega no Farmax pelo Velide.")
         if apply and changed:
-            if "cd_entregador" in changed:
-                self._require_courier(conn, context["branch_id"], changed["cd_entregador"])
+            self._check_departure(conn, context, delivery, desired, changed)
             params = dict(changed, id=sale_id, branch=int(context["branch_id"]), old_status=status)
             result = conn.execute(text("UPDATE ENTREGAS SET " + ", ".join(field.upper() + "=:" + field for field in changed)
                                        + " WHERE CD_VENDA=:id AND CD_FILIAL=:branch AND STATUS=:old_status"), params)
@@ -683,6 +681,13 @@ class FarmaxRepository:
             message = "O Farmax não possui o campo VENDEOUTRALOJA. Apenas entregadores da filial local estão disponíveis."
             self.logger.warning(message, extra={"user_message": message})
         return "TIPO_FUNCIONARIO='E' AND STATUS='A' AND (" + branches + ")"
+
+    def _check_departure(self, conn, context, delivery, desired, changed):
+        # A pending row can already contain the selected code. Check the
+        # departure itself, but do not disqualify a historical return or undo.
+        if desired["cd_entregador"] is not None and (
+                delivery["status"] == "S" or "cd_entregador" in changed or "hora_saida" in changed):
+            self._require_courier(conn, context["branch_id"], desired["cd_entregador"])
 
     def _require_courier(self, conn, branch, code):
         # Lock all records for the code, even a hidden namesake. A single
