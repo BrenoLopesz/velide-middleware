@@ -158,11 +158,11 @@ class DurableDeliveryDispatcher(QObject):
                 continue
             if row["payload"] and ((row["submission"] != "TERMINAL" and row["cancellation"] != "ACKNOWLEDGED") or row.get("last_error") or row.get("source_review")):
                 order = Order.model_validate(json.loads(row["payload"]))
-                order.ui_status_hint = sync_row_status(row)
                 if row.get("source_review") and self.gateway.target == TargetSystem.CDS:
                     from utils.cds_messages import describe_hold
                     notice = describe_hold(order, row)
                     self.logger.warning("CDS hold: %s", row["internal_id"], extra={"user_message": notice})
+                order.ui_status_hint = sync_row_status(row)
                 self.order_restored.emit(order, row["external_id"])
         self._pump()
 
