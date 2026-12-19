@@ -1,20 +1,71 @@
 """Offline, one-reference diagnosis. No schema setup, token reads or sync workers."""
 from contextlib import closing
+from datetime import datetime
 import json
 from pathlib import Path
 import sqlite3
 
 import fdb
+import pytz
 
 from backend_profiles import absolute, configurations
-from utils.source_identity import configured_scope, configured_source_identity
+from connectors.farmax.intake_window import intake_timestamp, local_cutoff
+from utils.source_identity import configured_scope, configured_source_identity, configured_source_timezone
 
 
 def _readonly(path):
     return closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=2))
 
 
-def _journal(profile, key, identity):
+def _current_timestamp(snapshot):
+    branches, deliveries, items = (snapshot[k] for k in ("filiais_locais", "entregas_ate_duas", "itens"))
+    if len(branches) != 1 or branches[0] is None or len(deliveries) != 1 or not items:
+        return None
+    delivery = deliveries[0]
+    if delivery["filial"] != branches[0] or any(item["filial"] != branches[0] for item in items):
+        return None
+    clocks = {(item["data_caixa"], item["hora"]) for item in items}
+    if len(clocks) != 1 or not delivery["data"]:
+        return None
+    day, clock = clocks.pop()
+    return intake_timestamp(delivery["data"], day, clock) if day and clock else None
+
+
+def _window(db, profile, receipt, current, tracked):
+    """Describe the date filter, not eligibility, dispatch or delivery."""
+    zone = configured_source_timezone(profile)
+    cutoff = None
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='UpgradeInstallation'").fetchone():
+        record = db.execute("""SELECT adopted_at,source_timezone FROM UpgradeInstallation u
+            JOIN SyncScope s ON s.id=u.id AND s.scope=u.scope WHERE u.id=1 AND u.scope=?""",
+                            (configured_scope(profile),)).fetchone()
+        if record and record[0] and zone and record[1] == zone:
+            try:
+                cutoff = local_cutoff(record[0], pytz.timezone(zone))
+            except (TypeError, ValueError, OverflowError, pytz.UnknownTimeZoneError):
+                pass
+    recorded = None
+    if receipt and receipt["resolvido"]:
+        try:
+            # Only return the parsed clock, never arbitrary source data.
+            recorded = datetime.fromisoformat(json.loads(receipt["payload"])["before_intake"])
+        except (KeyError, TypeError, ValueError):
+            pass
+    if tracked:
+        reason = "Há registro de pedido, vínculo ou conexão responsável. Confira o histórico antes de reenviar."
+    elif recorded:
+        reason = "Exclusão registrada: venda anterior ao início da integração. Confira o histórico antes de reenviar."
+    elif cutoff is None or current is None:
+        reason = "Não foi possível confirmar a janela de entrada. Confira a instalação, a filial e os dados da venda."
+    elif current < cutoff:
+        reason = "Pelos dados atuais, a venda é anterior ao início da integração. Motivo original não registrado."
+    else:
+        reason = "Os dados atuais estão dentro da janela de entrada. Isso não confirma o envio."
+    return {"fuso": zone, "inicio_local": cutoff, "data_hora_atual_da_venda": current,
+            "venda_excluida_por_data": recorded, "orientacao": reason}
+
+
+def _journal(profile, key, identity, current, owner):
     scope = configured_scope(profile)
     with _readonly(profile.sqlite_path) as db:
         db.row_factory = sqlite3.Row
@@ -22,7 +73,7 @@ def _journal(profile, key, identity):
         if not db.execute("SELECT 1 FROM SyncScope WHERE id=1 AND scope=? AND source_identity=?",
                           (scope, identity)).fetchone():
             raise ValueError("Origem local não confirmada.")
-        receipt = db.execute("""SELECT resolved AS resolvido, attempts AS tentativas,
+        receipt = db.execute("""SELECT payload, resolved AS resolvido, attempts AS tentativas,
             CASE WHEN resolved=0 AND retry_at>0 THEN datetime(retry_at,'unixepoch') END AS nova_consulta_utc,
             COALESCE(last_error='Unknown sale item status',0) AS situacao_desconhecida_rc5
             FROM SyncSource WHERE scope=? AND source_id=?""", (scope, "farmax:" + key)).fetchone()
@@ -38,7 +89,11 @@ def _journal(profile, key, identity):
             observations.append(dict(aceita=event.get("accepted"), decisao=event.get("decision"),
                                      itens=event.get("total_items"), pre_venda_cancelada=bool(event.get("presale_void")),
                                      situacoes=sorted({entry["status"] for entry in event.get("ledger", [])})))
-        return {"origem": dict(receipt) if receipt else None, "pedido": dict(order) if order else None,
+        window = _window(db, profile, receipt, current, bool(owner or mapped or order))
+        source = dict(receipt) if receipt else None
+        if source:
+            del source["payload"]
+        return {"origem": source, "pedido": dict(order) if order else None, "janela_entrada": window,
                 "mapeado": bool(mapped), "ultimas_leituras": observations}
 
 
@@ -76,6 +131,8 @@ def inspect_sale(settings, root, sale):
                                                (key, identity)).fetchone()
         if settings.backend_profiles and settings.backend_ownership_id != registry:
             raise ValueError("Registro de propriedade divergente.")
-    journals = {name: _journal(profile, key, identity) for name, profile in profiles.items()}
+    snapshot = _farmax(settings.farmax, sale)
+    current = _current_timestamp(snapshot)
+    journals = {name: _journal(profile, key, identity, current, owner) for name, profile in profiles.items()}
     return {"venda": key, "entrada": selected, "proprietario": owner, "conexoes": journals,
-            "farmax": _farmax(settings.farmax, sale)}
+            "farmax": snapshot}

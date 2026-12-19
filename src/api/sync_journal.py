@@ -4,13 +4,14 @@ import time
 import logging
 import os
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 from hashlib import sha256
 from threading import RLock, Lock
 from contextlib import contextmanager
 
 from api.sqlite_manager import SQLiteManager, DeliveryStatus
 from connectors.farmax.identity import normalize_farmax_id
+from connectors.farmax.intake_window import local_cutoff
 from api.source_payload import canonical_payload, comparable_payload
 from connectors.farmax.errors import FarmaxEvidenceError, FarmaxMappingMissing
 
@@ -61,8 +62,7 @@ class SyncJournal:
             ).fetchone()
             if not row or not row[0]:
                 raise ValueError("Não foi possível determinar a data de início da integração Farmax.")
-            adopted = datetime.fromisoformat(row[0]).replace(tzinfo=timezone.utc)
-            self.farmax_since = adopted.astimezone(zone).replace(tzinfo=None)
+            self.farmax_since = local_cutoff(row[0], zone)
         if len(self.scope.split("|")) != 2:
             return  # Native history is recovered by its authoritative feed.
 
@@ -966,6 +966,18 @@ class SyncJournal:
                 conn.execute("UPDATE SyncSource SET attempts=attempts+1,retry_at=?,last_error=COALESCE(last_error,?) WHERE scope=? AND source_id=?",
                              (time.time()+delay, "Os detalhes do pedido ainda não foram confirmados.", self.scope, row["source_id"]))
             return {"cursor": checkpoint[0] if checkpoint else None, "pending": pending}
+
+    def exclude_before_intake(self, source_id, timestamp):
+        """Keep the original decision even if the ERP dates later change."""
+        with self._db() as db:
+            conn = db._get_conn()
+            row = conn.execute("SELECT payload FROM SyncSource WHERE scope=? AND source_id=? AND resolved=0",
+                               (self.scope, source_id)).fetchone()
+            if row:
+                payload = json.loads(row[0])
+                payload["before_intake"] = timestamp.isoformat()
+                conn.execute("""UPDATE SyncSource SET resolved=1,last_error=NULL,payload=?
+                    WHERE scope=? AND source_id=? AND resolved=0""", (encode(payload), self.scope, source_id))
 
     def resolve_source(self, source_id, error=None):
         with self._db() as db:
