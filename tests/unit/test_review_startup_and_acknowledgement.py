@@ -201,7 +201,8 @@ def test_review_shutdown_allows_inflight_commit_without_queued_rerun(desktop_fac
     recovery = desktop.services.reconciliation
     recovery.sync_error.connect(errors.append)
 
-    def apply(*args):
+    def apply(*args, source_check):
+        assert callable(source_check)
         entered.set()
         assert release.wait(5)
 

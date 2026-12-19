@@ -1,3 +1,4 @@
+import json
 import logging
 from os import PathLike
 from PyQt5.QtCore import QObject, pyqtSignal, QThreadPool, QTimer
@@ -6,7 +7,7 @@ from api.sqlite_manager import SQLiteManager
 from connectors.farmax.errors import FarmaxWaitingError
 from connectors.farmax.farmax_worker import FarmaxWorker
 from connectors.farmax.identity import normalize_farmax_id
-from services.integration_recovery import RecoveryBlocked
+from services.integration_recovery import RecoveryBlocked, RecoveryStore, canonical
 from utils.log_messages import log_sync_error
 
 
@@ -48,8 +49,37 @@ class FarmaxDeliveryUpdater(QObject):
                 driver_id = db.get_local_id(effect["courierId"])
             if not driver_id:
                 raise RecoveryBlocked("Recorded courier has no durable Farmax mapping")
-        self._repository.apply_integration_effect(effect, driver_id)
+        self._repository.apply_integration_effect(
+            effect, driver_id, source_check=lambda context: self._recovery_source(effect, context)
+        )
         self.update_success.emit(effect["internalId"], effect["type"])
+
+    def _recovery_source(self, effect, context):
+        # Run against the locked ERP snapshot. Keep this evidence separate from
+        # the immutable event: its exact digest identifies pre-upgrade receipts.
+        internal = normalize_farmax_id(effect["internalId"])
+        with SQLiteManager(self._db_path) as db:
+            conn = db._get_conn()
+            scope = json.loads(conn.execute("SELECT scope FROM IntegrationScope WHERE id=1").fetchone()[0])
+            if scope[1] != "Farmax" or normalize_farmax_id(scope[2]) != context["branch_id"]:
+                raise RecoveryBlocked("Recovery scope does not match the Farmax branch")
+            if RecoveryStore.mapped_delivery(conn, internal) != (effect["deliveryId"],):
+                raise RecoveryBlocked("Recovery delivery mapping changed")
+            row = conn.execute(
+                "SELECT payload,source_context,external_id,cancellation,source_review FROM SyncOrders "
+                "WHERE scope=(SELECT scope FROM SyncScope WHERE id=1) AND internal_id=?", (internal,)
+            ).fetchone()
+            if row:
+                if row[2] != effect["deliveryId"] or row[3] != "NONE" or row[4]:
+                    raise RecoveryBlocked("Recovery sale requires review")
+                return json.loads(row[1]) if row[1] else json.loads(row[0] or "{}").get("source_context")
+            # Reviewed legacy mappings predate SyncOrders. Pin the first eligible
+            # snapshot even when the completion must wait for cashier checkout.
+            conn.execute("INSERT OR IGNORE INTO IntegrationFarmaxSource VALUES(?,?)",
+                         (effect["deliveryId"], canonical(context)))
+            return json.loads(conn.execute(
+                "SELECT source_context FROM IntegrationFarmaxSource WHERE delivery_id=?", (effect["deliveryId"],)
+            ).fetchone()[0])
 
     def verify_effect(self, effect):
         return self._repository.verify_integration_effect(effect)

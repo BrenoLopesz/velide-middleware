@@ -44,23 +44,22 @@ def firebird(tmp_path):
             db.execute(text("\n".join(
                 line for line in ddl.splitlines() if not line.startswith("--")
             ).rstrip().rstrip(";")))
-            db.execute(text(
-                "CREATE TABLE ENTREGAS (CD_VENDA INTEGER PRIMARY KEY, CD_ENTREGADOR INTEGER,"
-                "HORA_SAIDA TIME,HORA_CHEGADA TIME,STATUS CHAR(1))"
-            ))
-            db.execute(text(
-                "CREATE TABLE VENDAS (CD_VENDA INTEGER,CONCLUIDO CHAR(1),"
-                "STATUS CHAR(1),HORAFINAL TIME)"
-            ))
+            schema = Path(__file__).parents[1] / "fixtures/farmax_observer.sql"
+            statements = [s.strip() for s in schema.read_text().split(";") if s.strip()]
+            for statement in statements:
+                if statement.startswith("CREATE"):
+                    db.execute(text(statement))
             db.execute(text("CREATE TABLE TEST_WRITES (SALE_ID INTEGER)"))
         with engine.begin() as db:
+            for statement in statements:
+                if statement.startswith("INSERT"):
+                    db.execute(text(statement))
+            db.execute(text("UPDATE ENTREGAS SET CD_VENDA=1"))
+            db.execute(text("UPDATE VENDAS SET CD_VENDA=1"))
             db.execute(text(
                 "CREATE TRIGGER TEST_DELIVERY_WRITE FOR ENTREGAS ACTIVE AFTER UPDATE "
                 "AS BEGIN INSERT INTO TEST_WRITES VALUES(NEW.CD_VENDA); END"
             ))
-            db.execute(text("INSERT INTO ENTREGAS(CD_VENDA) VALUES(1)"))
-            for _ in range(2):
-                db.execute(text("INSERT INTO VENDAS(CD_VENDA) VALUES(1)"))
         yield FarmaxRepository(engine)
     finally:
         engine.dispose()
@@ -73,6 +72,9 @@ def effect(kind="COMPLETE_DELIVERY"):
         origin="CONVENTIONAL", type=kind, effectKey=digest(kind),
         sourceEventId="source", deliveryId="delivery", internalId="1",
         routeId="route", executionId="execution",
+        source_context=dict(sale_id="1", branch_id="1", customer_id="10",
+                            delivery_date="2026-11-11", sale_date="2026-11-11",
+                            address="Rua A, 1", item_keys=[["101", "1"], ["102", "2"]]),
         occurredAt="2026-10-01T14:35:00-03:00",
     )
 
@@ -97,7 +99,7 @@ def test_firebird_atomic_receipt_multiple_sale_rows_and_lost_commit_reply(firebi
             time(14, 35), "V",
         )
         assert db.execute(text("SELECT CONCLUIDO,STATUS,HORAFINAL FROM VENDAS")).fetchall() == [
-            ("S", "V", time(14, 35)), ("S", "V", time(14, 35)),
+            ("S", "V", time(11, 5)), ("S", "V", time(11, 5)),
         ]
 
 
@@ -107,7 +109,7 @@ def test_firebird_dispatch_restart_confirms_receipt_without_current_courier(fire
     from services.integration_recovery import RecoveryStore
 
     path = str(tmp_path / "tracking.db")
-    store = RecoveryStore(path, "merchant", "Farmax", "branch")
+    store = RecoveryStore(path, "merchant", "Farmax", "1")
     with SQLiteManager(path) as db:
         db.add_delivery_mapping("delivery", "1", DeliveryStatus.ADDED)
         db.add_mapping("courier", "42")
@@ -132,7 +134,7 @@ def test_firebird_dispatch_restart_confirms_receipt_without_current_courier(fire
     monkeypatch.setattr(engine.dialect, "do_commit", real_commit)
     with SQLiteManager(path) as db:
         db.delete_mapping_by_velide_id("courier")
-    restarted = RecoveryStore(path, "merchant", "Farmax", "branch")
+    restarted = RecoveryStore(path, "merchant", "Farmax", "1")
     restarted.dispatch(FarmaxDeliveryUpdater(firebird, None, path))
     assert restarted.pending() == []
     with engine.connect() as db:
@@ -150,7 +152,53 @@ def test_firebird_rollback_removes_receipt_and_business_writes(firebird):
     with firebird._engine.connect() as db:
         assert db.execute(text("SELECT COUNT(*) FROM VELIDE_EFFECT_RECEIPTS")).scalar() == 0
         assert db.execute(text("SELECT COUNT(*) FROM TEST_WRITES")).scalar() == 0
-        assert db.execute(text("SELECT STATUS FROM ENTREGAS")).scalar() is None
+        assert db.execute(text("SELECT STATUS FROM ENTREGAS")).scalar() == "R"
+
+
+@pytest.mark.parametrize("status", ["E", "P"])
+def test_checkout_wait_restarts_and_resumes_once(firebird, tmp_path, status):
+    from api.sqlite_manager import SQLiteManager, DeliveryStatus
+    from connectors.farmax.farmax_delivery_updater import FarmaxDeliveryUpdater
+    from services.integration_recovery import RecoveryStore
+
+    path = str(tmp_path / "wait.db")
+    store = RecoveryStore(path, "merchant", "Farmax", "1")
+    updater = FarmaxDeliveryUpdater(firebird, None, path)
+    with SQLiteManager(path) as db:
+        db.add_delivery_mapping("delivery", "1", DeliveryStatus.ADDED)
+        db.add_mapping("courier", "42")
+    with firebird._engine.begin() as db:
+        db.execute(text("UPDATE ENTREGAS SET STATUS='S',HORA_SAIDA=NULL,CD_ENTREGADOR=NULL"))
+        db.execute(text("DELETE FROM TEST_WRITES"))
+        db.execute(text("UPDATE VENDAS SET STATUS=:status,CONCLUIDO='N',HORAFINAL=NULL"), {"status": status})
+    with store.transaction() as db:
+        for i, kind in enumerate(["START_ROUTE", "COMPLETE_DELIVERY"], 1):
+            event_row = dict(eventId=str(i), sourceKind="ROUTE", deliveryId="delivery",
+                             origin="CONVENTIONAL", routeId="route", executionId="execution",
+                             archiveSequence=str(i), effectOrder=i)
+            store.save_effect(db, "installation", "1", event_row, dict(
+                type=kind, occurredAt=f"2026-11-11T1{i}:00:00-03:00", courierId="courier"))
+    store.dispatch(updater)
+    assert [row["type"] for row in store.pending()] == ["COMPLETE_DELIVERY"]
+    with firebird._engine.begin() as db:
+        assert db.execute(text("SELECT STATUS,HORA_SAIDA,HORA_CHEGADA FROM ENTREGAS")).one() == ("R", time(11), None)
+        assert db.execute(text("SELECT STATUS,CONCLUIDO,HORAFINAL FROM VENDAS")).all() == [(status, "N", None)] * 2
+        assert db.execute(text("SELECT COUNT(*) FROM VELIDE_EFFECT_RECEIPTS")).scalar() == 1
+        db.execute(text("UPDATE VENDAS SET STATUS='S'"))
+        db.execute(text("UPDATE VENDAS SET CONCLUIDO='S',HORAFINAL='14:00:00' WHERE ID_PRODUTO=101"))
+    store = RecoveryStore(path, "merchant", "Farmax", "1")
+    store.dispatch(updater)
+    assert len(store.pending()) == 1
+    with firebird._engine.begin() as db:
+        db.execute(text("UPDATE VENDAS SET CONCLUIDO='S',HORAFINAL='14:00:00'"))
+    store.dispatch(updater)
+    store.dispatch(updater)
+    assert not store.pending()
+    with firebird._engine.connect() as db:
+        assert db.execute(text("SELECT STATUS,HORA_SAIDA,HORA_CHEGADA FROM ENTREGAS")).one() == ("V", time(11), time(12))
+        assert db.execute(text("SELECT CONCLUIDO,HORAFINAL FROM VENDAS")).all() == [("S", time(14))] * 2
+        assert db.execute(text("SELECT COUNT(*) FROM VELIDE_EFFECT_RECEIPTS")).scalar() == 2
+        assert db.execute(text("SELECT COUNT(*) FROM TEST_WRITES")).scalar() == 2
 
 
 def test_firebird_concurrent_duplicate_receipt_before_business_writes(firebird):
