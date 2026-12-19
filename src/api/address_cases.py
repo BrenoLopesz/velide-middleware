@@ -143,6 +143,8 @@ def edited_payload(row, repository):
     previous = json.loads(row["corrected_payload"] or row["original_payload"])
     if previous["address"].strip() == order.address.strip():
         raise ValueError("Corrija o endereço no Farmax antes de fazer outra leitura.")
+    if before.get("presale_observed"):
+        after = dict(after, presale_observed=True)
     return dict(original, address=order.address, reference=order.reference,
                 neighbourhood=order.neighbourhood, source_context=after)
 
