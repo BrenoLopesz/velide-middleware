@@ -33,7 +33,7 @@ class PackageFilter(logging.Filter):
             record.name == name or record.name.startswith(name + ".") for name in self.excluded_packages)
 
 
-PROFILE_LABELS = {"legacy": "Legado", "native": "Velide"}
+PROFILE_LABELS = {"legacy": "Velide Legado", "native": "Velide"}
 
 
 class ProfileLogger(logging.LoggerAdapter):

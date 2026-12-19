@@ -133,7 +133,7 @@ def test_profile_application_constructs_two_presenters_and_selection_not_order_m
         runtime.registry.intake("native-owned", {"internal_id": "native-owned"})
         actions = {action.text(): action for action in runtime.tray.contextMenu().actions()}
         assert actions["Novos pedidos: Velide"].isChecked()
-        actions["Novos pedidos: legado"].trigger()
+        actions["Novos pedidos: Velide Legado"].trigger()
         assert runtime.registry.selected() == "legacy"
         assert runtime.registry.owner("native-owned") == "native"
         assert Settings.from_yaml(config).active_backend == "legacy"
@@ -142,14 +142,14 @@ def test_profile_application_constructs_two_presenters_and_selection_not_order_m
         runtime.runtimes["native"].services.websockets.logger.warning("test", extra={"user_message": "Conexão interrompida."})
         runtime.runtimes["legacy"].services.deliveries.logger.warning("test", extra={"user_message": "Pedido 4310 pendente."})
         for view in (legacy, native):
-            assert view.events[-2:] == ["Velide · Conexão interrompida.", "Legado · Pedido 4310 pendente."]
+            assert view.events[-2:] == ["Velide · Conexão interrompida.", "Velide Legado · Pedido 4310 pendente."]
         monkeypatch.setattr(module, "select_backend", Mock(side_effect=RuntimeError("sensitive diagnostic")))
         monkeypatch.setattr(module.QMessageBox, "warning", Mock())
         runtime.select("native")
-        assert "Novos pedidos: Legado." in legacy.events[-1] and "diagnostic" not in legacy.events[-1]
-        assert actions["Novos pedidos: legado"].isChecked()
+        assert "Novos pedidos: Velide Legado." in legacy.events[-1] and "diagnostic" not in legacy.events[-1]
+        assert actions["Novos pedidos: Velide Legado"].isChecked()
         assert native.windowTitle() == "Velide Middleware"
-        assert legacy.windowTitle() == "Velide Middleware — legado"
+        assert legacy.windowTitle() == "Velide Legado Middleware"
         legacy.hide()
         actions["Abrir conexão: Velide"].trigger()
         assert native.isVisible() and not legacy.isVisible()

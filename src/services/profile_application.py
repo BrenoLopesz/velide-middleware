@@ -35,7 +35,7 @@ class ProfileApplication(QObject):
             view = primary_view if name == selected else MainView()
             if handler and view is not primary_view:
                 handler.new_log.connect(view.dashboard_screen.log_table.add_row)
-            view.setWindowTitle("Velide Middleware — legado" if name == "legacy" else "Velide Middleware")
+            view.setWindowTitle(f"{PROFILE_LABELS[name]} Middleware")
             local = UpgradeResult(profile, profile.sqlite_path, upgrade.installation_id)
             _cds_observation_options(local)
             services = service_builder(profile, local, ownership_for(self.registry, name))
@@ -64,7 +64,7 @@ class ProfileApplication(QObject):
         menu = self.tray.contextMenu()
         menu.addSeparator()
         for name in self.runtimes:
-            label = "legado" if name == "legacy" else "Velide"
+            label = PROFILE_LABELS[name]
             show = QAction("Abrir conexão: " + label, menu)
             show.triggered.connect(lambda checked=False, name=name: self.show_profile(name))
             menu.addAction(show)
