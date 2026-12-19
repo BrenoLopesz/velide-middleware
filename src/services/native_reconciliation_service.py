@@ -346,11 +346,7 @@ class NativeReconciliationService(QObject):
                 order = Order.model_validate(json.loads(row["payload"]))
                 order.ui_status_hint = sync_row_status(row)
                 from models.delivery_table_model import projection_details
-                order.sync_details = projection_details(row) or "Velide: {}{} | Farmax: {}{}".format(
-                    "DELETED" if state.get("deleted") else state.get("deliveryStatus") or "UNRESOLVED",
-                    " (em espera)" if state.get("heldAt") else "",
-                    row.get("projection_outcome") or "PENDING",
-                    " — " + row["projection_reason"] if row.get("projection_reason") else "")
+                order.sync_details = projection_details(row)
                 self.order_restored.emit(order, row["external_id"])
             self.order_state.emit(state)
 
