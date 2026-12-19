@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from api.sqlite_manager import SQLiteManager, DeliveryStatus
 from connectors.farmax.identity import normalize_farmax_id
 from api.source_payload import canonical_payload, comparable_payload
+from api import address_cases
 from connectors.farmax.errors import FarmaxEvidenceError, FarmaxMappingMissing
 
 
@@ -437,7 +438,7 @@ class SyncJournal:
             row["attempts"] += 1
             counter = "delete_attempts" if row["operation"] == "DELETE" else "add_attempts"
             conn.execute("UPDATE SyncOrders SET " + counter + "=" + counter + "+1 WHERE scope=? AND internal_id=?", (self.scope, row["internal_id"]))
-            return row
+            return address_cases.for_dispatch(conn, row) if row["operation"] == "ADD" else row
 
     def dispatch_is_current(self, internal, attempt, operation):
         if not self._executable(internal):
@@ -504,7 +505,34 @@ class SyncJournal:
                 (error, operation, operation, operation, self.scope, internal_id, attempt, attempt, operation))
             if result.rowcount != 1:
                 return None
-            return self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=? AND internal_id=?", (internal_id,))[0]
+            row = self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=? AND internal_id=?", (internal_id,))[0]
+            address_cases.observe(conn, row)
+            return row
+
+    def address_history(self):
+        with self._db() as db:
+            return address_cases.cases(self, db._get_conn())
+
+    def review_address(self, internal, version, reviewed):
+        with self._db() as db:
+            conn = db._get_conn()
+            row = address_cases.checked(self, conn, internal, version, "PENDING" if reviewed else "REVIEWED")
+            conn.execute("UPDATE SyncAddressCases SET reviewed=?,version=version+1 WHERE scope=? AND internal_id=?",
+                         (reviewed, self.scope, internal))
+            address_cases.event(conn, row, "REVIEWED" if reviewed else "REOPENED")
+
+    def reread_address(self, internal, version, repository, confirmed=None):
+        with self._db() as db:
+            row = address_cases.checked(self, db._get_conn(), internal, version, "PENDING")
+        # Firebird runs outside the local write lock. Confirm against another
+        # fresh read and a second locked check of the same case version.
+        payload = address_cases.edited_payload(row, repository)
+        if confirmed is None:
+            return payload
+        if payload != confirmed:
+            raise ValueError("Os dados mudaram no Farmax. Leia o endereço novamente.")
+        with self._db() as db:
+            address_cases.queue_correction(self, db._get_conn(), internal, version, payload)
 
     def native_states(self, states, farmax=True, dirty_claim=None):
         """Commit accepted remote facts and their ERP obligations in one transaction."""
@@ -636,7 +664,10 @@ class SyncJournal:
             if not references:
                 return []
             placeholders = ",".join("?" for _ in references)
-            return self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=? AND internal_id IN (" + placeholders + ")", references)
+            rows = self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=? AND internal_id IN (" + placeholders + ")", references)
+            for row in rows:
+                address_cases.observe(conn, row)
+            return rows
 
     def _invalidate_effects(self, conn, internal):
         conn.execute("""UPDATE SyncOrders SET effect_generation=effect_generation+1,effect_authority=NULL,
@@ -1250,6 +1281,8 @@ class SyncJournal:
                 from models.delivery_table_model import DeliveryRowStatus, sync_row_status
                 if sync_row_status(row) != DeliveryRowStatus.RETRY_JOB:
                     raise ValueError("Esta entrega não permite uma nova tentativa manual.")
+            if "|Farmax" in self.scope and address_cases.rejection(row):
+                raise ValueError("Use Pendências para conferir o endereço antes de reenviar.")
             if row["source_review"]:
                 raise ValueError("Resolve the source review explicitly before retrying synchronization")
             if row["cancellation"] == "CONFLICT":

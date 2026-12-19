@@ -312,6 +312,9 @@ class DeliveriesService(QObject):
 
     def on_native_state(self, state):
         internal_id = state["externalOrderId"]
+        if state.get("_address_case"):
+            self._on_address_rejected(internal_id)
+            return
         if not (state.get("_sync_review") or state.get("error") or state.get("code") == "UNRESOLVED_HISTORY"):
             self._native_notices.pop(internal_id, None)
         if state.get("cancellation") == "SUPERSEDED" or (
