@@ -346,7 +346,7 @@ class DeliveriesService(QObject):
                 self._repository.link_ids(internal_id, state["deliveryId"])
             self.delivery_update.emit(internal_id, state["_sync_status"])
             return
-        if state.get("_projection_outcome") in ("PARTIAL", "UNSUPPORTED"):
+        if state.get("_projection_outcome") in ("PARTIAL", "UNSUPPORTED", "RETURN_PRESERVED"):
             if state.get("deliveryId"):
                 self._repository.link_ids(internal_id, state["deliveryId"])
             self.delivery_update.emit(internal_id, DeliveryRowStatus[state["_projection_outcome"]])

@@ -38,6 +38,16 @@ def projection_facts(state):
     return facts
 
 
+def _route_target(effect):
+    """Compare actual trip facts, not timestamp spelling or local courier links."""
+    try:
+        clocks = tuple(datetime.fromisoformat(effect[key].replace("Z", "+00:00")) if effect.get(key) else None
+                       for key in ("started_at", "completed_at"))
+    except (TypeError, ValueError, AttributeError):
+        return None  # An invalid clock is never evidence of a correction.
+    return effect["operation"], effect.get("execution_id"), effect.get("courier"), clocks
+
+
 class SyncJournal:
     def __init__(self, path, scope, source_identity=None, source_timezone=None, ownership=None):
         self.path, self.scope = path, scope
@@ -45,6 +55,7 @@ class SyncJournal:
         self.source_timezone = source_timezone
         self.ownership = ownership
         self._effect_lock = _source_lock(path)
+        self._projection_session = str(uuid.uuid4())
         self.farmax_since = None
         self.checkout_warning_minutes = 30
         self._farmax_holds = set()
@@ -910,7 +921,7 @@ class SyncJournal:
                   "source_scope": sha256(encode([self.scope, self.source_identity]).encode("utf-8")).hexdigest()}
         # One target, not departure followed by completion. Reaudit acknowledged
         # fields every minute even when the remote facts have not changed.
-        existing = conn.execute("SELECT generation,state,verified_at FROM SyncEffects WHERE scope=? AND internal_id=? AND effect_key='projection'",
+        existing = conn.execute("SELECT generation,state,verified_at,payload,observation FROM SyncEffects WHERE scope=? AND internal_id=? AND effect_key='projection'",
                                 (self.scope, internal)).fetchone()
         if not existing or existing[0] != generation or (existing[1] == "ACKNOWLEDGED" and (existing[2] or 0) <= time.time()-60):
             if existing and existing[0] == generation:
@@ -918,16 +929,43 @@ class SyncJournal:
                 conn.execute("UPDATE SyncOrders SET effect_generation=? WHERE scope=? AND internal_id=?",
                              (generation, self.scope, internal))
                 effect["generation"] = generation
-            application = str(uuid.uuid4())
-            effect["application_id"] = application
+            effect["session"] = self._projection_session
+            effect["application_id"] = str(uuid.uuid4())
+            if (existing and previous_state.get("found") and not previous_state.get("deleted")
+                    and state.get("deliveryId") and previous_state.get("deliveryId") == state["deliveryId"]
+                    and previous_facts["deliveryStatus"] in ("PENDING", "IN_TRANSIT", "COMPLETED")
+                    and not row["authority_conflict_revision"]):
+                self._route_action(effect, json.loads(existing[3]), existing[1], existing[4])
             conn.execute("""INSERT INTO SyncEffects(scope,internal_id,effect_key,operation,payload,generation,application_id)
                 VALUES(?,?,'projection',?,?,?,?) ON CONFLICT(scope,internal_id,effect_key) DO UPDATE SET
                 operation=excluded.operation,payload=excluded.payload,generation=excluded.generation,
                 application_id=excluded.application_id,state='PENDING',retry_at=0,last_error=NULL,
                 observation=NULL,observed_at=NULL,attempts=0""",
-                (self.scope, internal, operation, encode(effect), generation, application))
-            self._begin_projection(conn, internal, operation, mapping)
+                (self.scope, internal, operation, encode(effect), generation, effect["application_id"]))
+            if (row["projection_outcome"] != "RETURN_PRESERVED" or effect.get("route_action")
+                    or (operation != "WAITING" and not mapping)):
+                self._begin_projection(conn, internal, operation, mapping)
         return None
+
+    @staticmethod
+    def _route_action(effect, prior, state, observation):
+        # Merchant revisions, feed invalidations and periodic audits can all
+        # advance without the operator changing this trip.
+        old, new = _route_target(prior), _route_target(effect)
+        if old is None or new is None:
+            return
+        if old == new:
+            # Supersession before ACK (possibly after ERP commit) must reuse
+            # the same one-shot permission, never mint a second one.
+            if state != "ACKNOWLEDGED" and prior.get("route_action"):
+                effect.update(route_action=True, application_id=prior["application_id"])
+            return
+        if (effect["operation"] == "DONE" and prior.get("session") != effect["session"]
+                and observation not in ("RETURN_PRESERVED", "COMPLETED_FIELDS_MATCH")):
+            # Both systems may have recorded a return while we were offline.
+            # An open Farmax delivery can still catch up normally.
+            return
+        effect["route_action"] = True
 
     def _begin_projection(self, conn, internal, operation, mapping):
         blocker = "MAPPING_MISSING" if operation != "WAITING" and not mapping else None
@@ -958,6 +996,7 @@ class SyncJournal:
     def _completion_observed(self, conn, internal):
         return conn.execute("""SELECT 1 FROM SyncEffects E JOIN SyncOrders O ON O.scope=E.scope AND O.internal_id=E.internal_id
             WHERE E.scope=? AND E.internal_id=? AND E.operation='DONE' AND E.state='ACKNOWLEDGED'
+            AND E.observation='COMPLETED_FIELDS_MATCH'
             AND E.generation=O.effect_generation AND O.cancellation='NONE' AND O.source_review IS NULL""", (self.scope, internal)).fetchone() is not None
 
     def cancel(self, internal_id, external_id=None, request_id=None, evidence=None):
@@ -1279,11 +1318,15 @@ class SyncJournal:
                 return True
             receipt = observation if isinstance(observation, dict) else None
             observation = receipt.get("observation") if receipt else observation
-            if error is None and observation not in ("COMPLETED_FIELDS_MATCH", "DEPARTURE_FIELDS_MATCH", "WAITING_FIELDS_MATCH"):
+            if error is None and observation not in (
+                    "COMPLETED_FIELDS_MATCH", "DEPARTURE_FIELDS_MATCH", "WAITING_FIELDS_MATCH", "RETURN_PRESERVED"):
                 raise ValueError("A persisted-field observation is required for acknowledgement")
             if error is None:
                 payload = json.loads(row[6])
                 authority = json.loads(row[8] or "{}")
+                if observation == "RETURN_PRESERVED" and not (
+                        payload.get("authoritative_projection") and receipt and receipt.get("outcome") == observation):
+                    return False
                 if observation == "DEPARTURE_FIELDS_MATCH" and row[7] != "IN_ROUTE":
                     return False
                 if observation == "WAITING_FIELDS_MATCH" and row[7] != "WAITING":
@@ -1311,7 +1354,7 @@ class SyncJournal:
                              (observation, time.time(), self.scope, sequence))
                 outcome, reason = (receipt["outcome"], receipt.get("reason")) if receipt else ("MATCHED", None)
                 remote = json.loads(conn.execute("SELECT remote_state FROM SyncOrders WHERE scope=? AND internal_id=?", (self.scope, row[0])).fetchone()[0] or "{}")
-                if remote.get("heldAt"):
+                if remote.get("heldAt") and observation != "RETURN_PRESERVED":
                     outcome, reason = "PARTIAL", "Farmax não representa o bloqueio de despacho do Velide."
                 conn.execute("""UPDATE SyncOrders SET projection_outcome=?,projection_reason=?,
                     projection_blocker=NULL,projection_since=NULL WHERE scope=? AND internal_id=?""",
