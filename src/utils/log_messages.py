@@ -52,10 +52,17 @@ _ERROR_MESSAGES = (
      "A sessão do Velide expirou. Conecte novamente para continuar a sincronização."),
     (("forbidden", "http_403", "403 forbidden", "http 403", "status code 403"),
      "O Velide não autorizou esta operação. Confira a loja e as permissões de acesso com o responsável."),
-    (("timeout", "timed out", "connection refused", "connection reset", "network is unreachable",
+    (("connection refused", "connection reset", "network is unreachable",
       "connecterror", "all connection attempts failed", "getaddrinfo failed", "response lost"),
      "Não foi possível confirmar a comunicação com o Velide. Verifique a conexão com a internet "
-     "e acompanhe a sincronização antes de reenviar o pedido."),
+      "e acompanhe a sincronização antes de reenviar o pedido."),
+    (("timeout", "timed out"),
+     "A operação demorou mais que o esperado. Confira a situação antes de tentar novamente."),
+    (("authoritative route/courier/time", "authoritative completion time"),
+     "Confira no Velide o entregador e os horários da rota antes de atualizar o Farmax."),
+    (("invalid_address",),
+     "Não foi possível encontrar um endereço válido. Confira o endereço do pedido "
+     "no sistema de origem e no Velide antes de tentar novamente."),
     (("http_429", "too many requests", "http 429", "status code 429"),
      "O Velide recebeu muitas solicitações. Aguarde alguns instantes para continuar a sincronização."),
     (("http_500", "http_502", "http_503", "http_504", "service unavailable", "bad gateway",
@@ -84,17 +91,20 @@ def _known_error(error):
     return None
 
 
+UNKNOWN = "Não foi possível concluir a operação. Se o problema continuar, consulte o suporte."
+
+
 def humanize_error(error):
-    """Explain a failure; unknown causes remain visible instead of disappearing."""
-    if isinstance(error, dict) and error.get("code") == "INVALID_ADDRESS" and error.get("message"):
-        return error["message"]
+    """Only our own translations are safe to relay, even for Portuguese prefixes."""
+    if isinstance(error, dict) and error.get("code"):
+        mapped = _known_error(str(error["code"]))
+        if mapped:
+            return mapped
     message = _known_error(error)
     if message:
         return message
     text = _error_text(error).strip()
-    if text in (message for _, message in _ERROR_MESSAGES) or text.startswith((
-            "Não ", "O ", "Os ", "A ", "As ", "Erro ", "Falha ", "Verifique ", "Confira ",
-            "Sincronização ", "Pedido ", "Cancelamento ", "Conexão ", "Sessão ", "Ocorreu ")):
+    if text in (message for _, message in _ERROR_MESSAGES):
         return text
     if text.startswith("{"):
         try:
@@ -103,12 +113,7 @@ def humanize_error(error):
                 return humanize_error(value)
         except ValueError:
             pass
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    # A complete traceback belongs in the diagnostic file. Keep its actual cause
-    # on screen, including unknown errors, rather than a stack of implementation details.
-    detail = lines[-1] if "Traceback (most recent call last)" in text and lines else (lines[0] if lines else "causa não informada")
-    return ("Não foi possível concluir a sincronização. Detalhe: {}. "
-            "Se o problema continuar, consulte o suporte com os registros de diagnóstico.").format(detail.rstrip("."))
+    return UNKNOWN
 
 
 def dashboard_message(record):
@@ -121,15 +126,20 @@ def dashboard_message(record):
         return humanize_error(error)
     # These existing signals already reach the main-screen logger. Translate the
     # technical reason while preserving the operation/order context around it.
-    match = re.match(r"(Sincronização pendente(?: \([^)]*\))?|Sincronização pausada|Erro na reconciliação|Erro no rastreamento):\s*(.*)", message, re.S)
+    match = re.match(r"(Sincronização pendente(?: \([\w -]{1,36}\))?|Sincronização pausada|Erro na reconciliação|Erro no rastreamento):\s*(.*)", message, re.S)
     if match:
         prefix, error = match.groups()
         return prefix + ": " + humanize_error(error)
     known = _known_error(message) if record.levelno >= logging.WARNING else None
     if known:
         return known
-    if "Traceback (most recent call last)" in message:
-        return humanize_error(message)
+    if record.levelno >= logging.WARNING or record.exc_info or re.search(
+            r"Traceback|https?://|[A-Za-z]:\\|(?:Exception|Error)\b|Bearer |[{}]", message):
+        if record.name.startswith(("connectors.farmax", "services.strategies.farmax")):
+            return "Confira a operação no Farmax. Se a falha persistir, acione o suporte."
+        if record.name.startswith(("api.sqlite", "workers.sqlite", "services.tracking_persistence")):
+            return "Confira o histórico neste computador com o suporte antes de reenviar pedidos."
+        return humanize_error(record.exc_info[1] if record.exc_info else message)
     return message
 
 
