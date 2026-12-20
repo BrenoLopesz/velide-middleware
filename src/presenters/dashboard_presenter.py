@@ -107,6 +107,12 @@ class DashboardPresenter(QObject):
             self._dashboard_view.deliverymen_settings_clicked.connect(
                 self._services.deliverymen_retriever.request_deliverymen_mapping_screen
             )
+            footer = self._dashboard_view.footer
+            self._services.reconciliation.sync_finished.connect(footer.read_success)
+            self._services.reconciliation.sync_error.connect(footer.read_failed)
+            self._services.websockets.incomplete_update.connect(footer.read_failed)
+            self._services.websockets.incomplete_update.connect(
+                lambda _: self._services.reconciliation.trigger_reconciliation())
             ws_fsm.s_connecting.entered.connect(
                 lambda: self._update_footer(ConnectionState.CONNECTING)
             )

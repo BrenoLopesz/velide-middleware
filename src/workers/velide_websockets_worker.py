@@ -126,7 +126,7 @@ class VelideWebsocketsWorker(QRunnable):
         Signals the loop to exit and force-closes the active transport.
         """
         self._is_running = False
-        self.logger.info("Solicitação de parada do WebSocket recebida.")
+        self.logger.debug("Solicitação de parada do WebSocket recebida.")
         
         if self._loop and self._task:
             try:
@@ -175,28 +175,31 @@ class VelideWebsocketsWorker(QRunnable):
                 await self._subscribe_and_listen(token)
 
             except (ConnectionClosedError, OSError, asyncio.TimeoutError) as e:
-                if self.api_config.native and getattr(e, "code", None) == 4403:
+                if getattr(e, "code", None) == 4403:
                     self.signals.error_occurred.emit("Acesso ao canal do Velide recusado.")
                     self.signals.connection_state_changed.emit(ConnectionState.ERROR)
                     break
                 self.logger.warning(
                     f"Conexão perdida ou falha na rede ({type(e).__name__}: {e}). "
-                    f"Tentando reconectar em {self._retry_delay}s..."
+                    f"Tentando reconectar em {self._retry_delay}s...",
+                    extra={"user_message": f"Conexão com o Velide interrompida. Nova tentativa em {self._retry_delay:g} s."}
                 )
                 self.signals.connection_state_changed.emit(
                     ConnectionState.DISCONNECTED
                 )
 
             except TransportQueryError as e:
-                self.signals.error_occurred.emit(str(e))
+                denied = any((item.get("extensions") or {}).get("code") in ("FORBIDDEN", "ACCESS_DENIED")
+                             for item in getattr(e, "errors", None) or [] if isinstance(item, dict))
+                self.signals.error_occurred.emit("Acesso ao canal do Velide recusado." if denied else str(e))
                 self.signals.connection_state_changed.emit(ConnectionState.ERROR)
                 break
 
             except TransportError as e:
                 # Should restart almost immediately. This is cleaned up later.
-                self._retry_delay = 0.5
                 self.logger.warning(
-                    f"Erro de transporte (possível rejeição de token): {e}"
+                    f"Erro de transporte: {e}",
+                    extra={"user_message": f"Conexão com o Velide interrompida. Nova tentativa em {self._retry_delay:g} s."}
                 )
                 self.signals.connection_state_changed.emit(
                     ConnectionState.DISCONNECTED
@@ -206,7 +209,7 @@ class VelideWebsocketsWorker(QRunnable):
             except Exception as e:
                 # Critical logic error or unexpected crash
                 error_msg = str(e)
-                self.logger.exception("Erro inesperado no WebSocket.")
+                self.logger.exception("Erro inesperado no WebSocket.", extra={"diagnostic_only": True})
                 
                 # Check for fatal auth errors to stop spamming
                 if "Sessão expirada" in error_msg:
@@ -257,7 +260,9 @@ class VelideWebsocketsWorker(QRunnable):
         async with Client(
             transport=self._transport, fetch_schema_from_transport=False
         ) as session:
-            self.logger.info("Conectado ao Velide.")
+            self.logger.info("Conexão com o Velide restabelecida." if getattr(self, "_connected_once", False)
+                             else "Conectado ao Velide.")
+            self._connected_once = True
             self.signals.connection_state_changed.emit(ConnectionState.CONNECTED)
             
             # CRITICAL: Reset retry delay upon successful connection
@@ -281,8 +286,8 @@ class VelideWebsocketsWorker(QRunnable):
                     try:
                         validated_action = LatestAction.model_validate(action_data)
                         self.signals.action_received.emit(validated_action)
-                    except ValidationError:
-                        self.logger.exception("Erro de validação de dados.")
-                        # We do not disconnect, just log and skip the bad frame
-                    except KeyError:
-                        self.logger.exception("Dados incompletos recebidos no payload.")
+                    except (ValidationError, KeyError):
+                        self.logger.exception("Erro de validação de dados.", extra={"diagnostic_only": True})
+                        self.signals.error_occurred.emit("INCOMPLETE_UPDATE")
+                elif "latestAction" not in data:
+                    self.signals.error_occurred.emit("INCOMPLETE_UPDATE")

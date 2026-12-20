@@ -271,9 +271,20 @@ def test_dashboard_shows_connection_established_during_courier_setup(qtbot, monk
         presenter.start()
         status = dashboard.footer.connection_status.label
         assert status.text() == "Conectado"
+        footer = dashboard.footer
+        footer.read_success(0)
+        previous = footer.last_read
+        services.websockets._socket_error("INCOMPLETE_UPDATE")
+        assert "Em atraso" in footer.freshness.text() and status.text() == "Conectado"
         services.websockets.sig_disconnected.emit()
         qtbot.waitUntil(lambda: status.text() == "Desconectado")
         services.websockets.sig_connected.emit()
         qtbot.waitUntil(lambda: status.text() == "Conectado")
+        assert footer.last_read == previous and "Em atraso" in footer.freshness.text()
+        footer.read_success(0)
+        assert "Lista:" in footer.freshness.text()
+        with qtbot.waitSignal(services.websockets.access_refused) as refused:
+            services.websockets._socket_error("Acesso ao canal do Velide recusado.")
+        assert "permissões" in refused.args[0]
     finally:
         fsm.machine.stop()

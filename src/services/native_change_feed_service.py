@@ -57,12 +57,14 @@ class NativeFeedWorker(QRunnable):
                 rows = self.journal.native_states(states, True, dirty)
                 publications.append((states, rows))
             remaining = self.journal.dirty_orders(due_only=True)
-            return dict(publications=publications, more=page["eventSequence"] != page["headSequence"]
+            return dict(publications=publications, debt=bool(self.journal.dirty_orders()),
+                        more=page["eventSequence"] != page["headSequence"]
                         or bool(remaining))
 
 
 class NativeChangeFeedService(QObject):
     progressed = pyqtSignal()
+    freshness = pyqtSignal(bool)
 
     def __init__(self, gateway, journal, reconciler):
         super().__init__()
@@ -123,6 +125,7 @@ class NativeChangeFeedService(QObject):
             self.followup.start(100)
             return
         elif error:
+            self.freshness.emit(False)
             self.reconciler.sync_error.emit(error)
             # Notification bursts must not cause a retry storm during an outage.
             if self.running and ticket == (self.generation, self.gateway.generation):
@@ -134,6 +137,7 @@ class NativeChangeFeedService(QObject):
                 if not self.running or ticket != (self.generation, self.gateway.generation):
                     return
             self.pending = self.pending or result["more"]
+            self.freshness.emit(not self.pending and not result.get("debt"))
             self.progressed.emit()
         if (self.running and ticket == (self.generation, self.gateway.generation)
                 and self.pending):
