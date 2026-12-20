@@ -106,8 +106,7 @@ class InstallerRunnableWorker(QRunnable):
                 encoding="latin-1",  # Inno Setup logs often use this encoding
             )
 
-            print(f"Installer STDOUT:\n{process.stdout}")
-            print(f"Installer STDERR:\n{process.stderr}")
+            self.logger.debug("Installer stdout=%s stderr=%s", process.stdout, process.stderr)
 
         except subprocess.CalledProcessError as e:
             # This block catches errors where the installer runs but returns
