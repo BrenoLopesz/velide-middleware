@@ -533,6 +533,27 @@ class SyncJournal:
                          (reviewed, self.scope, internal))
             address_cases.event(conn, row, "REVIEWED" if reviewed else "REOPENED")
 
+    def check_delivery_link(self, case, repository, delivery_id=None):
+        """Read-only preflight. Only native_states may commit a link or enqueue ERP work."""
+        internal = case["internal_id"]
+        original, sale = address_cases.active_sale(case, repository)
+        if original["source_context"].get("address") != sale.source_context["address"]:
+            return False
+        # Check after the Firebird read, outside its transaction. An intervening
+        # review, cancellation, competing mapping or feed event invalidates the UI.
+        with self._db() as db:
+            conn = db._get_conn()
+            current = address_cases.checked(self, conn, internal, case["version"], "PENDING")
+            if (current["job_id"] != case["job_id"] or not current["job_id"]
+                    or current["scope"] != case["scope"]
+                    or conn.execute("SELECT 1 FROM SyncDirtyOrders WHERE scope=? AND internal_id=?",
+                                    (self.scope, internal)).fetchone()):
+                return False
+            if delivery_id and conn.execute("SELECT 1 FROM DeliveryMapping WHERE external_delivery_id=?",
+                                            (delivery_id,)).fetchone():
+                return False
+            return True
+
     def reread_address(self, internal, version, repository, confirmed=None):
         with self._db() as db:
             row = address_cases.checked(self, db._get_conn(), internal, version, "PENDING")

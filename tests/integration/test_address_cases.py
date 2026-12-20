@@ -234,6 +234,7 @@ def test_review_widget_changes_only_case_history(rejected, qtbot, monkeypatch):
     inbox.pending.click()
     qtbot.waitUntil(lambda: inbox.list.count() == 1)
     assert inbox.list.item(0).text().endswith(" · Velide Legado") and "Rua A, 1" in inbox.details.toPlainText()
+    assert not inbox.link.isVisible()
     assert "não vincula" in inbox.details.toPlainText()
     inbox.review.click()
     qtbot.waitUntil(lambda: inbox.pending.text() == "Pendências (0)")
@@ -247,3 +248,156 @@ def test_review_widget_changes_only_case_history(rejected, qtbot, monkeypatch):
     with engine.connect() as db:
         assert db.execute(text("SELECT * FROM ENTREGAS")).fetchall() == before
     store.pool.waitForDone()
+
+
+@pytest.fixture
+def worker_policy():
+    import asyncio
+    from utils.fix_asyncio import apply_asyncio_fix
+    previous = asyncio.get_event_loop_policy()
+    apply_asyncio_fix()
+    yield
+    asyncio.set_event_loop_policy(previous)
+
+
+@pytest.fixture
+def link_inbox(tmp_path, rejected, remote_state, qtbot, monkeypatch, worker_policy):
+    import httpx
+    from PyQt5.QtGui import QFont
+    from api.velide_gateway import VelideGateway
+    from visual.components.address_cases import AddressInbox
+    from visual.screens.dashboard_screen import DashboardScreen
+    _, repo, engine = rejected
+    config = ApiConfig(velide_server="https://native.invalid/graphql",
+                       velide_websockets_server="wss://native.invalid/graphql", native=NATIVE)
+    scope = SCOPE.replace("native.invalid", "native.invalid/graphql")
+    store = SyncJournalService(str(tmp_path / "link.db"), scope, source_timezone=NATIVE.timezone)
+    store.journal.accept("123", payload(repo))
+    refusal = remote_state(None, execution=None, jobId="failed", importStatus="FAILED",
+                           deliveryId=None, code="ADDRESS_NUMBER_REQUIRED")
+    store.journal.native_states([refusal])
+    gateway = VelideGateway(config, TargetSystem.FARMAX)
+    gateway.update_token("original")
+    service = DeliveriesService(gateway, config, TargetSystem.FARMAX, DeliveryRepository(), store)
+    dispatcher = service._dispatcher
+    dispatcher._running = dispatcher._authorized = dispatcher._recovery_ready = True
+    dispatcher._authorized_epoch = gateway.generation
+    monkeypatch.setattr("visual.fonts.fonts", {"regular_small": QFont()})
+    opened = MagicMock()
+    monkeypatch.setattr("visual.components.address_cases.QDesktopServices.openUrl", opened)
+    dashboard = DashboardScreen()
+    qtbot.addWidget(dashboard)
+    inbox = AddressInbox(dashboard, service, repo)
+    options = dict(connectionName="Loja Centro", externalOrderId="123", deliveries=[
+        dict(id=f"0000000{i}-0000-4000-8000-000000000000", address=f"Rua A, {i}", additionalInfo="Casa",
+             createdAt="2026-11-11T15:00:00Z", revision=str(i) * 64) for i in range(1, 7)])
+    responses = [dict(data=dict(integrationDeliveryLinkOptions=options)), dict(data=dict(linkExistingDelivery={"success": True}))]
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        result = responses[len(requests) - 1]
+        if result is None:
+            raise httpx.ReadTimeout("Reply lost")
+        return httpx.Response(200, json=result)
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client(transport=httpx.MockTransport(handle), **kwargs))
+    inbox.pending.click()
+    qtbot.waitUntil(lambda: inbox.link.isVisible() and not inbox.busy)
+    yield SimpleNamespace(inbox=inbox, store=store, gateway=gateway, requests=requests, options=options,
+                          responses=responses, engine=engine, refusal=refusal, service=service)
+    assert not opened.called
+    inbox.timer.stop()
+    store.pool.waitForDone()
+
+
+def open_picker(f, qtbot):
+    from visual.components.delivery_link import DeliveryLinkDialog
+    f.inbox.link.click()
+    picker = f.inbox.dialog.findChild(DeliveryLinkDialog)
+    qtbot.waitUntil(lambda: picker.list.count() > 0 or not picker.confirm.isVisible())
+    return picker
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_link_from_middleware_only_selected_delivery_and_reconcile_after_restart(link_inbox, qtbot, remote_state, lost):
+    f = link_inbox
+    if lost:
+        f.responses[1] = None
+    picker = open_picker(f, qtbot)
+    assert picker.list.count() == 6 and not picker.confirm.isEnabled()
+    assert "12:00" in picker.list.item(0).text() and "Loja Centro" in picker.source.text()
+    picker.list.setCurrentRow(0)
+    picker.search.setText("Rua A, 4")
+    assert picker.list.item(0).isHidden() and not picker.confirm.isEnabled()
+    picker.list.setCurrentRow(3)
+    assert picker.confirm.isEnabled() and len(f.requests) == 1
+    with qtbot.waitSignal(f.inbox.dispatcher.mutation_changed):
+        picker.confirm.click()
+        picker.confirm.click()
+    assert ("sem confirmação" if lost else "Entrega vinculada") in picker.status.text()
+    assert len(f.requests) == 2
+    order = dict(merchantId=NATIVE.merchant_id, connectionId=NATIVE.connection_id, externalOrderId="123", jobId="failed")
+    preview, link = [json.loads(request.content) for request in f.requests]
+    assert all(r.headers["Authorization"] == "Bearer original" and
+               r.headers["X-Merchant-ID"] == NATIVE.merchant_id for r in f.requests)
+    assert "integrationDeliveryLinkOptions" in preview["query"] and preview["variables"] == order
+    selected = f.options["deliveries"][3]
+    assert "linkExistingDelivery" in link["query"] and "importIntegrationOrder" not in link["query"]
+    assert link["variables"] == {"input": dict(order, deliveryId=selected["id"], revision=selected["revision"])}
+    assert f.store.journal.address_history()[0]["case_state"] == "PENDING"
+    assert not f.store.journal.next_effect() and not f.store.journal.claim(native=True)
+    restarted = SyncJournal(f.store.journal.path, f.store.journal.scope, source_timezone=NATIVE.timezone)
+    restarted.native_states([remote_state("PENDING", revision="2", execution=None, jobId="link", deliveryId=selected["id"]),
+                             f.refusal])
+    f.inbox.refresh()
+    qtbot.waitUntil(lambda: f.inbox.pending.text() == "Pendências (0)")
+    assert restarted.address_history()[0]["external_id"] == selected["id"]
+    assert not restarted.claim(native=True)
+
+
+@pytest.mark.parametrize("change", ["review", "sale", "session", "mapping", "cancel", "back"])
+def test_link_rechecks_pending_case_before_http(link_inbox, qtbot, change):
+    from api.sqlite_manager import DeliveryStatus
+    f = link_inbox
+    picker = open_picker(f, qtbot)
+    picker.list.setCurrentRow(0)
+    if change == "back":
+        picker.back.click()
+    else:
+        if change == "review":
+            f.store.journal.review_address("123", 1, True)
+        elif change == "sale":
+            edit(f.engine, "Rua Nova, 999")
+        elif change == "session":
+            f.gateway.update_token("replacement")
+        elif change == "mapping":
+            with f.store.journal._db() as db:
+                assert db.add_delivery_mapping(f.options["deliveries"][0]["id"], "456", DeliveryStatus.ADDED)
+        else:
+            f.store.journal.cancel("123")
+        picker.confirm.click()
+        qtbot.waitUntil(lambda: not picker.confirm.isVisible())
+    assert len(f.requests) == 1 and f.store.journal.get_order("123")["external_id"] is None
+
+
+@pytest.mark.parametrize("case", ["empty", "wrong-order", "forbidden", "stale"])
+def test_link_empty_denied_and_stale_responses_cannot_be_confirmed(link_inbox, qtbot, case):
+    f = link_inbox
+    if case == "empty":
+        f.options["deliveries"] = []
+    elif case == "wrong-order":
+        f.options["externalOrderId"] = "456"
+    elif case == "forbidden":
+        f.responses[0] = {"errors": [{"message": "redacted", "extensions": {"code": "FORBIDDEN"}}]}
+    else:
+        f.responses[1] = dict(data=dict(linkExistingDelivery=dict(success=False, code="STALE_LINK")))
+    picker = open_picker(f, qtbot)
+    if case == "stale":
+        picker.list.setCurrentRow(1)
+        picker.confirm.click()
+        qtbot.waitUntil(lambda: not picker.confirm.isVisible())
+    assert not picker.confirm.isVisible() and picker.status.objectName() == "error"
+    assert len(f.requests) == (2 if case == "stale" else 1)
+    assert f.store.journal.address_history()[0]["case_state"] == "PENDING"

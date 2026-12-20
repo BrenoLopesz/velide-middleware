@@ -53,6 +53,11 @@ The complete deployment also needs:
    `users.external_auth_subject`. Equal email addresses are not identity proof.
 5. Merchant membership with `integration.import`, `integration.read`,
    `integration.cancel`, `integration.retry` and `courier.read`.
+   Optional [manual delivery linking](ADDRESS_CASES.md) in the Middleware inbox
+   also requires `delivery.read` for `integrationDeliveryLinkOptions` and
+   `delivery.update` for `linkExistingDelivery`. The Middleware connector decides
+   whether to offer linking and validates the external order. The Farmax connector
+   checks the active sale in the original branch before preview and confirmation.
 6. An enabled `integration_connections` record for the intended merchant and ERP
    source (`CDS` or `Farmax`), owned by the correct native internal user.
 7. The actual merchant timezone, consistent with the installation's bound source

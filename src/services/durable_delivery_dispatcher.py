@@ -200,6 +200,31 @@ class DurableDeliveryDispatcher(QObject):
     def queue_delete(self, internal_id, external_id):
         self.request_cancel(internal_id, external_id)
 
+    def link_ready(self, ticket):
+        return (self.native and self.gateway.target == TargetSystem.FARMAX and self._current(ticket)
+                and self._authorized and self._authorized_epoch == ticket[1] and self._recovery_ready
+                and not self._rollout_paused and not self.journal._rollout_sealed and self.gateway.is_ready())
+
+    def delivery_link_worker(self, ticket, case, repository, candidate=None):
+        """Pin both steps to the session that opened the picker, including time queued in Qt."""
+        gateway = freeze_gateway(self.gateway)
+        args = (case["internal_id"], case["job_id"])
+
+        def preflight():
+            scope = "|".join((gateway.config.velide_server, TargetSystem.FARMAX.value,
+                              self.native.merchant_id, self.native.connection_id))
+            if scope != case["scope"] or not self.link_ready(ticket):
+                return False
+            try:
+                current = self.journal.journal.check_delivery_link(case, repository, str(candidate.id) if candidate else None)
+            except ValueError:
+                return False
+            return current and self.link_ready(ticket)
+
+        if candidate is None:
+            return NativeApiWorker(gateway, "delivery_link_options", *args, preflight=preflight)
+        return NativeApiWorker(gateway, "link_existing_delivery", *args, candidate, preflight=preflight)
+
     def _pump(self):
         if self._rollout_paused or not self._running or not self.gateway.is_ready():
             return

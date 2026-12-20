@@ -121,13 +121,10 @@ def checked(journal, conn, internal, version, expected):
     return rows[0]
 
 
-def edited_payload(row, repository):
-    """Use ordinary, active sales only. Never qualify a changed sale as an address edit."""
+def active_sale(row, repository):
+    """Both correction paths must still refer to the original active Farmax sale."""
     from connectors.farmax.farmax_mapper import FarmaxMapper
     internal = row["internal_id"]
-    if (not row["scope"].endswith("|Farmax") or len(row["scope"].split("|")) != 2
-            or row["job_id"] or not rejection(row)):
-        raise ValueError("Confira o pedido na conexão de origem.")
     deliveries = repository.fetch_deliveries_by_id((int(internal),), pending_only=True)
     if len(deliveries) != 1:
         raise ValueError("Não foi possível confirmar a venda ativa no Farmax.")
@@ -140,10 +137,20 @@ def edited_payload(row, repository):
             or before.get("sale_id", internal) != internal
             or any(not before.get(field) or before[field] != after.get(field) for field in fields)):
         raise ValueError("A venda, os itens ou a filial mudaram. Confira com o suporte.")
+    return original, order
+
+
+def edited_payload(row, repository):
+    """Never qualify a changed sale as an address edit."""
+    if (not row["scope"].endswith("|Farmax") or len(row["scope"].split("|")) != 2
+            or row["job_id"] or not rejection(row)):
+        raise ValueError("Confira o pedido na conexão de origem.")
+    original, order = active_sale(row, repository)
     previous = json.loads(row["corrected_payload"] or row["original_payload"])
     if previous["address"].strip() == order.address.strip():
         raise ValueError("Corrija o endereço no Farmax antes de fazer outra leitura.")
-    if before.get("presale_observed"):
+    after = order.source_context
+    if original["source_context"].get("presale_observed"):
         after = dict(after, presale_observed=True)
     return dict(original, address=order.address, reference=order.reference,
                 neighbourhood=order.neighbourhood, source_context=after)

@@ -13,11 +13,27 @@ que o endereço foi recusado. Cancelamentos conflitantes precisam de conferênci
   A confirmação lê de novo a mesma filial, venda, cliente, horário e itens. A integração guarda o
   envio recusado e uma cópia separada da correção. Se a resposta se perder, somente essa cópia é
   repetida, com a chave original. Edições posteriores não criam outra entrega.
-* **Velide:** **Corrigir no Velide** abre o pedido na loja de origem. Entre na mesma loja com
-  permissão para criar entregas. A integração confere o resultado automaticamente, mesmo após
-  reiniciar. Só um vínculo confirmado no Velide encerra a pendência como entrega localizada.
+* **Velide, se já existe uma entrega manual:** antes de iniciar a rota, abra **Pendências** no
+  Middleware, selecione a venda e clique em **Vincular a uma entrega existente**. Confira a conexão,
+  o endereço e o horário. Selecione a entrega correta e clique em **Confirmar vínculo**. Se a venda
+  já foi conferida, use **Histórico → Reabrir pendência** primeiro.
+* **Velide, se ainda não existe entrega:** **Corrigir no Velide** abre a correção de endereço no
+  navegador. Entre na loja de origem com permissão para criar entregas.
+
+O vínculo exige uma venda ativa na mesma filial e uma entrega manual da mesma loja, pendente,
+sem bloqueio, sem vínculo e sem saída anterior. Se nenhuma opção corresponder à venda, volte
+sem confirmar. Não crie outra entrega para a mesma venda. Se a resposta se perder, aguarde a
+sincronização e confira o **Histórico**. A integração recupera o vínculo mesmo após reiniciar.
+
+Com o entregador configurado, a saída e o retorno seguem as regras de atualização do Farmax.
+Cancelar a venda também pode cancelar a entrega vinculada. O vínculo não transfere pedidos
+entre o Velide Legado e o Velide.
+
+Para habilitar o vínculo, instale a API de `BrenoLopesz/velide-server#380`. Além das permissões
+usuais da integração, a conta da conexão precisa de `delivery.read` para consultar as entregas e
+`delivery.update` para confirmar. A seleção e a confirmação acontecem no Middleware.
 
 Cada conexão tem seu próprio histórico. Trocar a entrada de novos pedidos não transfere pendências.
-O destino padrão é `https://novo.velide.com.br`; outras instalações podem configurar a origem HTTPS
+Para **Corrigir no Velide**, o destino padrão é `https://novo.velide.com.br`; outras instalações podem configurar a origem HTTPS
 em `api.native.correction_web_url`. O link contém apenas o identificador da loja e do trabalho original.
 O painel web precisa incluir a alteração de `BrenoLopesz/velide-server#379`.
