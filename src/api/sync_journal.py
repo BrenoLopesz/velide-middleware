@@ -45,6 +45,7 @@ class SyncJournal:
         self.ownership = ownership
         self._effect_lock = _source_lock(path)
         self.farmax_since = None
+        self.checkout_warning_minutes = 30
         self._farmax_holds = set()
 
     def prepare_farmax_intake(self):
@@ -178,7 +179,13 @@ class SyncJournal:
     def _rows(self, conn, sql, args=()):
         cursor = conn.execute(sql, (self.scope,) + tuple(args))
         names = [field[0] for field in cursor.description]
-        return [dict(zip(names, row)) for row in cursor.fetchall()]
+        rows = [dict(zip(names, row)) for row in cursor.fetchall()]
+        if "projection_since" in names:
+            for row in rows:
+                if row.get("projection_blocker") == "CHECKOUT_PENDING":
+                    row["checkout_warning_minutes"] = self.checkout_warning_minutes
+                    row["source_timezone"] = self.source_timezone
+        return rows
 
     def bind_farmax_branch(self, branch):
         with self._db() as db:
@@ -691,6 +698,14 @@ class SyncJournal:
             previous = json.loads(row["farmax_progress"] or "{}")
             expected = json.loads(row["source_context"]) if row["source_context"] else payload.get("source_context")
             evidence = correlate_progress(internal, expected, previous, progress, self._legacy_adopted(conn))
+            # Status can change before CONCLUIDO during checkout. Keep evidence
+            # across snapshots and execution changes, separate from sale identity.
+            if evidence["accepted"] and (
+                    (expected or {}).get("presale_observed") or previous.get("presale_observed")
+                    or row["projection_blocker"] == "CHECKOUT_PENDING"
+                    or any(item["status"] in ("P", "E") for snapshot in (previous, evidence)
+                           for item in snapshot.get("ledger", []))):
+                evidence["presale_observed"] = True
             if self._presale_void(conn, row, evidence, previous):
                 evidence.update(decision="CANCEL", presale_void=True,
                                 reason="Pré-venda de entrega cancelada no Farmax antes da saída.")
@@ -706,6 +721,9 @@ class SyncJournal:
                 conn.execute("INSERT INTO SyncFarmaxEvents(scope,internal_id,evidence) VALUES(?,?,?)", (self.scope, internal, serialized))
                 # Failed observations don't erase the last complete item ledger.
                 if evidence["accepted"]:
+                    if row["projection_blocker"] == "CHECKOUT_PENDING" and evidence["decision"] == "ACTIVE":
+                        conn.execute("""UPDATE SyncEffects SET retry_at=0 WHERE scope=? AND internal_id=?
+                            AND state='PENDING' AND generation=?""", (self.scope, internal, row["effect_generation"]))
                     conn.execute("UPDATE SyncOrders SET farmax_progress=? WHERE scope=? AND internal_id=?", (serialized, self.scope, internal))
                     if evidence["source_context"].get("delivery_date") is not None:
                         conn.execute("UPDATE SyncOrders SET source_context=? WHERE scope=? AND internal_id=?", (encode(evidence["source_context"]), self.scope, internal))
@@ -717,6 +735,8 @@ class SyncJournal:
                 # Physical removal has no delivery date. Preserve the original
                 # receipt identity; no writer will run for cancellation intent.
                 if current.get("delivery_date") is not None:
+                    if (payload.get("source_context") or {}).get("presale_observed"):
+                        current = dict(current, presale_observed=True)
                     payload["source_context"] = current
                     conn.execute("UPDATE SyncOrders SET payload=? WHERE scope=? AND internal_id=?", (encode(payload), self.scope, internal))
             request_cancel = False
@@ -1088,11 +1108,14 @@ class SyncJournal:
             if not self._executable(effect["internal_id"]):
                 return None
             payload = json.loads(effect["payload"])
-            order = self._rows(conn, "SELECT payload,source_context,farmax_progress FROM SyncOrders WHERE scope=? AND internal_id=?", (effect["internal_id"],))[0]
+            order = self._rows(conn, "SELECT payload,source_context,farmax_progress,projection_blocker FROM SyncOrders WHERE scope=? AND internal_id=?", (effect["internal_id"],))[0]
+            progress = json.loads(order["farmax_progress"] or "{}")
             source = (json.loads(order["source_context"]) if order["source_context"] else
-                      json.loads(order["farmax_progress"] or "{}").get("source_context") or
+                      progress.get("source_context") or
                       json.loads(order["payload"] or "{}").get("source_context"))
             if source:
+                if progress.get("presale_observed") or order["projection_blocker"] == "CHECKOUT_PENDING":
+                    source["presale_observed"] = True
                 payload["source_context"] = source
             payload["legacy_adopted"] = self._legacy_adopted(conn)
             effect["payload"] = encode(payload)
@@ -1199,7 +1222,15 @@ class SyncJournal:
                 if row[7] != "WAITING" and (not mapping or payload.get("courier_local_id") is None or normalize_farmax_id(mapping[0]) != normalize_farmax_id(payload["courier_local_id"])):
                     self._latch_source_review(conn,row[0],{"kind":"SOURCE_CONFLICT","message":"Courier mapping changed during observation"})
                     return False
-            delay = min(900, 30 * 2 ** min(row[9], 5)) if blocker == "MAPPING_MISSING" else 30
+            delay = 30
+            if blocker in ("MAPPING_MISSING", "CHECKOUT_PENDING", "WAITING_FOR_SOURCE"):
+                delay = min(900, 30 * 2 ** min(row[9], 5))
+            if blocker == "CHECKOUT_PENDING":
+                since = conn.execute("SELECT projection_since FROM SyncOrders WHERE scope=? AND internal_id=?",
+                                     (self.scope, row[0])).fetchone()[0]
+                until_warning = since + self.checkout_warning_minutes * 60 - now
+                if until_warning > 0:
+                    delay = min(delay, until_warning)
             conn.execute("""UPDATE SyncEffects SET state=?,last_error=?, attempts=attempts+1,retry_at=?
                 WHERE scope=? AND sequence=?""",
                          ("PENDING" if error else "ACKNOWLEDGED", error, now+delay if error else 0, self.scope, sequence))

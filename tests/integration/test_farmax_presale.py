@@ -27,6 +27,94 @@ def presale(farmax_stack, request):
     return repo, engine
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_checkout_wait_ages_across_restart_and_resumes_on_change(
+        tmp_path, presale, remote_state, monkeypatch, legacy):
+    from connectors.farmax.errors import FarmaxCheckoutPending
+    from models.delivery_table_model import DeliveryRowStatus as Status, sync_row_status, projection_details
+    from test_farmax_undo_redo import apply, delivery
+
+    repo, engine = presale
+    journal = seeded(tmp_path, repo, "legacy|Farmax" if legacy else "review")
+    now = [1000.]
+    monkeypatch.setattr("api.sync_journal.time.time", lambda: now[0])
+    if legacy:
+        assert journal.claim() and journal.imported("123", "remote")
+        data = dict(execution_id="run", started_at="2026-11-11T15:00:00Z",
+                    occurred_at="2026-11-11T16:00:00Z", courier="courier")
+        assert journal.enqueue_effect("123", "run:done", "DONE", data)
+    else:
+        journal.native_states([remote_state("COMPLETED")])
+    assert sync_row_status(journal.get_order("123")) == Status.WRITE_PENDING
+    for attempt in range(2):
+        effect = journal.next_effect()
+        with pytest.raises(FarmaxCheckoutPending) as wait:
+            apply(journal, repo)
+        assert journal.effect_result(effect["sequence"], str(wait.value), effect["generation"],
+                                     error_kind=wait.value.kind)
+        journal = SyncJournal(journal.path, journal.scope, source_timezone="America/Sao_Paulo")
+        row = journal.get_order("123")
+        assert row["projection_since"] == 1000
+        assert sync_row_status(row) == Status.CHECKOUT
+        assert "13:00" in projection_details(row)
+        assert not journal.next_effect()
+        now[0] += 31
+    journal.checkout_warning_minutes = 1
+    assert sync_row_status(journal.get_order("123")) == Status.CHECK_PRESALE
+    assert delivery(engine) == ("S", None, None, None)
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE VENDAS SET STATUS='S',CONCLUIDO='S',HORAFINAL='13:15:00'"))
+    journal.record_farmax_progress("123", cancellation_progress(repo.fetch_sales_statuses_by_id((123,))))
+    apply(journal, repo)
+    assert not journal.next_effect()
+    assert delivery(engine) == ("V", 5, "12:00:00", "13:00:00")
+    assert sync_row_status(journal.get_order("123")) == Status.DELIVERED
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT DISTINCT HORAFINAL FROM VENDAS")).scalar() == "13:15:00"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_presale_status_change_alone_does_not_confirm_checkout(tmp_path, presale, remote_state, legacy):
+    from connectors.farmax.errors import FarmaxCheckoutPending
+    from test_farmax_undo_redo import apply, delivery
+
+    repo, engine = presale
+    journal = seeded(tmp_path, repo, "legacy|Farmax" if legacy else "review")
+    if legacy:
+        assert journal.claim() and journal.imported("123", "remote")
+        assert journal.enqueue_effect("123", "run:done", "DONE", dict(
+            execution_id="run", started_at="2026-11-11T15:00:00Z",
+            occurred_at="2026-11-11T16:00:00Z", courier="courier"))
+    else:
+        journal.native_states([remote_state("COMPLETED")])
+    # The first poll after intake already sees an ordinary status. The second
+    # active item is still unfinished even though neither is labelled P/E.
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE VENDAS SET STATUS='S'"))
+        conn.execute(text("UPDATE VENDAS SET CONCLUIDO='S' WHERE ORDEM=1"))
+    journal.record_farmax_progress("123", cancellation_progress(repo.fetch_sales_statuses_by_id((123,))))
+    resumed = SyncJournal(journal.path, journal.scope, source_timezone="America/Sao_Paulo")
+    with pytest.raises(FarmaxCheckoutPending):
+        apply(resumed, repo)
+    assert delivery(engine) == ("S", None, None, None)
+    with engine.begin() as conn:
+        assert conn.execute(text("SELECT COUNT(*) FROM VENDAS WHERE STATUS='S'")).scalar() == 2
+        conn.execute(text("UPDATE VENDAS SET CONCLUIDO='S' WHERE ORDEM=2"))
+    apply(resumed, repo)
+    assert delivery(engine) == ("V", 5, "12:00:00", "13:00:00")
+    assert not resumed.next_effect()
+
+
+def test_ordinary_sale_without_presale_evidence_keeps_its_projection_rules(farmax_stack):
+    repo, engine = farmax_stack
+    pending(engine)
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE VENDAS SET CONCLUIDO='N',HORAFINAL=NULL"))
+    assert repo.apply_delivery_effect(123, payload(repo), "America/Sao_Paulo") == "COMPLETED_FIELDS_MATCH"
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT DISTINCT CONCLUIDO,HORAFINAL FROM VENDAS")).all() == [("N", None)]
+
+
 def test_open_presale_legacy_departure_and_early_completion_do_not_check_out(presale):
     repo, engine = presale
     assert repo.fetch_pending_ids() == [123]

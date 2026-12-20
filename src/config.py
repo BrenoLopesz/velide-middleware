@@ -105,6 +105,7 @@ class ReconciliationConfig(BaseModel):
         return self
 
 class FarmaxConfig(BaseModel):
+    checkout_warning_minutes: int = Field(default=30, ge=1, le=10080)
     host: str = Field(..., description="Address that host the Firebird.")
     file: str = Field(..., description="Firebird database file.")
     user: str = Field(..., description="Firebird user.")

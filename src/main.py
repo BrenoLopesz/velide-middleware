@@ -248,6 +248,8 @@ def build_services(app_config: Settings, upgrade=None, ownership=None) -> Servic
     journal = SyncJournalService(db_path, scope, configured_source_identity(app_config),
                                  app_config.api.native.timezone if app_config.api.native else app_config.api.source_timezone,
                                  ownership)
+    if app_config.farmax:
+        journal.journal.checkout_warning_minutes = app_config.farmax.checkout_warning_minutes
     if upgrade:
         journal.cds_baseline_path = upgrade.cds_baseline_path
         if app_config.target_system == TargetSystem.FARMAX:

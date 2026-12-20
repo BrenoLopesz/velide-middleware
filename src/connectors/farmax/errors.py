@@ -10,5 +10,9 @@ class FarmaxWaitingError(FarmaxEvidenceError):
     kind = "WAITING_FOR_SOURCE"
 
 
+class FarmaxCheckoutPending(FarmaxWaitingError):
+    kind = "CHECKOUT_PENDING"
+
+
 class FarmaxMappingMissing(FarmaxEvidenceError):
     kind = "MAPPING_MISSING"

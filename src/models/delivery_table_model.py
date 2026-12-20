@@ -2,6 +2,8 @@
 
 from enum import Enum
 import json
+import time
+from datetime import datetime
 import pytz
 from typing import Any, Dict, List, Optional
 from PyQt5.QtCore import QAbstractTableModel, QModelIndex, Qt
@@ -22,6 +24,9 @@ class DeliveryIdNotFoundError(LookupError):
 
 
 class DeliveryRowStatus(Enum):
+    WRITE_PENDING = "Farmax pendente"
+    CHECKOUT = "Aguardando caixa"
+    CHECK_PRESALE = "Conferir pré-venda"
     LINK_COURIER = "Vincular entregador"
     UNDEFINED = "Sem informação"
     ACKNOWLEDGE = "Reconhecido"
@@ -41,6 +46,9 @@ class DeliveryRowStatus(Enum):
 
 
 STATUS_DETAILS = {
+    DeliveryRowStatus.CHECK_PRESALE: "Confira a pré-venda no Farmax. Se não houver fechamento, acione o suporte. Não reenvie.",
+    DeliveryRowStatus.CHECKOUT: "O retorno será registrado após a confirmação do caixa.",
+    DeliveryRowStatus.WRITE_PENDING: "A atualização no Farmax ainda não foi confirmada.",
     DeliveryRowStatus.LINK_COURIER: "Abra Configurar Entregadores nesta conexão. Não reenvie o pedido.",
     DeliveryRowStatus.UNDEFINED: "Não foi possível identificar a situação da entrega.",
     DeliveryRowStatus.MISSING: (
@@ -63,6 +71,9 @@ STATUS_DETAILS = {
 
 
 STATUS_COLORS: Dict[DeliveryRowStatus, Optional[QBrush]] = {
+    DeliveryRowStatus.CHECKOUT: QBrush(QColor(5, 129, 206)),
+    DeliveryRowStatus.CHECK_PRESALE: QBrush(QColor(190, 99, 0)),
+    DeliveryRowStatus.WRITE_PENDING: QBrush(QColor(190, 99, 0)),
     DeliveryRowStatus.LINK_COURIER: QBrush(QColor(190, 99, 0)),
     DeliveryRowStatus.UNDEFINED: None,
     DeliveryRowStatus.ACKNOWLEDGE: None,
@@ -103,12 +114,27 @@ def map_db_status_to_ui(db_status: DeliveryStatus) -> DeliveryRowStatus:
     return DB_TO_UI_MAP.get(db_status, DeliveryRowStatus.UNDEFINED)
 
 
+def checkout_minutes(row):
+    return max(0, int((time.time() - row["projection_since"]) // 60))
+
+
 def projection_details(row):
     facts = json.loads(row.get("effect_authority") or "{}").get("facts", {})
+    if row.get("projection_blocker") == "CHECKOUT_PENDING":
+        completed = (facts.get("execution") or {}).get("completedAt")
+        when = ""
+        if completed and row.get("source_timezone"):
+            instant = datetime.fromisoformat(completed.replace("Z", "+00:00"))
+            if instant.tzinfo:
+                when = instant.astimezone(pytz.timezone(row["source_timezone"])).strftime(" às %H:%M")
+        return (f"Entregue no Velide{when}. Pré-venda {row['internal_id']} aberta no Farmax. "
+                f"Retorno pendente há {checkout_minutes(row)} min.")
     if row.get("projection_blocker") == "MAPPING_MISSING":
         if facts.get("deliveryStatus") == "COMPLETED":
             return "Entregue no Velide. Saída e retorno sem confirmação no Farmax."
         return "Em rota no Velide. Saída pendente no Farmax."
+    if row.get("projection_outcome") == "PENDING" and facts.get("deliveryStatus") == "COMPLETED":
+        return "Entregue no Velide. Retorno sem confirmação no Farmax."
     return None
 
 
@@ -123,11 +149,17 @@ def sync_row_status(row) -> DeliveryRowStatus:
         return DeliveryRowStatus.CANCELLED
     if row.get("projection_blocker") == "MAPPING_MISSING":
         return DeliveryRowStatus.LINK_COURIER
+    if row.get("projection_blocker") == "CHECKOUT_PENDING":
+        return (DeliveryRowStatus.CHECK_PRESALE if checkout_minutes(row) >= row.get("checkout_warning_minutes", 30)
+                else DeliveryRowStatus.CHECKOUT)
+    facts = json.loads(row.get("effect_authority") or "{}").get("facts", {})
+    if row.get("projection_outcome") == "PENDING" and facts.get("deliveryStatus") in ("IN_TRANSIT", "COMPLETED"):
+        return DeliveryRowStatus.WRITE_PENDING
     if row.get("submission") in ("QUEUED","SUBMITTING","RETRY"):
         return DeliveryRowStatus.SENDING
     if row.get("submission") == "ACCEPTED":
         return DeliveryRowStatus.PROCESSING
-    remote = json.loads(row.get("remote_state") or "{}")
+    remote = json.loads(row.get("remote_state") or "{}") or facts
     return {"IN_TRANSIT":DeliveryRowStatus.IN_PROGRESS,"COMPLETED":DeliveryRowStatus.DELIVERED,
             "CANCELLED":DeliveryRowStatus.CANCELLED}.get(remote.get("deliveryStatus"),
             DeliveryRowStatus.ADDED if row.get("external_id") else DeliveryRowStatus.ACKNOWLEDGE)
