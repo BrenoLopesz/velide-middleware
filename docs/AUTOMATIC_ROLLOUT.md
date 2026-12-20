@@ -125,6 +125,14 @@ also requires one matching local `ENTREGAS` row with `STATUS='S'` inside
 the intake window. An open item alone never creates a delivery. Departure
 can precede checkout; completion waits for Farmax to close the pré-venda.
 
+For cancellation, correlate branch, sale, customer, sale and delivery dates,
+address, sale clock and the retained item ledger. Dispatch checks the same
+source identity and item keys, but a clock-only discrepancy does not prove a
+different customer or block dispatch. A rejected observation interrupts any
+evidence sequence used for cancellation. Only consecutive identical rejections
+share a history row (`repeats` counts additional reads; `last_seen` is UTC).
+The last verified item ledger is independent of that row.
+
 Farmax can retain the pending delivery after **Del – Cancelar Pré-venda**.
 An inactive item (`I`) alone is inconclusive. The journal requires a complete
 open `E/N/V` observation immediately followed by the same complete set of items

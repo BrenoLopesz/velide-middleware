@@ -2,6 +2,20 @@
 from connectors.farmax.identity import normalize_farmax_id
 from connectors.farmax.sale_status import KNOWN, item_status
 
+_FIELDS = {
+    "branch_id": "filial", "sale_id": "número da venda", "customer_id": "cliente",
+    "sale_date": "data da venda", "delivery_date": "data da entrega",
+    "address": "endereço", "sale_time": "horário da venda",
+}
+
+
+def _mismatch(result, field):
+    # A sale clock is required to establish the cancellation lifetime, but is
+    # not a dispatch identity field. Never include the differing values here.
+    action = ("Conferência do cancelamento pendente." if field == "sale_time"
+              else "Atualização bloqueada. Confira o pedido no Farmax.")
+    return dict(result, mismatch=field, reason=f"Farmax: divergência de {_FIELDS[field]}. {action}")
+
 
 def _whole_presale(snapshot, status, concluded):
     items = snapshot.get("items") or []
@@ -43,20 +57,20 @@ def correlate_progress(internal, expected, previous, progress, adopted=False):
     result = dict(progress, accepted=False)
     contexts = [item.get("source_context") for item in progress.get("items", [])]
     if not progress.get("snapshot_complete") or not contexts or not contexts[0] or any(value != contexts[0] for value in contexts):
-        return dict(result, reason="A leitura dos itens está incompleta. Uma nova consulta será feita.")
+        return dict(result, mismatch="incomplete", reason="A leitura dos itens está incompleta. Uma nova consulta será feita.")
     context = contexts[0]
     if normalize_farmax_id(context.get("sale_id", internal)) != internal:
-        return dict(result, reason="A identificação da venda mudou. Confira o pedido no Farmax.")
+        return _mismatch(result, "sale_id")
     original = previous.get("source_context") or expected
     if not original and not adopted:
-        return dict(result, reason="Não foi possível relacionar a venda ao pedido original. Confira o pedido no Farmax.")
+        return dict(result, mismatch="unlinked", reason="Não foi possível relacionar a venda ao pedido original. Confira o pedido no Farmax.")
     if original:
-        for field in ("branch_id", "sale_id", "customer_id", "sale_date", "delivery_date", "address", "sale_time"):
+        for field in _FIELDS:
             # Deletion removes the delivery date, not the retained sale identity.
             if field == "delivery_date" and context.get(field) is None:
                 continue
             if field in original and original[field] != context.get(field):
-                return dict(result, reason="A identificação ou os dados originais da venda mudaram. Confira o pedido no Farmax.")
+                return _mismatch(result, field)
     ledger = {tuple(item["key"]): item["status"] for item in previous.get("ledger", [])}
     if not ledger and original:
         for item in original.get("item_keys", []):
@@ -65,7 +79,7 @@ def correlate_progress(internal, expected, previous, progress, adopted=False):
     for item in progress["items"]:
         key = tuple(normalize_farmax_id(item[field]) for field in ("branch_id", "id", "item_id", "item_order"))
         if key[:2] != (context["branch_id"], internal):
-            return dict(result, reason="Os itens pertencem a outra venda ou filial. Confira o pedido no Farmax.")
+            return dict(result, mismatch="items", reason="Os itens pertencem a outra venda ou filial. Confira o pedido no Farmax.")
         current[key] = item_status((item.get("status") or "").strip().upper(),
                                    item.get("concluded"), item.get("sale_type"))
     # A disappeared cancelled row remains evidence. Disappearance of an active

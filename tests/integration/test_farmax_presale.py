@@ -74,6 +74,47 @@ def test_delivery_presale_does_not_inherit_other_open_sale_types(farmax_stack, s
     assert cancellation_progress(repo.fetch_sales_statuses_by_id((123,)))["decision"] == "UNRESOLVED"
 
 
+def test_repeated_rejections_are_one_run_and_never_cancellation_evidence(tmp_path, farmax_stack, caplog):
+    repo, engine = farmax_stack
+    pending(engine)
+    with engine.begin() as db:
+        db.execute(text("UPDATE VENDAS SET STATUS='E',CONCLUIDO='N'"))
+    journal = seeded(tmp_path, repo, scope="legacy|Farmax")
+    assert journal.claim()["operation"] == "ADD" and journal.imported("123", "remote")
+
+    def observe():
+        return journal.record_farmax_progress("123", cancellation_progress(repo.fetch_sales_statuses_by_id((123,))))
+
+    assert observe()["accepted"]
+    accepted = journal.get_order("123")["farmax_progress"]
+    with engine.begin() as db:
+        db.execute(text("UPDATE VENDAS SET TEMPENDERECO='private address'"))
+    assert observe()["mismatch"] == "address"
+    for _ in range(4):
+        journal = SyncJournal(journal.path, journal.scope)
+        assert not observe()["changed"]
+    assert journal.get_order("123")["farmax_progress"] == accepted
+    assert caplog.text.count("divergência de endereço") == 1
+    assert "private address" not in caplog.text
+    with sqlite3.connect(journal.path) as db:
+        assert db.execute("SELECT repeats,last_seen IS NOT NULL FROM SyncFarmaxEvents ORDER BY sequence").fetchall() == [
+            (0, 0), (4, 1)]
+    with engine.begin() as db:
+        db.execute(text("UPDATE VENDAS SET TEMPENDERECO='Rua A, 1',HORA='11:00:01'"))
+    clock = observe()
+    assert clock["mismatch"] == "sale_time" and "bloqueada" not in clock["reason"]
+    with engine.begin() as db:
+        db.execute(text("UPDATE VENDAS SET HORA='11:00:00'"))
+    assert observe()["changed"]  # restored accepted snapshot ends the rejection run
+    with engine.begin() as db:
+        db.execute(text("UPDATE VENDAS SET TEMPENDERECO='private address'"))
+    assert observe()["changed"]
+    assert caplog.text.count("divergência de endereço") == 2
+    with engine.begin() as db:
+        db.execute(text("UPDATE VENDAS SET TEMPENDERECO='Rua A, 1',STATUS='I',CONCLUIDO='S'"))
+    assert not observe()["request_cancel"]  # rejection still breaks E -> I adjacency
+
+
 @pytest.mark.parametrize("sent", [False, True])
 def test_open_presale_partial_then_full_cancellation(tmp_path, presale, sent):
     repo, engine = presale
