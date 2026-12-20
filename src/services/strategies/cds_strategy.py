@@ -53,6 +53,8 @@ class CdsStrategy(IConnectableStrategy):
         self._running = True
         self._file_listener_worker = CdsLogsListenerWorker(self._folder_to_watch, self._baseline_path, self._pending_files)
         worker = self._file_listener_worker
+        from utils.log_handler import bind_logger
+        bind_logger(worker, getattr(self.logger, "extra", {}).get("profile"))
         worker.signals.new_order.connect(lambda data: self._on_new_file_found(data, worker))
         worker.signals.error.connect(lambda error: self.synchronization_failed.emit("", error) if worker is self._file_listener_worker and self._running else None)
         worker.signals.finished.connect(lambda: self._listener_finished(worker))

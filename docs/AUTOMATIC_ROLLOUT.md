@@ -72,11 +72,11 @@ an allowed release setting.
    service receives bindings and fingerprints without historical order payloads,
    courier mappings or events. It returns a ready package without a transfer
    manifest. Local publication creates a fresh native journal and token cache.
-4. **Novos pedidos: legado** remains selected. Use **Abrir conexão: Velide**
+4. **Novos pedidos: Velide Legado** remains selected. Use **Abrir conexão: Velide**
    to confirm login and map couriers. Let pending legacy intake drain before
    switching. The boundary is first durable observation of an ERP reference,
    not its creation timestamp. Select **Novos pedidos: Velide** when ready.
-5. To switch back choose **Novos pedidos: legado**. The selection persists
+5. To switch back choose **Novos pedidos: Velide Legado**. The selection persists
    through restart. Both connections continue processing their own work, including
    real ERP effects. Keep native available for native-owned orders. Restoring
    a pre-pilot backup or downgrading would lose newer ownership decisions.

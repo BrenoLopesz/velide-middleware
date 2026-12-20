@@ -121,6 +121,7 @@ def create_application() -> QApplication:
 def configure_logging(view: MainView):
     """Sets up logging and connects the handler to the main view."""
     log_handler = QLogHandler(parent=view)
+    view.dashboard_log = log_handler
     filters = [
         "httpx",
         "httpcore",
