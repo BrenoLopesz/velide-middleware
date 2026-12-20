@@ -46,14 +46,19 @@ def firebird(tmp_path):
             ).rstrip().rstrip(";")))
             db.execute(text(
                 "CREATE TABLE ENTREGAS (CD_VENDA INTEGER PRIMARY KEY, CD_ENTREGADOR INTEGER,"
-                "HORA_SAIDA TIME,HORA_CHEGADA TIME,STATUS CHAR(1))"
+                "HORA_SAIDA TIME,HORA_CHEGADA TIME,STATUS CHAR(1),CD_FILIAL INTEGER DEFAULT 1)"
             ))
             db.execute(text(
                 "CREATE TABLE VENDAS (CD_VENDA INTEGER,CONCLUIDO CHAR(1),"
-                "STATUS CHAR(1),HORAFINAL TIME)"
+                "STATUS CHAR(1),HORAFINAL TIME,CD_FILIAL INTEGER DEFAULT 1)"
             ))
             db.execute(text("CREATE TABLE TEST_WRITES (SALE_ID INTEGER)"))
+            db.execute(text("CREATE TABLE PARAMETROS (CD_FILIAL INTEGER)"))
+            db.execute(text("CREATE TABLE VENDEDORES (CD_VENDEDOR INTEGER,CD_FILIAL INTEGER,"
+                            "TIPO_FUNCIONARIO CHAR(1),STATUS CHAR(1),VENDEOUTRALOJA CHAR(1))"))
         with engine.begin() as db:
+            db.execute(text("INSERT INTO PARAMETROS VALUES(1)"))
+            db.execute(text("INSERT INTO VENDEDORES VALUES(42,2,'E','A','S')"))
             db.execute(text(
                 "CREATE TRIGGER TEST_DELIVERY_WRITE FOR ENTREGAS ACTIVE AFTER UPDATE "
                 "AS BEGIN INSERT INTO TEST_WRITES VALUES(NEW.CD_VENDA); END"
