@@ -5,9 +5,14 @@ import json
 import logging
 
 from config import AuthenticationConfig
-from models.exceptions import TokenStorageError
 from utils.access_token import AccessTokenDict
 from utils.token_storage import store_token_at_file
+
+
+EXPIRED = "Sua sessão expirou. Entre novamente no Velide."
+DENIED = "Esta conta não tem permissão. Confira a loja e o acesso."
+NETWORK = "Não foi possível renovar o acesso. Verifique a conexão."
+SESSION = "Não foi possível manter sua sessão neste computador."
 
 
 class RefreshTokenSignals(QObject):
@@ -96,7 +101,7 @@ class RefreshTokenWorker(QRunnable):
                 try:
                     error_data = response.json()
                     if error_data.get("error") == "invalid_grant":
-                        self.signals.error.emit("Sessão expirada. Faça login novamente.")
+                        self.signals.error.emit(EXPIRED)
                         return
                 except ValueError:
                     pass  # Not JSON, proceed to standard error handling
@@ -113,6 +118,8 @@ class RefreshTokenWorker(QRunnable):
             jsonResponse = cast(AccessTokenDict, jsonResponse)
 
             access_token = jsonResponse["access_token"]
+            if not isinstance(access_token, str) or not access_token:
+                raise ValueError("Invalid access credential")
 
             # Store the new token bundle
             if self._commit_token is not None:
@@ -122,33 +129,15 @@ class RefreshTokenWorker(QRunnable):
                 store_token_at_file(jsonResponse)
             self.signals.token.emit(access_token, jsonResponse["refresh_token"])
         except requests.HTTPError:
-            self.signals.error.emit("Servidor recusou a renovação do token.")
-            # Catches non-2xx responses from raise_for_status()
-            self.logger.exception(
-                "Ocorreu um erro no servidor during a solitação " \
-                "para recarregar token de acesso."
-            )
-        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
-            self.signals.error.emit("Falha de conexão ao renovar token.")
-            # Catches network-level errors
-            self.logger.exception(
-                "Falha ao conectar com o servidor para recarregar token de acesso."
-            )
+            self.signals.error.emit(DENIED if response.status_code == 403 else
+                                    NETWORK if response.status_code >= 500 or response.status_code in (408, 429) else SESSION)
+            self.logger.exception("Session renewal refused", extra={"diagnostic_only": True})
         except requests.RequestException:
-            self.signals.error.emit("Falha ao renovar token.")
-            # A catch-all for other 'requests' library errors
-            self.logger.exception(
-                "Falha ao solicitar recarregamento do token de acesso."
-            )
-        except json.JSONDecodeError:
-            self.signals.error.emit("Resposta de autenticação inválida.")
-            self.logger.exception("Servidor não retornou um JSON válido.")
-        except TokenStorageError:
-            self.signals.error.emit("Falha ao armazenar token renovado.")
-            self.logger.exception("Falha ao armazenar token de acesso.")
+            self.signals.error.emit(NETWORK)
+            self.logger.exception("Session renewal unavailable", extra={"diagnostic_only": True})
         except Exception:
-            self.signals.error.emit("Erro inesperado ao renovar token.")
-            self.logger.exception("Erro inesperado ao recarregar o token de acesso.")
+            self.signals.error.emit(SESSION)
+            self.logger.exception("Session could not be retained", extra={"diagnostic_only": True})
         finally:
             # Always emit the 'finished' signal
             self.signals.finished.emit()

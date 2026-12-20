@@ -1,6 +1,5 @@
 from PyQt5.QtCore import QObject, pyqtSignal, QRunnable
 import jwt
-from models.exceptions import TokenStorageError
 from utils.token_storage import read_token_from_file
 import logging
 
@@ -100,10 +99,7 @@ class StoredTokenRetrieverWorker(QRunnable):
             return False
         except jwt.InvalidTokenError:
             # Catches ExpiredSignatureError, InvalidTokenError, etc.
-            self.logger.warning(
-                "Código de acesso expirado ou inválido. " \
-                "Um novo token será solicitado..."
-            )
+            self.logger.debug("Verificando seu acesso ao Velide…")
             return True
 
     def run(self):
@@ -136,15 +132,9 @@ class StoredTokenRetrieverWorker(QRunnable):
             # Token is valid, emit signal with access token
             self.signals.token.emit(access_token, refresh_token)
 
-        except TokenStorageError as e:
-            self.signals.error.emit(f"Falha ao atualizar token: {str(e)}")
-            self.logger.exception("Falha ao obter token armazenado.")
-        except Exception as e:
-            self.signals.error.emit(f"Falha ao atualizar token: {str(e)}")
-            self.logger.exception(
-                "Ocorreu um erro inesperado ao buscar o token armazenado."
-            )
-            self.signals.error.emit(str(e))
+        except Exception:
+            self.signals.error.emit("Não foi possível manter sua sessão neste computador.")
+            self.logger.exception("Stored session unavailable", extra={"diagnostic_only": True})
         finally:
             # Always emit finished signal when done
             self.signals.finished.emit()

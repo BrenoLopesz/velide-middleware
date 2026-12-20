@@ -3,13 +3,14 @@ from config import AuthenticationConfig
 from typing import Optional
 
 import jwt
+import logging
 import time
 from threading import RLock
 from utils.token_storage import store_token_at_file
 
 from workers.authorization_flow_worker import AuthorizationFlowWorker
 from workers.stored_token_retriever_worker import StoredTokenRetrieverWorker, auth_context
-from workers.refresh_token_worker import RefreshTokenWorker
+from workers.refresh_token_worker import RefreshTokenWorker, EXPIRED, NETWORK, DENIED
 
 from api.velide_gateway import VelideGateway
 
@@ -20,6 +21,7 @@ class AuthService(QObject):
     error = pyqtSignal(str, str)
     device_code_requested = pyqtSignal() 
     session_invalidated = pyqtSignal()
+    login_required = pyqtSignal()
 
     def __init__(
         self, 
@@ -122,7 +124,8 @@ class AuthService(QObject):
         worker.signals.token.connect(lambda access, refresh: self._on_access_token_received(access, refresh, generation, revision))
         # The AsyncTokenProvider is listening to this!
         worker.signals.error.connect(
-            lambda msg: self.error.emit("Erro ao buscar token armazenado", msg) if generation == self._session_generation and revision == self._credential_revision else None
+            lambda msg: self.error.emit("Verifique seu acesso ao Velide", "Entre no Velide para continuar." if msg == "Nenhum token encontrado." else msg)
+            if generation == self._session_generation and revision == self._credential_revision else None
         )
         self._thread_pool.start(worker)
 
@@ -234,11 +237,19 @@ class AuthService(QObject):
         worker.signals.token.connect(lambda access, refresh: self._on_access_token_received(access, refresh, generation, revision+1))
         worker.signals.finished.connect(lambda: setattr(self, "_refreshing", False) if generation == self._session_generation else None)
         
-        # TODO: 'error' signal is unused. Fix it.
-        worker.signals.error.connect(
-            # If refresh fails, we might need to logout.
-            lambda msg: self.error.emit("Sessão expirada. Faça login novamente.", msg) if generation == self._session_generation else None
-        )
+        def failed(message):
+            if generation != self._session_generation or revision != self._credential_revision or self._rollout_paused:
+                return
+            if message == NETWORK:
+                self._current_refresh_token = refresh_token
+                self._refresh_timer.start(30000)
+            logging.getLogger(__name__).warning("Session renewal: %s", message, extra={"user_message": message})
+            self.error.emit("Sessão expirada" if message == EXPIRED else "Verifique seu acesso ao Velide", message)
+            if message in (EXPIRED, DENIED):
+                self.invalidate_session()
+                self.login_required.emit()
+
+        worker.signals.error.connect(failed)
         self._thread_pool.start(worker)
 
     def pause_for_rollout(self):
