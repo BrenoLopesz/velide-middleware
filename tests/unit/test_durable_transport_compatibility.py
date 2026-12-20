@@ -94,6 +94,50 @@ ADDRESS_ERROR = {
 }
 
 
+def test_explicit_correction_reaches_http_once_with_the_original_key(tmp_path, farmax_stack, qtbot, monkeypatch, caplog):
+    from sqlalchemy import text
+    from connectors.farmax.farmax_mapper import FarmaxMapper
+    repo, engine = farmax_stack
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE ENTREGAS SET STATUS='S', CD_ENTREGADOR=NULL, HORA_SAIDA=NULL"))
+    pool = ControlledPool()
+    monkeypatch.setattr("services.durable_delivery_dispatcher.QThreadPool.globalInstance", lambda: pool)
+    config = ApiConfig(velide_server="https://dispatch.invalid/graphql", velide_websockets_server="wss://dispatch.invalid/graphql")
+    gateway = VelideGateway(config, TargetSystem.FARMAX)
+    gateway.update_token("fixture")
+    store = ImmediateJournal(tmp_path / "case.db", config.velide_server + "|Farmax")
+    requests = []
+
+    def handle(request):
+        requests.append(json.loads(request.content)["variables"])
+        if len(requests) == 1:
+            return httpx.Response(200, json={"errors": [ADDRESS_ERROR], "data": None})
+        return add_response()
+
+    transport(monkeypatch, handle)
+    dispatcher = DurableDeliveryDispatcher(gateway, store)
+    dispatcher.start()
+    try:
+        dispatcher.queue_add("123", FarmaxMapper.to_order(repo.fetch_deliveries_by_id((123,))[0]))
+        pool.run_next()
+        assert not pool.jobs
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE VENDAS SET TEMPENDERECO='Rua Nova, 52'"))
+        preview = store.journal.reread_address("123", 1, repo)
+        store.journal.reread_address("123", 1, repo, preview)
+        dispatcher._pump()
+        dispatcher._pump()
+        pool.run_next()
+        assert not pool.jobs
+        assert [request["address"] for request in requests] == ["Rua A, 1", "Rua Nova, 52"]
+        assert requests[0]["timestamp"] == requests[1]["timestamp"]
+        assert requests[0]["idempotencyKey"] == requests[1]["idempotencyKey"] == "123"
+        assert store.journal.address_history()[0]["case_state"] == "LINKED"
+        assert "Rua Nova" not in caplog.text
+    finally:
+        dispatcher.stop()
+
+
 @pytest.mark.parametrize("body", [{"errors": [ADDRESS_ERROR], "data": None}, {"errors": [ADDRESS_ERROR]}])
 def test_legacy_address_rejection_waits_for_explicit_retry_across_restart(stack, monkeypatch, body):
     _, journal, pool, create = stack
@@ -245,7 +289,7 @@ def test_farmax_dashboard_omits_rejected_addresses_and_keeps_monitoring(
             strategy._source_progress("123", progress)
         service._dispatcher._pump()
         assert store.journal.get_order("123")["cancellation"] == "CONFLICT"
-        assert visible()["123"] == "Erro" and shown.count("123") == 1
+        assert visible()["123"] == "Rever cancel." and shown.count("123") == 1
         assert not pool.jobs and requests == ["123", "127", "125", "126"]
     finally:
         service.stop_listening()

@@ -47,6 +47,14 @@ class DashboardPresenter(QObject):
         self._connect_signals()
         self._dashboard_view.deliveries_table.retry_enabled = services.deliveries.supports_retry
         self._dashboard_view.deliveries_table.retry_requested.connect(services.deliveries.retry_native_order)
+        from services.deliveries_service import DeliveriesService
+        from visual.screens.dashboard_screen import DashboardScreen
+        from config import TargetSystem
+        if (isinstance(self._dashboard_view, DashboardScreen)
+                and isinstance(services.deliveries, DeliveriesService) and services.deliveries._journal
+                and services.deliveries._target_system == TargetSystem.FARMAX):
+            from visual.components.address_cases import AddressInbox
+            self.inbox = AddressInbox(self._dashboard_view, services.deliveries, strategy._repository)
 
     def start(self) -> None:
         """Called when the dashboard becomes active."""
