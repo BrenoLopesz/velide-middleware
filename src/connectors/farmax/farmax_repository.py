@@ -395,6 +395,7 @@ class FarmaxRepository:
             if not apply and (changed or item_changes):
                 raise FarmaxWaitingError("Aguardando a atualização da entrega no Farmax pelo Velide.")
             if apply and changed:
+                self._check_departure(conn, context, delivery, desired, changed)
                 # Compare every managed field, including NULLs, under the row lock.
                 params = dict(changed, id=sale_id, branch=int(context["branch_id"]))
                 predicates = []
@@ -499,6 +500,7 @@ class FarmaxRepository:
         if not apply and (changed or pending_items):
             raise FarmaxWaitingError("Aguardando a atualização da entrega no Farmax pelo Velide.")
         if apply and changed:
+            self._check_departure(conn, context, delivery, desired, changed)
             params = dict(changed, id=sale_id, branch=int(context["branch_id"]), old_status=status)
             result = conn.execute(text("UPDATE ENTREGAS SET " + ", ".join(field.upper() + "=:" + field for field in changed)
                                        + " WHERE CD_VENDA=:id AND CD_FILIAL=:branch AND STATUS=:old_status"), params)
@@ -732,8 +734,57 @@ class FarmaxRepository:
                          + predicate + " ORDER BY CD_VENDA" + suffix)
             return [row[0] for row in conn.execute(query, params)]
 
+    def _courier_predicate(self, conn, notify=False):
+        if self._engine.dialect.name == "sqlite":
+            metadata = "SELECT 1 FROM pragma_table_info('VENDEDORES') WHERE upper(name)='VENDEOUTRALOJA'"
+        else:
+            metadata = ("SELECT 1 FROM RDB$RELATION_FIELDS WHERE RDB$RELATION_NAME='VENDEDORES' "
+                        "AND RDB$FIELD_NAME='VENDEOUTRALOJA'")
+        branches = "CD_FILIAL=:branch"
+        if conn.execute(text(metadata)).first():
+            branches += " OR VENDEOUTRALOJA='S'"
+        elif notify:
+            message = "O Farmax não possui o campo VENDEOUTRALOJA. Apenas entregadores da filial local estão disponíveis."
+            self.logger.warning(message, extra={"user_message": message})
+        return "TIPO_FUNCIONARIO='E' AND STATUS='A' AND (" + branches + ")"
+
+    def _check_departure(self, conn, context, delivery, desired, changed):
+        # A pending row can already contain the selected code. Check the
+        # departure itself, but do not disqualify a historical return or undo.
+        if desired["cd_entregador"] is not None and (
+                delivery["status"] == "S" or "cd_entregador" in changed or "hora_saida" in changed):
+            self._require_courier(conn, context["branch_id"], desired["cd_entregador"])
+
+    def _require_courier(self, conn, branch, code):
+        # Lock all records for the code, even a hidden namesake. A single
+        # CD_ENTREGADOR cannot identify which branch's record was intended.
+        sql = ("SELECT CASE WHEN CD_FILIAL IS NOT NULL AND " + self._courier_predicate(conn) +
+               " THEN 1 ELSE 0 END FROM VENDEDORES WHERE CD_VENDEDOR=:code")
+        if self._engine.dialect.name.startswith("firebird"):
+            sql += " WITH LOCK"
+        matches = conn.execute(text(sql), {"branch": int(branch), "code": code}).fetchall()
+        if code <= 0 or len(matches) != 1 or not matches[0][0]:
+            raise FarmaxMappingMissing(
+                "Confira o código, a situação e a autorização do entregador para esta filial no Farmax.")
+
     def fetch_deliverymen(self):
         with self._engine.connect() as conn:
             branch = self._branch(conn)
-            return [FarmaxDeliveryman(cd_vendedor=str(row[0]), nome=row[1]) for row in conn.execute(text(
-                "SELECT CD_VENDEDOR,NOME FROM VENDEDORES WHERE TIPO_FUNCIONARIO='E' AND STATUS='A' AND CD_FILIAL=:branch ORDER BY NOME"), {"branch": int(branch)})]
+            sql = """SELECT v.CD_VENDEDOR, v.NOME, v.CD_FILIAL,
+                (SELECT COUNT(*) FROM VENDEDORES other WHERE other.CD_VENDEDOR=v.CD_VENDEDOR)
+                FROM VENDEDORES v WHERE """ + self._courier_predicate(conn, notify=True)
+            couriers = []
+            for code, name, home, matches in conn.execute(text(sql + " ORDER BY v.NOME,v.CD_VENDEDOR"),
+                                                          {"branch": int(branch)}):
+                try:
+                    key = normalize_farmax_id(code)
+                    home = normalize_farmax_id(home)
+                    if matches != 1 or int(key) <= 0:
+                        raise ValueError
+                except ValueError:
+                    message = "Código de entregador duplicado ou inválido. Confira os cadastros das filiais no Farmax."
+                    self.logger.warning(message, extra={"user_message": message})
+                    continue
+                couriers.append(FarmaxDeliveryman(cd_vendedor=key, nome=name,
+                                                   shared_branch=home if home != branch else None))
+            return couriers

@@ -1,4 +1,5 @@
 import logging
+from connectors.farmax.identity import courier_key
 from typing import Dict, List, Optional, Tuple
 from api.velide_gateway import VelideGateway
 from config import ApiConfig, TargetSystem
@@ -57,10 +58,7 @@ class DeliverymenRetrieverService(QObject):
         self, external_id: str
     ) -> Optional[BaseLocalDeliveryman]:
         if not self._local_deliverymen:
-            self.logger.warning(
-                f"Busca por entregador falhou ({external_id})! "
-                "Lista ainda não foi inicializada."
-            )
+            self.logger.debug("Aguardando a lista de entregadores do Farmax.")
             return None
         
         # O(1) Lookup: Get internal ID from the dictionary
@@ -74,7 +72,7 @@ class DeliverymenRetrieverService(QObject):
             (
                 local_deliveryman
                 for local_deliveryman in local_deliverymen
-                if local_deliveryman.id == internal_id
+                if courier_key(local_deliveryman.id) == courier_key(internal_id)
             ),
             None,
         )
@@ -99,7 +97,7 @@ class DeliverymenRetrieverService(QObject):
     def request_deliverymen_mapping_exit(self) -> None:
         """Called by the Presenter when user clicks 
         the cancel button on mappings screen."""
-        self.logger.info("Nenhuma alteração realizada na relação dos entregadores.")
+        self.logger.info("Vínculos de entregadores mantidos.")
         self.cancel_mappings.emit()
 
     def mark_mapping_as_finished(self) -> None:
@@ -112,7 +110,7 @@ class DeliverymenRetrieverService(QObject):
         local_deliverymen: List[BaseLocalDeliveryman],
     ) -> None:
         # 1. Create a set of valid local IDs for fast lookup
-        valid_local_ids = {d.id for d in local_deliverymen}
+        valid_local_ids = {courier_key(d.id) for d in local_deliverymen}
 
         # 2. Optimization: Convert the list of tuples to a Dict immediately.
         #    This solves the original bug and makes lookups instant (O(1)).
@@ -129,7 +127,7 @@ class DeliverymenRetrieverService(QObject):
                 return
 
             # Check 2: Is the mapped local ID actually valid?
-            if mapped_local_id not in valid_local_ids:
+            if courier_key(mapped_local_id) not in valid_local_ids:
                 # Case 2: Mapping exists, but the local_id is invalid/stale
                 self.mapping_is_incomplete.emit()
                 return
@@ -178,17 +176,20 @@ class DeliverymenRetrieverService(QObject):
             )
             return
 
+        self._velide_deliverymen = self._local_deliverymen = None
         velide_deliverymen_retriever = VelideWorker.for_get_deliverymen(
             self._gateway
         )
         velide_deliverymen_retriever.signals.deliverymen_retrieved.connect(
             self._on_receive_velide_deliverymen
         )
-        velide_deliverymen_retriever.signals.error.connect(self.error.emit)
+        velide_deliverymen_retriever.signals.error.connect(
+            lambda *_: self.error.emit("Não foi possível consultar os entregadores do Velide."))
         self.thread_pool.start(velide_deliverymen_retriever)
 
         self._strategy.fetch_deliverymen(
-            self._on_receive_local_deliverymen, self.error.emit
+            self._on_receive_local_deliverymen,
+            lambda *_: self.error.emit("Não foi possível consultar os entregadores do Farmax.")
         )
 
     def pause_for_rollout(self):

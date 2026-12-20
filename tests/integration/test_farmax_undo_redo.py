@@ -322,6 +322,8 @@ def test_hold_is_a_partial_visibility_result_and_release_reconciles(tmp_path, fa
 @pytest.mark.parametrize("status", ["IN_TRANSIT", "COMPLETED"])
 def test_same_status_replaces_execution_courier_and_business_times(tmp_path, farmax_stack, remote_state, status):
     repo, engine = farmax_stack
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO VENDEDORES VALUES(7,1,'Second courier','E','A')"))
     journal = seeded(tmp_path, repo)
     journal.native_states([remote_state(status)])
     apply(journal, repo)

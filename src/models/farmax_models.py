@@ -17,6 +17,7 @@ class FarmaxDeliveryman(BaseLocalDeliveryman):
     model_config = ConfigDict(populate_by_name=True, coerce_numbers_to_str=True)
     id: str = Field(alias="cd_vendedor")
     name: str = Field(alias="nome")
+    shared_branch: Optional[str] = None
 
 
 class FarmaxSale(BaseModel):

@@ -54,6 +54,7 @@ def firebird(tmp_path):
             for statement in statements:
                 if statement.startswith("INSERT"):
                     db.execute(text(statement))
+            db.execute(text("INSERT INTO VENDEDORES VALUES(42,1,'Active courier','E','A')"))
             db.execute(text("UPDATE ENTREGAS SET CD_VENDA=1"))
             db.execute(text("UPDATE VENDAS SET CD_VENDA=1"))
             db.execute(text(

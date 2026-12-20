@@ -24,6 +24,8 @@ class SQLiteService(QObject):
 
     # Emits the number of rows successfully inserted (int)
     add_many_mappings_result = pyqtSignal(int)
+    mappings_save_failed = pyqtSignal(tuple)
+    mappings_load_failed = pyqtSignal(tuple)
 
     # Emits the found ID (str) or None
     local_id_found = pyqtSignal(object)
@@ -100,6 +102,10 @@ class SQLiteService(QObject):
         #    - Connect the worker's 'error' to the specific error signal
         worker.signals.result.connect(result_signal.emit)
         worker.signals.error.connect(self.error_occurred.emit)
+        if result_signal == self.add_many_mappings_result:
+            worker.signals.error.connect(self.mappings_save_failed.emit)
+        elif result_signal == self.all_mappings_found:
+            worker.signals.error.connect(self.mappings_load_failed.emit)
         worker.signals.error.connect(self._record_failure)
         self._pending.add(worker)
         worker.signals.finished.connect(lambda: self._pending.discard(worker))

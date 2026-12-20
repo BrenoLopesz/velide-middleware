@@ -30,7 +30,7 @@ class DeliverymenMappingScreen(QWidget):
         self.main_widget = QWidget()
 
         self.description_label = QLabel(
-            text="Relacione os entregadores do Velide com os cadastrados no sistema."
+            text="Vincule cada entregador do Velide ao cadastro correspondente no Farmax."
         )
         self.description_label.setFont(self.fonts["regular_small"])
         self.description_label.setWordWrap(True)
@@ -39,11 +39,14 @@ class DeliverymenMappingScreen(QWidget):
         self.deliverymen_config_table = MappingTableView()
 
         self.instructions_label = QLabel(
-            "Para cada <b>Entregador Velide</b> à esquerda, "
-            "selecione o <b>Entregador Local</b> correspondente à direita."
+            "Confira os nomes e os códigos. Campos em branco mantêm os vínculos já salvos."
         )
         self.instructions_label.setFont(self.fonts["regular_small"])
         self.instructions_label.setWordWrap(True)
+        self.feedback = QLabel()
+        self.feedback.setTextFormat(Qt.PlainText)
+        self.feedback.setWordWrap(True)
+        self.feedback.setFont(self.fonts["regular_small"])
 
         # --- Buttons Section ---
         self.save_button = QPushButton("Salvar")
@@ -83,6 +86,7 @@ class DeliverymenMappingScreen(QWidget):
         self.main_layout.addWidget(self.description_label)
         self.main_layout.addWidget(self.deliverymen_config_table)
         self.main_layout.addWidget(self.instructions_label)
+        self.main_layout.addWidget(self.feedback)
         self.main_layout.addWidget(self.footer)
         self.main_layout.setSpacing(12)
 
@@ -116,6 +120,12 @@ class DeliverymenMappingScreen(QWidget):
 
     def get_mappings(self):
         return self.deliverymen_config_table.get_mappings()
+
+    def report(self, message, saving=False):
+        self.feedback.setText(message)
+        self.save_button.setEnabled(not saving)
+        self.cancel_button.setEnabled(not saving)
+        self.deliverymen_config_table.setEnabled(not saving)
 
     def set_cancel_visible(self, visible: bool):
         """
