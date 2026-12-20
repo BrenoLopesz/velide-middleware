@@ -156,7 +156,9 @@ class DurableDeliveryDispatcher(QObject):
             if self._standalone_address_rejection(row):
                 self.address_rejected.emit(row["internal_id"])
                 continue
-            if row["payload"] and ((row["submission"] != "TERMINAL" and row["cancellation"] != "ACKNOWLEDGED") or row.get("last_error") or row.get("source_review")):
+            if row["payload"] and ((row["submission"] != "TERMINAL" and row["cancellation"] != "ACKNOWLEDGED")
+                                   or row.get("last_error") or row.get("source_review")
+                                   or row.get("projection_outcome") in ("PARTIAL", "UNSUPPORTED")):
                 order = Order.model_validate(json.loads(row["payload"]))
                 if row.get("source_review") and self.gateway.target == TargetSystem.CDS:
                     from utils.cds_messages import describe_hold

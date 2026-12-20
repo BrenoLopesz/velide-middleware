@@ -26,7 +26,7 @@ def order(key, address="Rua das Flores, 213", sync_details=None):
     (Status.MISSING, "Fora da lista", "não confirma o cancelamento"),
     (Status.UNDEFINED, "Sem informação", "Não foi possível identificar"),
     (Status.PARTIAL, "Farmax: parcial", "representa apenas parte"),
-    (Status.UNSUPPORTED, "Farmax: sem equivalente", "não tem um estado equivalente"),
+    (Status.UNSUPPORTED, "Só no Velide", "não tem um estado equivalente"),
 ])
 def test_compact_status_explains_its_meaning_on_hover(status, label, explanation):
     model = DeliveryTableModel()
@@ -36,6 +36,22 @@ def test_compact_status_explains_its_meaning_on_hover(status, label, explanation
     index = model.index(0, 1)
     assert index.data() == label
     assert explanation in index.data(Qt.ToolTipRole)
+
+
+@pytest.mark.parametrize("outcome, state, expected", [
+    ("PARTIAL", {"heldAt": "2026-11-11"}, "não mostra esse bloqueio"),
+    ("PARTIAL", {"deliveryStatus": "IN_TRANSIT"}, "Confira os itens"),
+    ("UNSUPPORTED", {"deliveryStatus": "CANCELLED"}, "não cancela a venda"),
+    ("UNSUPPORTED", {"deleted": True}, "removida no Velide"),
+])
+def test_projection_explains_actual_business_difference(outcome, state, expected):
+    import json
+    from models.delivery_table_model import projection_details, sync_row_status
+    row = dict(remote_state=json.dumps(state), projection_outcome=outcome,
+               projection_reason="Internal technical reason")
+    assert sync_row_status(row) == Status[outcome]
+    assert expected in projection_details(row)
+    assert "Internal" not in projection_details(row)
 
 
 @pytest.fixture
