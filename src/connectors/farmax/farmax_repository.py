@@ -5,7 +5,9 @@ Matching fields acknowledges this projection, not the entire native ERP workflow
 """
 import logging
 import uuid
+from collections import defaultdict
 from datetime import date, datetime, time
+from itertools import chain
 from typing import List, Tuple
 
 import pytz
@@ -504,18 +506,34 @@ class FarmaxRepository:
                 raise FarmaxEvidenceError("Persisted sale-item projection does not match completion")
         return "COMPLETED_FIELDS_MATCH" if finish else "DEPARTURE_FIELDS_MATCH"
 
+    def _sale_batches(self, conn, sale_ids):
+        """Read complete sale groups in request order, including missing IDs."""
+        ids = list(dict.fromkeys(int(normalize_farmax_id(value)) for value in sale_ids))
+        for start in range(0, len(ids), 100):
+            batch = ids[start:start + 100]
+            placeholders, params = self._build_in_clause_params(batch)
+            predicate = " WHERE CD_VENDA IN (" + placeholders + ")"
+
+            # A join would multiply items for duplicate headers; filtering by
+            # branch in SQL would hide collisions that must remain inconclusive.
+            def grouped(query):
+                groups = defaultdict(list)
+                for row in conn.execute(text(query + predicate), params):
+                    item = _record(row)
+                    groups[int(normalize_farmax_id(item["cd_venda"]))].append(item)
+                return groups
+
+            sales = grouped("SELECT " + self.SALE_FIELDS + " FROM VENDAS")
+            deliveries = grouped("SELECT " + self.DELIVERY_FIELDS + " FROM ENTREGAS")
+            yield [(key, sales[key], deliveries[key]) for key in batch]
+
     def fetch_sales_statuses_by_id(self, cd_vendas: Tuple[float, ...]) -> List[FarmaxSale]:
         if not cd_vendas:
             return []
-        placeholders, params = self._build_in_clause_params(cd_vendas)
         with self._engine.connect() as conn:
             branch = self._branch(conn)
-            rows = [_record(row) for row in conn.execute(text("SELECT " + self.SALE_FIELDS + " FROM VENDAS WHERE CD_VENDA IN (" + placeholders + ")"), params)]
             result = []
-            for sale_id in cd_vendas:
-                sale_id = int(normalize_farmax_id(sale_id))
-                items = [row for row in rows if normalize_farmax_id(row["cd_venda"]) == str(sale_id)]
-                delivery_rows = [_record(row) for row in conn.execute(text("SELECT " + self.DELIVERY_FIELDS + " FROM ENTREGAS WHERE CD_VENDA=:id"), {"id": sale_id})]
+            for sale_id, items, delivery_rows in chain.from_iterable(self._sale_batches(conn, cd_vendas)):
                 logs = []
                 # Item changes do not require delivery logs. Read removal logs
                 # only for absent deliveries (legacy tables may lack an index).
