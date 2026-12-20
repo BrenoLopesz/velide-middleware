@@ -59,7 +59,7 @@ class DeliveriesService(QObject):
         # This bridges the gap between the Worker -> Dispatcher -> Service
         self._dispatcher.delivery_success.connect(self._on_add_delivery_request_success)
         self._dispatcher.deletion_success.connect(self._on_deletion_request_success)
-        self._dispatcher.task_failed.connect(self._on_delivery_request_failure)
+        self._dispatcher.task_failed.connect(self._dispatch_failure if journal else self._on_delivery_request_failure)
         if journal:
             self._dispatcher.order_restored.connect(self._on_order_restored)
             self._dispatcher.address_rejected.connect(self._on_address_rejected)
@@ -224,8 +224,8 @@ class DeliveriesService(QObject):
 
         # 3. Send to API (Replaces old _send_delivery_to_api)
         try:
+            self.delivery_update.emit(internal_id, DeliveryRowStatus.ACKNOWLEDGE if self._journal else DeliveryRowStatus.SENDING)
             self._dispatcher.queue_add(internal_id, normalized_order)
-            self.delivery_update.emit(internal_id, DeliveryRowStatus.SENDING)
         except Exception:
             self.logger.exception(
                 f"Falha inesperada ao adicionar pedido {internal_id} à fila."
@@ -362,9 +362,42 @@ class DeliveriesService(QObject):
         notice = (state.get("jobId"), state.get("code"), message)
         if self._native_notices.get(key) != notice:
             self._native_notices[key] = notice
-            self._on_delivery_request_failure(key, message)
-        elif self.get_order(key):
-            self.delivery_update.emit(key, DeliveryRowStatus.ERROR)
+            log_sync_error(self.logger, message, key)
+            self.delivery_failed.emit(key, message)
+        if self.get_order(key):
+            self.delivery_update.emit(key, state.get("_sync_status", DeliveryRowStatus.REVIEW))
+
+    def _dispatch_failure(self, internal_id, error):
+        if not internal_id or not self.get_order(internal_id):
+            self._on_delivery_request_failure(internal_id, error)
+            return
+        from models.delivery_table_model import STATUS_DETAILS, projection_details
+        ticket = self._dispatcher._ticket()
+
+        def committed(row):
+            if not self._dispatcher._current(ticket):
+                return
+            if not row:
+                self._on_delivery_request_failure(internal_id, error)
+                return
+            status = sync_row_status(row)
+            order = self.get_order(internal_id)
+            if not order:
+                return
+            if not row.get("last_error") and not row.get("source_review"):
+                return
+            order.sync_details = projection_details(row)
+            message = STATUS_DETAILS.get(status, "Confira a situação no Velide.")
+            if internal_id.startswith("cds-"):
+                message = "CDS: " + message
+            else:
+                message = f"Pedido {internal_id}: {message}"
+            self.logger.warning("Dispatch %s: %s", internal_id, error, extra={"user_message": message})
+            self.delivery_failed.emit(internal_id, error)
+            self.delivery_update.emit(internal_id, status)
+
+        self._journal.submit("get_order", internal_id, success=committed,
+                             failure=lambda reason: self._on_delivery_request_failure(internal_id, reason))
 
     def stop_listening(self):
         self._listening = False
@@ -415,7 +448,7 @@ class DeliveriesService(QObject):
                 success=lambda _: self._on_import_accepted(internal_id,result["jobId"]) if self._dispatcher._current(ticket) else None))
             worker.signals.failed.connect(lambda error: self._on_delivery_request_failure(internal_id, error["message"]) if self._dispatcher._current(ticket) else None)
             QThreadPool.globalInstance().start(worker)
-        self._journal.submit("retry_work", internal_id, success=prepared,
+        self._journal.submit("retry_work", internal_id, True, success=prepared,
                              failure=lambda error: self._on_delivery_request_failure(internal_id, error))
 
     def _on_import_accepted(self, internal_id, job_id):
