@@ -94,6 +94,32 @@ def _known_error(error):
 UNKNOWN = "Não foi possível concluir a operação. Se o problema continuar, consulte o suporte."
 
 
+def history_failure(operation, error, reference=None):
+    """Describe the failed local operation, never its path or external key."""
+    cause = str(error).lower()
+    if operation == "prune_old_deliveries":
+        return "A manutenção do histórico local não terminou. Se persistir, acione o suporte."
+    if "locked" in cause or "busy" in cause:
+        detail = "Histórico local ocupado. Aguarde."
+    elif "disk full" in cause or "disk is full" in cause or "no space" in cause:
+        detail = "Sem espaço neste computador. Libere espaço em disco."
+    elif any(key in cause for key in ("permission", "read-only", "readonly", "access is denied")):
+        detail = "Confira com o suporte as permissões do histórico local."
+    elif operation.startswith("get_") and isinstance(error, ValueError):
+        detail = "Não foi possível ler a situação salva da entrega. Acione o suporte."
+    else:
+        detail = "Acione o suporte."
+    action = {
+        "update_delivery_status": "Nova situação não salva aqui.",
+        "add_delivery_mapping": "Confirmação não salva aqui. Confira no Velide antes de reenviar.",
+        "add_many_delivery_mappings": "Confirmações não salvas aqui. Confira no Velide antes de reenviar.",
+        "add_many_mappings": "Não foi possível salvar os vínculos.",
+        "get_all_mappings": "Não foi possível carregar os vínculos.",
+    }.get(operation, "Não foi possível abrir o histórico neste computador." if not isinstance(error, ValueError) else "")
+    prefix = f"Pedido {reference}: " if reference and str(reference).isdigit() else ""
+    return prefix + (action + " " + detail).strip()
+
+
 def humanize_error(error):
     """Only our own translations are safe to relay, even for Portuguese prefixes."""
     if isinstance(error, dict) and error.get("code"):

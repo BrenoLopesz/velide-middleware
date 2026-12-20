@@ -96,6 +96,4 @@ class DailyCleanupService(QObject):
                 f"Limpeza concluída com sucesso. {deleted_count} registros removidos."
             )
         else:
-            self.logger.info(
-                "Limpeza concluída. Nenhum registro antigo precisou ser removido."
-            )
+            self.logger.debug("Histórico de entregas preservado.")

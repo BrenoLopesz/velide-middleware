@@ -66,6 +66,7 @@ class TrackingPersistenceService(QObject):
 
     def initialize(self):
         """Starts the hydration process."""
+        self._ready = False
         self.logger.info("Buscando entregas armazenadas...")
 
         if self.journal and not self.recovery_store:
@@ -139,7 +140,7 @@ class TrackingPersistenceService(QObject):
                 self._id_map[norm_id] = external_id
 
         if self.journal and not self.recovery_store:
-            self.journal.submit("restore", success=self._on_journal_loaded)
+            self.journal.submit("restore", success=self._on_journal_loaded, failure=self._restore_failed)
         else:
             self._finish_hydration()
 
@@ -189,8 +190,17 @@ class TrackingPersistenceService(QObject):
         self._cleanup_service.start_routine()
         self._finish_hydration()
 
+    def _restore_failed(self, error):
+        from utils.log_messages import history_failure
+        self.logger.error("History restore failed: %s", error,
+                          extra={"user_message": history_failure("restore", error)})
+
     def _finish_hydration(self):
-        self.logger.info("Entregas recuperadas. %s entregas carregadas na memória.", len(self._status_cache))
+        count = len(self._status_cache)
+        message = ("Nenhuma entrega anterior para carregar." if not count else
+                   "1 entrega carregada do histórico local." if count == 1 else
+                   f"{count} entregas carregadas do histórico local.")
+        self.logger.info(message, extra={"user_message": message})
         self._ready = True
         self.hydrated.emit()
 
@@ -243,7 +253,7 @@ class TrackingPersistenceService(QObject):
         # (meaning it failed before we could save it to DB)
         if norm_id in self._status_cache and norm_id not in self._id_map:
             del self._status_cache[norm_id]
-            self.logger.warning(f"Reserva do ID {norm_id} removida (Rollback).")
+            self.logger.debug("Released temporary reservation: %s", norm_id)
 
     def is_tracked(self, internal_id: RawID) -> bool:
         """
@@ -365,19 +375,17 @@ class TrackingPersistenceService(QObject):
 
         if norm_id not in self._status_cache:
             self.logger.warning(
-                f"Tentativa de atualizar status de ID não rastreado: {norm_id}"
+                f"Tentativa de atualizar status de ID não rastreado: {norm_id}",
+                extra={"user_message": f"Pedido {norm_id}: confira a entrega no Velide. Não está na lista ativa."}
             )
             return
 
-        # 1. Memory
-        self._status_cache[norm_id] = new_status
-        self._all_statuses[norm_id] = new_status
-
-        # 2. Async Persist
         ext_id = self._id_map.get(norm_id)
         if ext_id:
+            self._status_cache[norm_id] = new_status
+            self._all_statuses[norm_id] = new_status
             if deliveryman_id:
-                self.logger.info(
+                self.logger.debug(
                     f"Atualizando ID {norm_id}: "
                     f"Status={new_status.name}, "
                     f"EntregadorID={deliveryman_id}"
@@ -391,7 +399,7 @@ class TrackingPersistenceService(QObject):
             self.logger.error(
                 "Erro de integridade: ID Interno %s "
                 "existe no cache mas sem ID Externo.",
-                norm_id
+                norm_id, extra={"user_message": f"Pedido {norm_id}: não foi possível salvar a nova situação. Confira no Velide."}
             )
 
     def get_external_id(self, internal_id: RawID) -> Optional[str]:

@@ -220,14 +220,19 @@ class SQLiteWorker(QRunnable):
 
                 # Call the method with the stored arguments
                 op_result = method_to_call(*self.args)
+                if self.operation_name in ("update_delivery_status", "add_delivery_mapping") and not op_result:
+                    raise RuntimeError("Delivery mapping was not persisted")
 
             # Context exit commits. Never acknowledge a result before commit.
             self.signals.result.emit(op_result)
 
-        except Exception:
+        except Exception as error:
             # An error occurred, emit the error signal with traceback info
+            from utils.log_messages import history_failure
+            reference = self.args[1] if self.operation_name == "add_delivery_mapping" else None
             self.logger.exception(
-                f"Erro no SQLiteWorker executando {self.operation_name}"
+                f"Erro no SQLiteWorker executando {self.operation_name}",
+                extra={"user_message": history_failure(self.operation_name, error, reference)}
             )
             tb_info = sys.exc_info()
             self.signals.error.emit(tb_info)

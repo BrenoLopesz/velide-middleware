@@ -99,9 +99,11 @@ class SQLiteManager:
             self._create_tables()
             migrate_sync_schema(self.conn, self.db_path)
             return self
-        except Exception:
+        except Exception as error:
+            from utils.log_messages import history_failure
             self.logger.exception(
-                f"Erro ao conectar ao banco de dados em {self.db_path}."
+                f"Erro ao conectar ao banco de dados em {self.db_path}.",
+                extra={"user_message": history_failure("open", error)}
             )
             if self.conn:
                 self.conn.close()
@@ -123,7 +125,7 @@ class SQLiteManager:
                     self.conn.commit()
                 else:
                     self.logger.warning(
-                        f"Desfazendo mudanças devido ao erro: {exc_val}"
+                        f"Desfazendo mudanças devido ao erro: {exc_val}", extra={"diagnostic_only": True}
                     )
                     self.conn.rollback()
             except sqlite3.Error:
@@ -223,7 +225,7 @@ class SQLiteManager:
         except sqlite3.Error:
             conn.execute("ROLLBACK TO SAVEPOINT mapping_schema_upgrade")
             conn.execute("RELEASE SAVEPOINT mapping_schema_upgrade")
-            self.logger.exception("Falha ao criar tabelas ou trigger.")
+            self.logger.exception("Falha ao criar tabelas ou trigger.", extra={"diagnostic_only": True})
             raise
 
     # -----------------------------------------------------------------
@@ -463,9 +465,9 @@ class SQLiteManager:
             return False
         except sqlite3.Error:
             self.logger.exception(
-                "Ocorreu um erro inesperado ao adicionar um mapeamento de entrega."
+                "Ocorreu um erro inesperado ao adicionar um mapeamento de entrega.", extra={"diagnostic_only": True}
             )
-            return False
+            raise
 
     def add_many_delivery_mappings(
         self, mappings: List[Tuple[str, str, DeliveryStatus]]
@@ -559,14 +561,14 @@ class SQLiteManager:
                 return True
             else:
                 self.logger.warning(
-                    f"Nenhuma entrega encontrada para atualizar (ID: {external_id})"
+                    f"Nenhuma entrega encontrada para atualizar (ID: {external_id})", extra={"diagnostic_only": True}
                 )
                 return False
         except sqlite3.Error:
             self.logger.exception(
-                f"Erro ao atualizar status da entrega {external_id}."
+                f"Erro ao atualizar status da entrega {external_id}.", extra={"diagnostic_only": True}
             )
-            return False
+            raise
 
     def get_delivery_by_external_id(
         self, external_id: str
@@ -694,11 +696,11 @@ class SQLiteManager:
             rows = cursor.fetchall()
             return [(row[0], row[1], DeliveryStatus(row[2])) for row in rows]
         except sqlite3.Error:
-            self.logger.exception("Erro ao buscar entregas ativas.")
-            return []
+            self.logger.exception("Erro ao buscar entregas ativas.", extra={"diagnostic_only": True})
+            raise
         except ValueError:
-            self.logger.exception("Erro de conversão de Enum.")
-            return []
+            self.logger.exception("Erro de conversão de Enum.", extra={"diagnostic_only": True})
+            raise
         
     # -----------------------------------------------------------------
     # Maintenance Methods
