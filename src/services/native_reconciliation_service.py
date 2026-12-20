@@ -335,7 +335,7 @@ class NativeReconciliationService(QObject):
             if row and row.get("source_review"):
                 state = dict(state, _sync_review=json.loads(row["source_review"]))
             if row:
-                state = dict(state, _projection_outcome=row.get("projection_outcome"),
+                state = dict(state, _sync_status=sync_row_status(row), _projection_outcome=row.get("projection_outcome"),
                              _projection_reason=row.get("projection_reason"))
             if row and row["payload"] and (
                 (row["submission"] != "TERMINAL"
@@ -345,7 +345,8 @@ class NativeReconciliationService(QObject):
             ):
                 order = Order.model_validate(json.loads(row["payload"]))
                 order.ui_status_hint = sync_row_status(row)
-                order.sync_details = "Velide: {}{} | Farmax: {}{}".format(
+                from models.delivery_table_model import projection_details
+                order.sync_details = projection_details(row) or "Velide: {}{} | Farmax: {}{}".format(
                     "DELETED" if state.get("deleted") else state.get("deliveryStatus") or "UNRESOLVED",
                     " (em espera)" if state.get("heldAt") else "",
                     row.get("projection_outcome") or "PENDING",

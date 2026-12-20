@@ -114,6 +114,7 @@ class FarmaxStrategy(IConnectableStrategy):
             lambda internal_id, operation, error: self.synchronization_failed.emit(internal_id, error)
         )
         self._updater.update_success.connect(self._on_erp_acknowledged)
+        self._updater.projection_changed.connect(self._refresh_projection)
         if hasattr(self._reconciliation, "order_state"):
             self._reconciliation.order_state.connect(self._persistence.observe_native_state)
             self._reconciliation.order_state.connect(lambda _: self._updater._pump())
@@ -349,6 +350,22 @@ class FarmaxStrategy(IConnectableStrategy):
             return
         self._logger.info(f"Pedido ({order.internal_id}) foi entregue no Velide.")
         self._updater.mark_as_done(order)
+
+    def _refresh_projection(self, internal_id):
+        import json
+        from models.delivery_table_model import projection_details, sync_row_status
+
+        def publish(row):
+            if not row or not self._listening:
+                return
+            if row["remote_state"] and hasattr(self._reconciliation, "_publish"):
+                self._reconciliation._publish([json.loads(row["remote_state"])], [row])
+            elif row["payload"]:
+                order = Order.model_validate(json.loads(row["payload"]))
+                order.ui_status_hint = sync_row_status(row)
+                order.sync_details = projection_details(row)
+                self.order_restored.emit(order, row["external_id"])
+        self._persistence.journal.submit("get_order", internal_id, success=publish)
 
     def _on_erp_acknowledged(self, internal_id, operation):
         if hasattr(self._reconciliation, "_publish") and self._persistence.journal:

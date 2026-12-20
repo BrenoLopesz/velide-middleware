@@ -15,6 +15,7 @@ class FarmaxDeliveryUpdater(QObject):
     """Apply durable Velide route facts to each related Farmax delivery."""
     update_success = pyqtSignal(str, str)
     update_failed = pyqtSignal(str, str, str)
+    projection_changed = pyqtSignal(str)
 
     def __init__(self, repository, deliverymen_retriever, journal=None,
                  source_timezone="America/Sao_Paulo", *, db_path=None):
@@ -36,6 +37,12 @@ class FarmaxDeliveryUpdater(QObject):
         self._timer = QTimer(self)
         self._timer.setInterval(5000)
         self._timer.timeout.connect(self._pump)
+        if journal and hasattr(deliverymen_retriever, "mapping_finished"):
+            deliverymen_retriever.mapping_finished.connect(self._mapping_saved)
+
+    def _mapping_saved(self):
+        if not self._rollout_paused:
+            self._journal.submit("wake_mapped_effects", success=lambda _: self._pump(), failure=self._storage_error)
 
     def apply_effect(self, effect):
         # Confirm an uncertain committed dispatch before consulting today's roster.
@@ -129,8 +136,12 @@ class FarmaxDeliveryUpdater(QObject):
             self._on_error(internal_id, operation, "Durable authoritative observation is required")
             return
         self._journal.submit("enqueue_effect", internal_id, key, operation, payload, payload,
-                             success=lambda _: self._pump(),
+                             success=lambda _: self._queued(internal_id),
                              failure=lambda error: self._on_error(internal_id, operation, error))
+
+    def _queued(self, internal_id):
+        self.projection_changed.emit(internal_id)
+        self._pump()
 
     def _pump(self):
         if self._rollout_paused or self._busy or not self._running or not self._journal:
@@ -164,9 +175,11 @@ class FarmaxDeliveryUpdater(QObject):
             self._busy = False
             if not accepted or ticket != self._generation or not self._running:
                 return
-            if error and error_kind == FarmaxWaitingError.kind:
+            if error and error_kind in (FarmaxWaitingError.kind, "MAPPING_MISSING"):
+                self.projection_changed.emit(effect["internal_id"])
                 if effect.get("last_error") != error:
-                    self._logger.info("Pedido %s: %s", effect["internal_id"], error)
+                    self._logger.info("Pedido %s: %s", effect["internal_id"], error,
+                                      extra={"user_message": f"Pedido {effect['internal_id']}: {error}"})
             elif error:
                 self._on_error(effect["internal_id"], effect["operation"], error)
             else:
