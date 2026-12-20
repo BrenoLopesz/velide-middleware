@@ -380,6 +380,30 @@ def test_firebird_queued_undo_requires_the_original_return_after_restart(
         assert conn.execute(text("SELECT COUNT(*) FROM DELIVERYLOG")).scalar() == (1 if interruption == "capture_disabled" else 2)
 
 
+@pytest.mark.parametrize("item_edited", [False, True])
+def test_firebird_deferred_clock_correction_respects_later_item_edit(tmp_path, firebird, remote_state, item_edited):
+    from datetime import time
+
+    repo, engine = firebird
+    journal = seeded(tmp_path, repo)
+    journal.native_states([remote_state()])
+    apply(journal, repo)
+    correction = remote_state(revision="2")
+    correction["execution"]["completedAt"] = "2026-11-11T16:25:00Z"
+    journal.native_states([correction])
+    if item_edited:
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE VENDAS SET STATUS='S' WHERE ORDEM=1"))
+    journal = SyncJournal(journal.path, journal.scope, source_timezone=ZONE)
+    result = apply(journal, repo)
+    assert result["outcome"] == ("RETURN_PRESERVED" if item_edited else "MATCHED")
+    assert delivery(engine)[3] == (time(13) if item_edited else time(13, 25))
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT STATUS FROM VENDAS ORDER BY ORDEM")).fetchall() == [
+            ("S" if item_edited else "V",), ("V",)]
+        assert conn.execute(text("SELECT COUNT(*) FROM DELIVERYLOG")).scalar() == (1 if item_edited else 2)
+
+
 def test_firebird_manual_return_waits_across_notifications_then_updates_once(tmp_path, firebird, remote_state):
     from datetime import time
     from test_native_change_feed import page

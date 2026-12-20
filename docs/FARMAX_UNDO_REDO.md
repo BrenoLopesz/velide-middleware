@@ -96,6 +96,8 @@ execution, the locked header, the latest sale event and the capture triggers
 before using this evidence. A same-value header rewrite also changes the
 event ID. Absent or incompatible capture, an older receipt without this
 evidence, or a changed header leaves a conflicting return in Farmax.
+The header receipt does not authorize a delayed clock correction to reset
+an existing item that has since been edited in Farmax.
 
 Forward completion changes eligible `S` items to `V`. Reverse projection changes
 only exact owned items back to `S` when their current value **and write version**

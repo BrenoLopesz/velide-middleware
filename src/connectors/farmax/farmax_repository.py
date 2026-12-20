@@ -404,7 +404,11 @@ class FarmaxRepository:
                         item_changes.append(dict(row, before="V", after="S", expected_version=previous["version"]))
                     else:
                         partial.append("Item return has no exclusive integration provenance")
-            if protect_return and item_changes and not self._new_return_items(history, payload, item_changes):
+            # A receipt for the header can resume a time correction, but it
+            # cannot authorize resetting a known item edited in the meantime.
+            protect_items = (before["status"] == "V" and operation == "DONE"
+                             and not (new_action and payload.get("route_action")))
+            if protect_items and item_changes and not self._new_return_items(history, payload, item_changes):
                 return self._preserved_return(before, desired)
             if not apply and (changed or item_changes):
                 raise FarmaxWaitingError("Aguardando a atualização da entrega no Farmax pelo Velide.")
