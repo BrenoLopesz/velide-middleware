@@ -25,6 +25,7 @@ class DeliveryIdNotFoundError(LookupError):
 
 class DeliveryRowStatus(Enum):
     WRITE_PENDING = "Farmax pendente"
+    RETURN_PRESERVED = "Retorno no Farmax"
     CHECKOUT = "Aguardando caixa"
     CHECK_PRESALE = "Conferir pré-venda"
     LINK_COURIER = "Vincular entregador"
@@ -69,6 +70,7 @@ STATUS_DETAILS = {
     DeliveryRowStatus.CHECK_PRESALE: "Confira a pré-venda no Farmax. Se não houver fechamento, acione o suporte. Não reenvie.",
     DeliveryRowStatus.CHECKOUT: "O retorno será registrado após a confirmação do caixa.",
     DeliveryRowStatus.WRITE_PENDING: "A atualização no Farmax ainda não foi confirmada.",
+    DeliveryRowStatus.RETURN_PRESERVED: "Retorno já registrado no Farmax.",
     DeliveryRowStatus.LINK_COURIER: "Abra Configurar Entregadores nesta conexão. Não reenvie o pedido.",
     DeliveryRowStatus.UNDEFINED: "Não foi possível identificar a situação da entrega.",
     DeliveryRowStatus.MISSING: (
@@ -99,6 +101,7 @@ STATUS_COLORS: Dict[DeliveryRowStatus, Optional[QBrush]] = {
     DeliveryRowStatus.CHECKOUT: QBrush(QColor(5, 129, 206)),
     DeliveryRowStatus.CHECK_PRESALE: QBrush(QColor(190, 99, 0)),
     DeliveryRowStatus.WRITE_PENDING: QBrush(QColor(190, 99, 0)),
+    DeliveryRowStatus.RETURN_PRESERVED: QBrush(QColor(5, 129, 206)),
     DeliveryRowStatus.LINK_COURIER: QBrush(QColor(190, 99, 0)),
     DeliveryRowStatus.UNDEFINED: None,
     DeliveryRowStatus.ACKNOWLEDGE: None,
@@ -155,6 +158,10 @@ def projection_details(row):
     facts = json.loads(row.get("effect_authority") or "{}").get("facts", {})
     remote = json.loads(row.get("remote_state") or "{}") or facts
     outcome = row.get("projection_outcome")
+    if outcome == "RETURN_PRESERVED":
+        message = ("Aguardando finalização da rota no Velide." if remote.get("deliveryStatus") == "IN_TRANSIT"
+                   else "Dados mantidos até a próxima alteração da rota no Velide.")
+        return "\n".join(filter(None, (message, row.get("projection_reason"))))
     if outcome == "UNSUPPORTED":
         action = "removida" if remote.get("deleted") else "cancelada"
         return f"Entrega {action} no Velide. Essa alteração não cancela a venda no Farmax."
@@ -223,7 +230,7 @@ def sync_row_status(row) -> DeliveryRowStatus:
             return DeliveryRowStatus.REVIEW
         if error and submission != "SUBMITTING":
             return DeliveryRowStatus.REVIEW
-    if row.get("projection_outcome") in ("PARTIAL", "UNSUPPORTED"):
+    if row.get("projection_outcome") in ("PARTIAL", "UNSUPPORTED", "RETURN_PRESERVED"):
         return DeliveryRowStatus[row["projection_outcome"]]
     if row.get("cancellation") == "ACKNOWLEDGED":
         if (row.get("submission") == "QUEUED" and row.get("attempts") == 0

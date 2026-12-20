@@ -376,6 +376,12 @@ class FarmaxRepository:
                 raise FarmaxEvidenceError("Unsupported delivery lifecycle state")
             before = {field: self._field_value(delivery, field) for field in desired}
             changed = {field: value for field, value in desired.items() if before[field] != value}
+            # A refresh, bootstrap or retry is not an instruction to reopen
+            # a return. Guard the header and items together, even for V -> V.
+            new_action = payload.get("route_action") and ledger.get(conn, application) is None
+            protect_return = before["status"] == "V" and not new_action
+            if protect_return and changed:
+                return self._preserved_return(before, desired)
             history = ledger.history(conn, scope, sale_id)
             owned = {}
             for receipt in history:
@@ -395,6 +401,8 @@ class FarmaxRepository:
                         item_changes.append(dict(row, before="V", after="S", expected_version=previous["version"]))
                     else:
                         partial.append("Item return has no exclusive integration provenance")
+            if protect_return and item_changes and not self._new_return_items(history, payload, item_changes):
+                return self._preserved_return(before, desired)
             if not apply and (changed or item_changes):
                 raise FarmaxWaitingError("Aguardando a atualização da entrega no Farmax pelo Velide.")
             if apply and changed:
@@ -443,16 +451,43 @@ class FarmaxRepository:
                            execution_id=payload.get("execution_id"), execution_revision=payload.get("execution_revision"),
                            started_at=payload.get("started_at"), completed_at=payload.get("completed_at"),
                            revision=payload.get("revision"), projection_version=1)
-            if apply and (changed or deltas):
+            if apply and (changed or deltas or new_action):
+                # Consume a new action even when Farmax already matched. A
+                # crash before SQLite ACK must not authorize a later overwrite.
                 # A retried committed application may encounter newer ERP drift.
                 # Preserve its original receipt and record the repair separately.
-                if ledger.get(conn, application):
+                if not new_action and ledger.get(conn, application):
                     receipt["recovery_of"] = application
                     application = str(uuid.uuid4())
                 ledger.save(conn, application, scope, sale_id, generation, receipt)
             if authority_check is not None and not authority_check():
                 raise FarmaxWaitingError("A situação da rota mudou. Aguardando os dados atuais do Velide.")
             return dict(receipt, application_id=application)
+
+    @staticmethod
+    def _new_return_items(history, payload, changes):
+        """A matched, previously synced trip can still acquire new sale items."""
+        completed = [receipt for receipt in history
+                     if receipt["after"]["status"] == "V" and receipt["execution_id"] == payload["execution_id"]]
+        known = {tuple(key) for receipt in completed for key in receipt["source_context"]["item_keys"]}
+        return bool(known) and all(
+            (normalize_farmax_id(row["id_produto"]), normalize_farmax_id(row["ordem"])) not in known
+            for row in changes)
+
+    @staticmethod
+    def _preserved_return(before, desired):
+        def details(fields):
+            if fields["status"] == "S":
+                return "aguardando saída"
+            code = fields["cd_entregador"]
+            courier = normalize_farmax_id(code) if code is not None else "—"
+            return (f"entregador {courier}, saída {fields['hora_saida'] or '—'}, "
+                    f"retorno {fields['hora_chegada'] or '—'}")
+
+        reason = ("O Farmax manteve a situação dos itens da venda." if before == desired else
+                  f"Farmax: {details(before)}.\nVelide: {details(desired)}.")
+        return dict(observation="RETURN_PRESERVED", outcome="RETURN_PRESERVED", reason=reason,
+                    before=before, after=before, item_changes=[])
 
     @staticmethod
     def _stored_clock(value):

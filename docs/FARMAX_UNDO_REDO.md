@@ -20,11 +20,37 @@ state**, not an inverse command for each historical action:
 | Restored | Resume projection/tracking for the original identity |
 | Missing/unresolved state | Invalidate effects and reconcile; never infer cancellation |
 
-All direct and same-status transitions work, including `S → V`, `V → S`, changed
-courier/execution/times and drift. Farmax native return fields are captured as
-evidence before being reconciled to Velide. Original timezone-aware instants are
-retained locally; Firebird TIME stores installation-local clocks at 100µs precision.
+Direct and same-status transitions include `S → V`, `V → S` and corrections to
+the courier, execution or times. Original timezone-aware instants are retained
+locally; Firebird TIME stores installation-local clocks at 100µs precision.
 Business dates and checkout timestamps are unchanged.
+
+### A return is not ordinary drift
+
+The web operator uses **Finalizar Rota** when the courier returns. If staff
+already recorded a return in Farmax (`ENTREGAS.STATUS='V'`), merely reading
+the same open route must not reopen it. The table shows **Retorno no Farmax**;
+hover for both courier codes and local times. A subsequent Velide finish can
+set the actual courier and return time. For example, keep a manual 13:20
+arrival during polling, then apply 13:25 when the operator finishes the route.
+An intentional undo can reopen the delivery, not the commercial sale.
+
+- The journal compares consecutive targets for the same linked delivery:
+  status, execution ID, remote courier and departure/finish instants. A feed
+  notification, merchant revision, hold, local mapping change or 60-second
+  audit alone does not authorize changing an existing return.
+- With no prior trip, preserve a conflicting return. If the first finish
+  after restart conflicts with an already returned sale and the previous
+  session had not observed a return, preserve it too. The two changes cannot
+  be ordered from their clock values. A pending or in-route Farmax delivery
+  can still catch up directly to completed.
+- A preserved difference is acknowledged as `RETURN_PRESERVED`, not a
+  successful write or terminal match. It is visible without a retry loop,
+  popup or cashier action. Recheck on the next audit or route change.
+  When the header matches a previously synchronized completion, genuinely
+  new item keys can still be synchronized; existing items are not reset.
+- `V` is a logistics observation, not proof of payment or cashier transfer.
+  Transfer availability after a synced return is tracked separately in #79.
 
 Synchronization outcome is independent of delivery lifecycle. The UI retains
 partial/unsupported rows; its tooltip shows authoritative state, hold, projection
@@ -52,7 +78,11 @@ with an explicit synchronization error rather than inventing ownership.
 Receipts commit in the **same ERP transaction** as delivery/item writes. A crash
 before local acknowledgement therefore cannot lose the original before-image.
 Retries read current fields and retained receipts. No-op audits skip ERP updates
-and do not append receipts. Repaired drift receives a new immutable receipt.
+and do not append receipts. A new route action consumes its application ID
+even if Farmax already matches. An invalidated but unacknowledged copy of the
+same target reuses that ID, so losing the SQLite acknowledgement cannot let
+the action overwrite a later manual return. Repaired drift receives a new
+immutable receipt.
 
 Forward completion changes eligible `S` items to `V`. Reverse projection changes
 only exact owned items back to `S` when their current value **and write version**

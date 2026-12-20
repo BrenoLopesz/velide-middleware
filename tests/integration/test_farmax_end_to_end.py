@@ -337,6 +337,33 @@ def test_queued_committed_source_callback_cannot_recreate_superseded_intent(comp
     assert app.journal.get_order("123")["cancellation_request_id"] == original
 
 
+def test_manual_return_publishes_quiet_status_until_operator_finishes_route(composition):
+    from models.delivery_table_model import DeliveryRowStatus
+
+    app = composition()
+    trip = native_state(123, "IN_TRANSIT")
+    app.route([trip])
+    with app.engine.begin() as conn:
+        conn.execute(text("UPDATE ENTREGAS SET STATUS='V',HORA_CHEGADA='13:20:00'"))
+        conn.execute(text("UPDATE VENDAS SET STATUS='V'"))
+    with sqlite3.connect(app.path) as conn:
+        conn.execute("UPDATE SyncEffects SET verified_at=0")
+    restored = []
+    app.reconciler.order_restored.connect(lambda order, _: restored.append(order))
+    app.applied.clear()
+    app.journal.native_states([trip])
+    app.strategy._updater._pump()
+    app.wait(lambda: restored and not app.strategy._updater._busy and not app.service._callbacks)
+    assert restored[-1].ui_status_hint == DeliveryRowStatus.RETURN_PRESERVED
+    assert "Aguardando finalização da rota no Velide" in restored[-1].sync_details
+    assert "13:20" in restored[-1].sync_details and "Velide: entregador 5" in restored[-1].sync_details
+    assert not app.applied and not app.intents
+    app.route([native_state(123, "COMPLETED", revision="2", completed="2026-11-11T16:25:00Z")])
+    assert app.applied == [("123", "DONE")]
+    with app.engine.connect() as conn:
+        assert conn.execute(text("SELECT STATUS,HORA_CHEGADA FROM ENTREGAS")).fetchone() == ("V", "13:25:00")
+
+
 def test_route_projection_per_delivery_partial_log_and_authoritative_completion(composition, caplog):
     engine = composition.engine
     with engine.begin() as conn:
