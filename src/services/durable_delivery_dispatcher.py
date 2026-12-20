@@ -1,4 +1,5 @@
 import json
+import logging
 
 from PyQt5.QtCore import QObject, QTimer, QThreadPool, pyqtSignal
 from api.sync_journal import SyncJournal
@@ -25,6 +26,7 @@ class DurableDeliveryDispatcher(QObject):
     def __init__(self, gateway, journal):
         super().__init__()
         self.gateway, self.journal = gateway, journal
+        self.logger = logging.getLogger(__name__)
         self.native = gateway.config.native
         self._running = self._authorized = self._busy = False
         self._generation = 0
@@ -156,6 +158,10 @@ class DurableDeliveryDispatcher(QObject):
                 continue
             if row["payload"] and ((row["submission"] != "TERMINAL" and row["cancellation"] != "ACKNOWLEDGED") or row.get("last_error") or row.get("source_review")):
                 order = Order.model_validate(json.loads(row["payload"]))
+                if row.get("source_review") and self.gateway.target == TargetSystem.CDS:
+                    from utils.cds_messages import describe_hold
+                    notice = describe_hold(order, row)
+                    self.logger.warning("CDS hold: %s", row["internal_id"], extra={"user_message": notice})
                 order.ui_status_hint = sync_row_status(row)
                 from models.delivery_table_model import projection_details
                 order.sync_details = projection_details(row)

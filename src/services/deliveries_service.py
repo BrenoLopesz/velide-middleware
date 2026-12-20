@@ -482,7 +482,15 @@ class DeliveriesService(QObject):
 
     def _on_delivery_request_failure(self, internal_id: str, error_msg: str):
         """Called when Dispatcher encounters an error."""
-        log_sync_error(self.logger, error_msg, internal_id)
+        if self._target_system == TargetSystem.CDS and internal_id:
+            from utils.cds_messages import reference
+            order = self.get_order(internal_id)
+            label = reference(getattr(order, "_cds_source_file", None), getattr(order, "created_at", None))
+            message = (order.sync_details if getattr(order, "_cds_hold", False) else
+                       f"Não reenvie. {label}: confira a entrega no Velide.")
+            self.logger.warning("CDS %s: %s", internal_id, error_msg, extra={"user_message": message})
+        else:
+            log_sync_error(self.logger, error_msg, internal_id)
         self.delivery_failed.emit(internal_id, error_msg)
         # Scope/storage errors and mapping-only restorations have no UI row.
         if internal_id and self.get_order(internal_id):
