@@ -1,7 +1,7 @@
 from collections import deque
 
-from PyQt5.QtCore import QTimer, pyqtSlot
-from PyQt5.QtWidgets import QTableView, QHeaderView, QAbstractItemView
+from PyQt5.QtCore import QTimer, pyqtSlot, Qt, QPersistentModelIndex
+from PyQt5.QtWidgets import QTableView, QHeaderView, QAbstractItemView, QDialog, QPlainTextEdit, QVBoxLayout, QPushButton
 from models.log_table_model import LogTableModel
 from visual.fonts import get_fonts
 
@@ -18,6 +18,26 @@ class LogTable(QTableView):
         self._flush_timer.setSingleShot(True)
         self._flush_timer.timeout.connect(self._flush)
         self._configure_table()
+        self.activated.connect(self._details)
+        self.setAccessibleDescription("Selecione uma mensagem e pressione Enter para abrir os detalhes.")
+        self.setSelectionBehavior(QAbstractItemView.SelectRows)
+
+    def _details(self, index):
+        if not index.isValid():
+            return
+        popup = QDialog(self)
+        popup.setAttribute(Qt.WA_DeleteOnClose)
+        popup.setWindowTitle(f"{index.sibling(index.row(), 0).data()} · {index.sibling(index.row(), 1).data()}")
+        layout = QVBoxLayout(popup)
+        text = QPlainTextEdit(popup)
+        text.setReadOnly(True)
+        text.setPlainText(index.sibling(index.row(), 2).data(Qt.ToolTipRole))
+        layout.addWidget(text)
+        close = QPushButton("Fechar", popup)
+        close.clicked.connect(popup.accept)
+        layout.addWidget(close)
+        popup.resize(460, 230)
+        popup.show()
 
     def _configure_table(self):
         """Sets up the visual properties and behavior of the table."""
@@ -55,6 +75,14 @@ class LogTable(QTableView):
             self._flush_timer.start(50)
 
     def _flush(self):
+        scroll = self.verticalScrollBar()
+        follow = scroll.value() >= scroll.maximum() and not scroll.isSliderDown()
+        anchor = QPersistentModelIndex(self._model.index(self.rowAt(0), 0))
         self._model.add_log_entries(self._pending)
         self._pending.clear()
-        self.scrollToBottom()
+        if follow:
+            self.scrollToBottom()
+        elif anchor.isValid():
+            self.scrollTo(self._model.index(anchor.row(), 0), QAbstractItemView.PositionAtTop)
+        else:
+            self.scrollToTop()
