@@ -50,6 +50,7 @@ class DeliveriesService(QObject):
         self._target_system = target_system
         self._active_strategy: Optional[IConnectableStrategy] = None
         self._cancellation_intents = set()
+        self._cancel_progress = {}
         self._native_notices = {}
         self._listening = False
         self._rollout_paused = False
@@ -61,6 +62,7 @@ class DeliveriesService(QObject):
         self._dispatcher.deletion_success.connect(self._on_deletion_request_success)
         self._dispatcher.task_failed.connect(self._dispatch_failure if journal else self._on_delivery_request_failure)
         if journal:
+            self._dispatcher.cancellation_progress.connect(self._show_cancellation)
             self._dispatcher.order_restored.connect(self._on_order_restored)
             self._dispatcher.address_rejected.connect(self._on_address_rejected)
             self._dispatcher.import_accepted.connect(self._on_import_accepted)
@@ -232,6 +234,15 @@ class DeliveriesService(QObject):
             )
             self.delivery_update.emit(internal_id, DeliveryRowStatus.ERROR)
 
+    def _show_cancellation(self, internal_id, status):
+        from models.delivery_table_model import STATUS_DETAILS
+        if self._cancel_progress.get(internal_id) != status:
+            self._cancel_progress[internal_id] = status
+            message = f"Pedido {internal_id}: {STATUS_DETAILS[status]}"
+            self.logger.info(message, extra={"user_message": message})
+        if self.get_order(internal_id):
+            self.delivery_update.emit(internal_id, status)
+
     def _on_internal_order_cancelled(
         self, internal_id: str, external_id: Optional[str]
     ):
@@ -244,9 +255,7 @@ class DeliveriesService(QObject):
         if self._journal:
             if internal_id not in self._cancellation_intents:
                 self._cancellation_intents.add(internal_id)
-                log_operation(self.logger, "cancellation_requested", internal_id)
             self._dispatcher.request_cancel(internal_id, external_id)
-            self.delivery_update.emit(internal_id, DeliveryRowStatus.DELETING)
             return
         self._cancellation_intents.add(internal_id)
         self.logger.debug(
@@ -259,11 +268,7 @@ class DeliveriesService(QObject):
         was_pending = self._dispatcher.cancel_pending_add(internal_id)
 
         if was_pending:
-            self.logger.info(
-                f"Pedido {internal_id} removido da fila "
-                "de envio antes do processamento."
-            )
-            self.delivery_update.emit(internal_id, DeliveryRowStatus.CANCELLED)
+            self._show_cancellation(internal_id, DeliveryRowStatus.WITHDRAWN)
             # We won't care about this order anymore. We can cleanup from memory.
             self._repository.remove(internal_id)
             self._acknowledge_cancellation(internal_id)
@@ -275,12 +280,8 @@ class DeliveriesService(QObject):
             self._dispatcher.queue_delete(internal_id, external_id)
             self.delivery_update.emit(internal_id, DeliveryRowStatus.DELETING)
         else:
-            self.logger.warning(
-                f"Pedido {internal_id} cancelado localmente "
-                "(nenhum ID externo encontrado)."
-            )
+            self._show_cancellation(internal_id, DeliveryRowStatus.DELETING)
             # A missing mapping can mean a submission is still in flight.
-            self.delivery_update.emit(internal_id, DeliveryRowStatus.DELETING)
 
     # =========================================================================
     # RECONCILIATION CALLBACKS
@@ -318,6 +319,7 @@ class DeliveriesService(QObject):
                 and state.get("deliveryStatus") in ("PENDING", "IN_TRANSIT", "COMPLETED")
                 and state.get("cancellation") == "NONE"):
             self._cancellation_intents.discard(internal_id)
+            self._cancel_progress.pop(internal_id, None)
         if state.get("_sync_review"):
             self._native_failure(state, state["_sync_review"].get("message") or "Source review is required")
             return
@@ -330,6 +332,10 @@ class DeliveriesService(QObject):
             return
         if not state["found"]:
             self.on_reconciliation_misses_delivery(internal_id)
+            return
+        if state.get("_sync_status") in (DeliveryRowStatus.DELETING, DeliveryRowStatus.ROUTE_WAIT,
+                                         DeliveryRowStatus.CANCEL_REVIEW):
+            self._show_cancellation(internal_id, state["_sync_status"])
             return
         if state.get("_sync_status") in (DeliveryRowStatus.LINK_COURIER, DeliveryRowStatus.CHECKOUT,
                                          DeliveryRowStatus.CHECK_PRESALE, DeliveryRowStatus.WRITE_PENDING):
@@ -502,13 +508,19 @@ class DeliveriesService(QObject):
             import json
             self._on_delivery_request_failure(internal_id,json.loads(row["source_review"]).get("message") or "Source review is required")
             return
-        log_operation(self.logger, "cancellation_confirmed", internal_id)
-        if self.get_order(internal_id):
-            self.delivery_update.emit(internal_id, DeliveryRowStatus.CANCELLED)
+        status = sync_row_status(row) if row else DeliveryRowStatus.CANCELLED
+        if status in (DeliveryRowStatus.WITHDRAWN, DeliveryRowStatus.REMOVED):
+            self._show_cancellation(internal_id, status)
+        else:
+            message = f"Pedido {internal_id}: cancelamento confirmado no Velide."
+            self.logger.info(message, extra={"user_message": message})
+            if self.get_order(internal_id):
+                self.delivery_update.emit(internal_id, DeliveryRowStatus.CANCELLED)
         self._repository.remove(internal_id)
         self._acknowledge_cancellation(internal_id)
 
     def _acknowledge_cancellation(self, internal_id):
+        self._cancel_progress.pop(internal_id, None)
         self._cancellation_intents.discard(internal_id)
         if self._active_strategy:
             self._active_strategy.on_cancellation_acknowledged(internal_id)
@@ -540,7 +552,7 @@ class DeliveriesService(QObject):
             return
 
         self._active_strategy.on_delivery_deleted_on_velide(order)
-        self.delivery_update.emit(order.internal_id, DeliveryRowStatus.CANCELLED)
+        self._show_cancellation(order.internal_id, DeliveryRowStatus.REMOVED)
 
     def on_delivery_route_started_in_velide(
         self, order: Order, deliveryman_external_id: str 

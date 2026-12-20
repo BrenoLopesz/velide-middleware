@@ -169,6 +169,13 @@ def dashboard_message(record):
     return message
 
 
+def cancellation_summary(internal, evidence):
+    count, total = evidence["cancelled_items"], evidence["total_items"]
+    action = "item cancelado" if count == 1 else "itens cancelados"
+    suffix = " Entrega ativa." if evidence["decision"] == "ACTIVE" else ""
+    return {"user_message": f"Pedido {internal}: {count} de {total} {action} no Farmax.{suffix}"}
+
+
 _OPERATIONS = {
     "order_received": "Pedido recebido e salvo para sincronização{order}.",
     "order_sent": "Entrega confirmada no Velide{order}.",

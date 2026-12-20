@@ -206,7 +206,7 @@ def test_farmax_dashboard_omits_rejected_addresses_and_keeps_monitoring(
             strategy._on_restoration_details_fetched(batch)
         service._dispatcher._pump()
         assert "123" not in shown  # No transient row, even when Farmax finishes first.
-        assert visible() == {"124": "Em Rota", "127": "Erro"}  # Cancellation conflict.
+        assert visible() == {"124": "Em Rota", "127": "Rever cancel."}
         assert not pool.jobs and requests == ["123", "127"]
         assert store.journal.get_order("123") == rejected
 
@@ -232,7 +232,7 @@ def test_farmax_dashboard_omits_rejected_addresses_and_keeps_monitoring(
         assert not tracking.reserve_id("125")
         pool.run_next()
         assert not pool.jobs and requests == ["123", "127", "125", "126"]
-        assert visible() == {"124": "Em Rota", "127": "Erro", "126": "No Velide"}
+        assert visible() == {"124": "Em Rota", "127": "Rever cancel.", "126": "No Velide"}
         assert store.journal.get_order("126")["external_id"] == "remote-126"
 
         # A later Farmax cancellation is a separate conflict. Show it immediately,
@@ -505,6 +505,19 @@ def test_active_route_deferral_keeps_intent_without_exhausting_transport_budget(
         state = journal.journal.get_order("order-123")
         assert state["cancellation"] == "REQUESTED" and state["delete_attempts"] == 0
     assert "rota ativa" in state["last_error"]
+    from models.delivery_table_model import sync_row_status
+    assert sync_row_status(journal.journal.restore()[0]).value == "Aguarda rota"
+    assert sync_row_status(dict(state, last_error="timeout")).value == "Cancelando…"
+    assert sync_row_status(dict(state, cancellation="NONE", last_error=None)).value == "No Velide"
+
+
+def test_only_untouched_queue_can_claim_local_withdrawal(stack):
+    from models.delivery_table_model import sync_row_status
+    _, journal, _, _ = stack
+    journal.journal.accept("order-123", dict(source().model_dump(mode="json", by_alias=True), internal_id="order-123"))
+    row = journal.journal.cancel("order-123")
+    assert sync_row_status(row).value == "Não enviado"
+    assert sync_row_status(journal.journal.cancel("456")).value == "Cancelando…"
 
 
 def test_permanent_recovery_failure_stops_until_explicit_retry(stack, monkeypatch):

@@ -14,6 +14,7 @@ from workers.legacy_sync_worker import LegacySyncWorker
 class DurableDeliveryDispatcher(QObject):
     delivery_success = pyqtSignal(str, str)
     deletion_success = pyqtSignal(str, str)
+    cancellation_progress = pyqtSignal(str, object)
     task_failed = pyqtSignal(str, str)
     address_rejected = pyqtSignal(str)
     order_restored = pyqtSignal(Order, object)
@@ -190,8 +191,8 @@ class DurableDeliveryDispatcher(QObject):
         def accepted(row):
             if self._current(ticket) and row and row["cancellation"] == "ACKNOWLEDGED":
                 self.deletion_success.emit(internal_id, row["external_id"] or "")
-            elif self._current(ticket) and row and row["cancellation"] == "CONFLICT":
-                self.task_failed.emit(internal_id, "O cancelamento precisa ser conferido no Velide antes de continuar.")
+            elif self._current(ticket) and row:
+                self.cancellation_progress.emit(internal_id, sync_row_status(row))
             self._pump()
         self.journal.submit("cancel", internal_id, external_id, request_id, evidence, success=accepted,
                             failure=lambda error: self.task_failed.emit(internal_id, error))
@@ -346,7 +347,8 @@ class DurableDeliveryDispatcher(QObject):
         if error.get("code") == "CANCELLATION_DEFERRED" and row["operation"] == "DELETE":
             def deferred(accepted):
                 if accepted and self._current(ticket):
-                    self.task_failed.emit(row["internal_id"], "Pedido cancelado no Farmax. Aguardando a entrega sair da rota ativa para cancelar no Velide.")
+                    from models.delivery_table_model import DeliveryRowStatus
+                    self.cancellation_progress.emit(row["internal_id"], DeliveryRowStatus.ROUTE_WAIT)
                 self._release(ticket)
             self.journal.submit("defer_cancellation", row["internal_id"], row["attempts"], success=deferred,
                                 failure=lambda message: self._storage_error(message, ticket))
