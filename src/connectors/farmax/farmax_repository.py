@@ -378,11 +378,14 @@ class FarmaxRepository:
             changed = {field: value for field, value in desired.items() if before[field] != value}
             # A refresh, bootstrap or retry is not an instruction to reopen
             # a return. Guard the header and items together, even for V -> V.
-            new_action = payload.get("route_action") and ledger.get(conn, application) is None
+            history = ledger.history(conn, scope, sale_id)
+            authorized = payload.get("route_action")
+            if not authorized and before["status"] == "V" and payload.get("previous_completion"):
+                authorized = self._owns_return(conn, sale_id, history, payload["previous_completion"], before)
+            new_action = authorized and ledger.get(conn, application) is None
             protect_return = before["status"] == "V" and not new_action
             if protect_return and changed:
                 return self._preserved_return(before, desired)
-            history = ledger.history(conn, scope, sale_id)
             owned = {}
             for receipt in history:
                 for item in receipt["item_changes"]:
@@ -405,8 +408,14 @@ class FarmaxRepository:
                 return self._preserved_return(before, desired)
             if not apply and (changed or item_changes):
                 raise FarmaxWaitingError("Aguardando a atualização da entrega no Farmax pelo Velide.")
+            return_event = None
             if apply and changed:
                 self._check_departure(conn, context, delivery, desired, changed)
+                boundary = None
+                if operation == "DONE" and self.log_available and self._engine.dialect.name.startswith("firebird"):
+                    # Use the log's ID index, including installations without
+                    # a sale index. Only a new event can belong to this write.
+                    boundary = conn.execute(text("SELECT COALESCE(MAX(ID),0) FROM DELIVERYLOG")).scalar()
                 # Compare every managed field, including NULLs, under the row lock.
                 params = dict(changed, id=sale_id, branch=int(context["branch_id"]))
                 predicates = []
@@ -418,6 +427,8 @@ class FarmaxRepository:
                     " WHERE CD_VENDA=:id AND CD_FILIAL=:branch AND " + " AND ".join(predicates)), params)
                 if result.rowcount != 1:
                     raise FarmaxEvidenceError("Delivery changed concurrently or has ambiguous identity")
+                if boundary is not None:
+                    return_event = self._return_event(conn, sale_id, boundary + 1)
             deltas = []
             for row in item_changes if apply else []:
                 if "expected_version" in row and ledger.version(conn, row) != row["expected_version"]:
@@ -451,6 +462,8 @@ class FarmaxRepository:
                            execution_id=payload.get("execution_id"), execution_revision=payload.get("execution_revision"),
                            started_at=payload.get("started_at"), completed_at=payload.get("completed_at"),
                            revision=payload.get("revision"), projection_version=1)
+            if return_event is not None:
+                receipt["return_event"] = return_event
             if apply and (changed or deltas or new_action):
                 # Consume a new action even when Farmax already matched. A
                 # crash before SQLite ACK must not authorize a later overwrite.
@@ -463,6 +476,28 @@ class FarmaxRepository:
             if authority_check is not None and not authority_check():
                 raise FarmaxWaitingError("A situação da rota mudou. Aguardando os dados atuais do Velide.")
             return dict(receipt, application_id=application)
+
+    @staticmethod
+    def _return_event(conn, sale_id, first):
+        events = conn.execute(text("""SELECT FIRST 2 ID,ACTION FROM DELIVERYLOG
+            WHERE ID>=:first_id AND CD_VENDA=:sale"""), {"first_id": first, "sale": sale_id}).fetchall()
+        return events[0][0] if len(events) == 1 and events[0][1] == "UPDATE" else None
+
+    def _owns_return(self, conn, sale_id, history, execution, before):
+        """Only resume an undo over the very header write we committed."""
+        from connectors.farmax.farmax_setup import FarmaxSetup
+
+        # Item versions do not detect an operator rewriting only ENTREGAS.
+        # Compare the locked row and its capture event with the same scoped
+        # transaction receipt. Older receipts carry no such evidence.
+        if not self.log_available or not self._engine.dialect.name.startswith("firebird"):
+            return False
+        event = max((receipt["return_event"] for receipt in history
+                     if receipt.get("return_event") and receipt["execution_id"] == execution
+                     and all(self._field_value(receipt["after"], key) == value for key, value in before.items())),
+                    default=None)
+        return (event is not None and self._return_event(conn, sale_id, event) == event
+                and FarmaxSetup(self._engine).inspect_capabilities()["capture_matches_retained"])
 
     @staticmethod
     def _new_return_items(history, payload, changes):

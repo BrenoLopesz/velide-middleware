@@ -265,6 +265,121 @@ def test_lost_ack_cannot_replay_finish_over_later_edit(tmp_path, farmax_stack, r
         assert conn.execute(text("SELECT COUNT(*) FROM VELIDE_PROJECTION_APPLY")).scalar() == 1
 
 
+@pytest.mark.parametrize("delay", ["mapping", "checkout", "restart"])
+@pytest.mark.parametrize("renotify", [False, True])
+def test_deferred_finish_cannot_overwrite_a_later_cashier_return(
+        tmp_path, farmax_stack, remote_state, delay, renotify):
+    from connectors.farmax.errors import FarmaxCheckoutPending, FarmaxMappingMissing
+    from test_native_change_feed import page
+
+    repo, engine = farmax_stack
+    journal = seeded(tmp_path, repo)
+    journal.native_states([remote_state("IN_TRANSIT")])
+    apply(journal, repo)
+    if delay == "mapping":
+        with SQLiteManager(journal.path) as db:
+            db._get_conn().execute("DELETE FROM DeliverymenMapping")
+    if delay == "checkout":
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE VENDAS SET STATUS='E',CONCLUIDO='N',HORAFINAL=NULL"))
+    finish = remote_state(revision="2")
+    journal.native_states([finish])
+    if delay != "restart":
+        pending = journal.next_effect()
+        with pytest.raises(FarmaxMappingMissing if delay == "mapping" else FarmaxCheckoutPending) as wait:
+            apply(journal, repo)
+        assert journal.effect_result(pending["sequence"], str(wait.value), pending["generation"],
+                                     error_kind=wait.value.kind)
+
+    # The operator returns the delivery AFTER Velide's finish was queued.
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE ENTREGAS SET STATUS='V',CD_ENTREGADOR=99,HORA_CHEGADA='13:20:00'"))
+        conn.execute(text("UPDATE VENDAS SET STATUS='V',CONCLUIDO='S',HORAFINAL='13:10:00'"))
+    if delay == "mapping":
+        with SQLiteManager(journal.path) as db:
+            assert db.add_mapping("courier", "5")
+        journal.wake_mapped_effects()
+    elif delay == "checkout":
+        from connectors.farmax.cancellation import cancellation_progress
+        journal.record_farmax_progress("123", cancellation_progress(repo.fetch_sales_statuses_by_id((123,))))
+    else:
+        journal = SyncJournal(journal.path, journal.scope, source_timezone=ZONE)
+    if renotify:
+        journal.accept_change_page(page(revision="3"))
+        journal.native_states([remote_state(revision="3")], True, journal.claim_dirty_orders())
+    assert apply(journal, repo)["outcome"] == "RETURN_PRESERVED"
+    assert delivery(engine) == ("V", 99, "12:00:00", "13:20:00")
+    assert journal.get_order("123")["submission"] == "IMPORTED"
+    assert not journal.next_effect()
+
+    correction = remote_state(revision="4")
+    correction["execution"]["completedAt"] = "2026-11-11T16:25:00Z"
+    journal.native_states([correction])
+    assert apply(journal, repo)["outcome"] == "MATCHED"
+    assert delivery(engine) == ("V", 5, "12:00:00", "13:25:00")
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT STATUS,CONCLUIDO,HORAFINAL FROM VENDAS")).fetchall() == [
+            ("V", "S", "13:10:00")] * 2
+
+
+@pytest.mark.parametrize("notified", [False, True])
+def test_late_courier_link_before_first_attempt_cannot_reopen_return(tmp_path, farmax_stack, remote_state, notified):
+    from test_native_change_feed import page
+
+    repo, engine = farmax_stack
+    journal = seeded(tmp_path, repo)
+    journal.native_states([remote_state("PENDING", execution=None)])
+    apply(journal, repo)
+    with SQLiteManager(journal.path) as db:
+        db._get_conn().execute("DELETE FROM DeliverymenMapping")
+    journal.native_states([remote_state("IN_TRANSIT", revision="2")])
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE ENTREGAS SET STATUS='V',CD_ENTREGADOR=99,HORA_SAIDA='11:00:00',HORA_CHEGADA='11:30:00'"))
+        conn.execute(text("UPDATE VENDAS SET STATUS='V'"))
+    with SQLiteManager(journal.path) as db:
+        assert db.add_mapping("courier", "5")
+    journal.wake_mapped_effects()
+    if notified:
+        journal.accept_change_page(page(revision="3"))
+        journal.native_states([remote_state("IN_TRANSIT", revision="3")], True, journal.claim_dirty_orders())
+    assert apply(journal, repo)["outcome"] == "RETURN_PRESERVED"
+    assert delivery(engine) == ("V", 99, "11:00:00", "11:30:00")
+
+
+@pytest.mark.parametrize("interruption", ["none", "same_value", "capture_disabled"])
+def test_firebird_queued_undo_requires_the_original_return_after_restart(
+        tmp_path, firebird, remote_state, interruption):
+    from datetime import time
+    from test_native_change_feed import page
+
+    repo, engine = firebird
+    journal = seeded(tmp_path, repo)
+    journal.native_states([remote_state()])
+    apply(journal, repo)
+    journal.native_states([remote_state("IN_TRANSIT", revision="2")])
+    if interruption == "same_value":
+        # Even a same-value rewrite of the header breaks ownership. The
+        # sale items and their write versions are unchanged in both cases.
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE ENTREGAS SET STATUS='V',HORA_CHEGADA='13:00:00'"))
+    if interruption == "capture_disabled":
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TRIGGER TRG_ADD_DELIVERY INACTIVE"))
+    journal = SyncJournal(journal.path, journal.scope, source_timezone=ZONE)
+    journal.accept_change_page(page(revision="3"))
+    journal.native_states([remote_state("IN_TRANSIT", revision="3")], True, journal.claim_dirty_orders())
+    result = apply(journal, repo)
+    if interruption != "none":
+        assert result["outcome"] == "RETURN_PRESERVED"
+        assert delivery(engine) == ("V", 5, time(12), time(13))
+    else:
+        assert result["outcome"] == "MATCHED"
+        assert delivery(engine) == ("R", 5, time(12), None)
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT STATUS FROM VENDAS")).fetchall() == [("S" if interruption == "none" else "V",)] * 2
+        assert conn.execute(text("SELECT COUNT(*) FROM DELIVERYLOG")).scalar() == (1 if interruption == "capture_disabled" else 2)
+
+
 def test_firebird_manual_return_waits_across_notifications_then_updates_once(tmp_path, firebird, remote_state):
     from datetime import time
     from test_native_change_feed import page
