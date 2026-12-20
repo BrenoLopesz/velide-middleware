@@ -16,7 +16,7 @@ from connectors.farmax.identity import normalize_farmax_id
 from connectors.farmax.errors import FarmaxDeliveryMissing, FarmaxEvidenceError, FarmaxWaitingError, FarmaxMappingMissing
 from connectors.farmax.sale_status import ACTIVE, PRESALE_TYPES, item_status
 from models.farmax_models import DeliveryLog, FarmaxDelivery, FarmaxDeliveryman, FarmaxSale
-from services.integration_recovery import RecoveryBlocked, digest, recorded_time
+from services.integration_recovery import RecoveryBlocked, RecoveryDeferred, digest, recorded_time
 
 
 def _record(row):
@@ -44,7 +44,7 @@ class FarmaxRepository:
         self.log_available = log_available
         self._expected_branch = None
 
-    def apply_integration_effect(self, effect, driver_id=None):
+    def apply_integration_effect(self, effect, driver_id=None, *, source_check=None):
         """Atomic ERP receipt + writes; retry verifies an uncertain prior commit.
 
         VELIDE_EFFECT_RECEIPTS must be installed by the deployment migration.
@@ -74,38 +74,30 @@ class FarmaxRepository:
                 "INSERT INTO VELIDE_EFFECT_RECEIPTS(EFFECT_KEY,PAYLOAD_HASH) "
                 "VALUES(:key,:payload)"
             ), {"key": effect["effectKey"], "payload": payload_hash})
-            params = {"sale_id": effect["internalId"], "time": physical_time}
-            if effect["type"] == "START_ROUTE":
-                if driver_id is None:
-                    raise RecoveryBlocked("Missing local courier mapping")
-                branch = self._branch(conn)
-                params["driver"] = int(normalize_farmax_id(driver_id))
-                params["branch"] = int(branch)
-                self._require_courier(conn, branch, params["driver"])
-                sales = conn.execute(text("SELECT CD_FILIAL FROM VENDAS WHERE CD_VENDA=:sale_id"), params).fetchall()
-                if not sales or any(row[0] != int(branch) for row in sales):
-                    raise RecoveryBlocked("Expected local VENDAS rows for departure")
-                result = conn.execute(text(
-                    "UPDATE ENTREGAS SET CD_ENTREGADOR=:driver,HORA_SAIDA=:time,"
-                    "STATUS='R' WHERE CD_VENDA=:sale_id AND CD_FILIAL=:branch "
-                    "AND NOT EXISTS (SELECT 1 FROM ENTREGAS e WHERE e.CD_VENDA=:sale_id "
-                    "AND (e.CD_FILIAL IS NULL OR e.CD_FILIAL<>:branch))"
-                ), params)
-                if result.rowcount != 1:
-                    raise RecoveryBlocked("Expected exactly one ENTREGAS identity")
-            else:
-                result = conn.execute(text(
-                    "UPDATE ENTREGAS SET HORA_CHEGADA=:time,STATUS='V' "
-                    "WHERE CD_VENDA=:sale_id"
-                ), params)
-                if result.rowcount != 1:
-                    raise RecoveryBlocked("Expected exactly one ENTREGAS identity")
-                result = conn.execute(text(
-                    "UPDATE VENDAS SET CONCLUIDO='S',STATUS='V',HORAFINAL=:time "
-                    "WHERE CD_VENDA=:sale_id"
-                ), params)
-                if result.rowcount < 1:
-                    raise RecoveryBlocked("Missing VENDAS rows; effect rolled back")
+            try:
+                sale = int(normalize_farmax_id(effect["internalId"]))
+                snapshot = self._snapshot(conn, sale, lock=True)
+                delivery, sales, context = snapshot
+                active = self._ordinary_sale(sales)
+                expected = source_check(context) if source_check else effect.get("source_context")
+                if not expected or not expected.get("item_keys"):
+                    raise RecoveryBlocked("Missing scoped VENDAS identity")
+                self._check_source_context(sale, context, expected)
+                if effect["type"] == "START_ROUTE":
+                    self._project(conn, sale, snapshot, "IN_ROUTE", driver_id, physical_time, None, True)
+                else:
+                    # The historical feed does not prove whether S/N is an
+                    # intermediate pre-sale conversion. Require cashier evidence.
+                    if any(item["concluido"] != "S" for item in active):
+                        raise RecoveryDeferred("Aguardando a finalização da venda no caixa do Farmax.")
+                    if delivery["hora_saida"] is None or delivery["status"] not in ("R", "V"):
+                        raise RecoveryDeferred("Aguardando a saída confirmada no Farmax.")
+                    self._project(conn, sale, snapshot, "DONE", delivery["cd_entregador"],
+                                  _clock(delivery["hora_saida"]), physical_time, True)
+            except FarmaxWaitingError as error:
+                raise RecoveryDeferred(str(error)) from error
+            except (ValueError, TypeError, KeyError) as error:
+                raise RecoveryBlocked("VENDAS/ENTREGAS: " + str(error)) from error
 
     def verify_integration_effect(self, effect):
         with self._engine.connect() as conn:

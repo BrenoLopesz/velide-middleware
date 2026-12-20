@@ -112,6 +112,24 @@ def test_effect_recovery_is_independent_of_newer_projection(tmp_path):
         assert db.get_delivery_by_external_id("d")[1] == DeliveryStatus.IN_PROGRESS
 
 
+def test_checkout_wait_blocks_only_the_same_sale(tmp_path):
+    from services.integration_recovery import RecoveryDeferred
+
+    store = setup(tmp_path)
+    asyncio.run(JointRecovery(store, Source()).run())
+    first, second = store.pending()
+    with store.transaction() as db:
+        store.save_effect(db, "installation", "999", dict(
+            eventId="next", sourceKind="ROUTE", deliveryId="other", origin="CONVENTIONAL",
+            routeId="route", executionId="execution", archiveSequence="99", effectOrder=1
+        ), dict(type="START_ROUTE", occurredAt="2026-10-01T14:35:00-03:00", courierId="courier"))
+    connector = Mock()
+    connector.apply_effect.side_effect = [RecoveryDeferred("wait"), None]
+    store.dispatch(connector)
+    assert store.pending() == [first, second]
+    assert [call.args[0]["deliveryId"] for call in connector.apply_effect.call_args_list] == ["d", "other"]
+
+
 def test_crash_after_persistence_resumes_same_effects_and_confirmed_not_repeated(tmp_path):
     store = setup(tmp_path)
     asyncio.run(JointRecovery(store, Source()).run())
