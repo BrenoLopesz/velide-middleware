@@ -18,6 +18,10 @@ class RecoveryBlocked(RuntimeError):
     pass
 
 
+class RecoveryDeferred(RecoveryBlocked):
+    """No ERP transaction was committed. Retry this sale on a later pass."""
+
+
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
@@ -84,6 +88,9 @@ class RecoveryStore:
                     frontier TEXT NOT NULL, ordinal INTEGER NOT NULL,
                     payload TEXT NOT NULL, state TEXT NOT NULL
                         CHECK(state IN ('pending','inflight','confirmed'))
+                );
+                CREATE TABLE IF NOT EXISTS IntegrationFarmaxSource (
+                    delivery_id TEXT PRIMARY KEY, source_context TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS IntegrationImportIntent (
                     internal_id TEXT PRIMARY KEY, variables TEXT NOT NULL,
@@ -506,7 +513,12 @@ class RecoveryStore:
             return
         with self.transaction() as db:
             verification_only = self.unsafe_effect_writes(db)
+        deferred = set()
+        blocked = None
         for effect in pending:
+            target = internal_identity(effect["internalId"])
+            if target in deferred:
+                continue  # do not let a later execution overtake a waiting sale
             with self.transaction() as db:
                 legacy = db.execute(
                     "SELECT disposition FROM IntegrationLegacyEffectEvidence WHERE effect_key=?",
@@ -531,12 +543,26 @@ class RecoveryStore:
                         "UPDATE IntegrationEffect SET state='inflight' "
                         "WHERE effect_key=? AND state<>'confirmed'", (effect["effectKey"],)
                     )
-                connector.apply_effect(effect)
+                try:
+                    connector.apply_effect(effect)
+                except RecoveryDeferred:
+                    deferred.add(target)
+                    with self.transaction() as db:
+                        db.execute("UPDATE IntegrationEffect SET state='pending' "
+                                   "WHERE effect_key=? AND state='inflight'", (effect["effectKey"],))
+                    continue
+                except RecoveryBlocked as error:
+                    # A source conflict on one sale must not strand other orders.
+                    blocked = blocked or error
+                    deferred.add(target)
+                    continue
             with self.transaction() as db:
                 db.execute(
                     "UPDATE IntegrationEffect SET state='confirmed' WHERE effect_key=?",
                     (effect["effectKey"],),
                 )
+        if blocked:
+            raise blocked
 
 
 class JointRecovery:

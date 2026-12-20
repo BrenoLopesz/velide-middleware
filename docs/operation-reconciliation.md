@@ -175,6 +175,20 @@ change; interoperability is covered by the isolated cross-repository runner.
 
 ## Farmax effect recovery
 
+For Farmax, `reconciliation.branch_id` must identify the local numeric
+`PARAMETROS.CD_FILIAL`. Before enabling this optional writer, check each
+non-native profile for the merchant/branch pair. If an older writer ran,
+pause it (including queued retries) and compare past completion receipts
+against cashier records. Never reconstruct checkout or payment from a route time.
+
+Only logistics fields are projected. The locked delivery, branch, customer
+and sale items must match the retained intake identity. Reviewed mappings
+predating the intake journal pin their first qualified source snapshot.
+A mapped departure may precede checkout. A return waits for the departure
+and concluded active items (including during partial conversion); it never
+sets `CONCLUIDO` or `HORAFINAL`. The failed transaction leaves no success
+receipt. Later work on that sale waits, while other sales can proceed.
+
 Provision `docs/farmax-recovery-receipts.sql` through the deployment process.
 The connector inserts a stable effect key + canonical payload hash in the **same
 Firebird transaction** as ENTREGAS/VENDAS writes. On uncertain completion the
