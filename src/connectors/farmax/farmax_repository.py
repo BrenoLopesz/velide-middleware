@@ -14,6 +14,7 @@ import pytz
 from pydantic import ValidationError
 from sqlalchemy import text
 
+from connectors.farmax.intake_window import intake_timestamp
 from connectors.farmax.identity import normalize_farmax_id
 from connectors.farmax.errors import FarmaxDeliveryMissing, FarmaxEvidenceError, FarmaxWaitingError, FarmaxMappingMissing
 from connectors.farmax.sale_status import ACTIVE, PRESALE_TYPES, item_status
@@ -624,10 +625,10 @@ class FarmaxRepository:
                     if pending_only:
                         # Also fence old SyncSource retries and overlapping log
                         # pages. Restoration of an existing mapping is separate.
-                        if since and datetime.combine(
-                                min(_day(context["delivery_date"]), _day(context["sale_date"])),
-                                _clock(context["sale_time"])) < since:
-                            self._journal.resolve_source("farmax:" + normalize_farmax_id(sale_id))
+                        timestamp = intake_timestamp(_day(context["delivery_date"]), _day(context["sale_date"]),
+                                                     _clock(context["sale_time"]))
+                        if since and timestamp < since:
+                            self._journal.exclude_before_intake("farmax:" + normalize_farmax_id(sale_id), timestamp)
                             continue
                         if delivery["status"] != "S":
                             raise FarmaxEvidenceError("Source delivery is no longer pending")

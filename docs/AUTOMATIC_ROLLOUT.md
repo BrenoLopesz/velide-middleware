@@ -110,6 +110,15 @@ It does not initialize a database, start synchronization or read a token.
 An unresolved `origem` without `pedido` is a source retry, not proof of a
 remote submission. Let pending legacy intake drain before switching.
 
+Each connection's `janela_entrada` shows `inicio_local` in the configured
+`fuso` and `data_hora_atual_da_venda` (the earlier of the delivery and sale
+dates, at the sale clock). The boundary is inclusive. `venda_excluida_por_data`
+is the original local sale timestamp recorded when a pending source was
+excluded, **not** the time the filter ran. For older receipts only the current
+dates can be compared. `resolvido=1` says that source discovery has finished;
+it does not establish import or delivery. Check the owner and history before
+resending. A missing or ambiguous delivery cannot establish a comparison.
+
 For open Farmax sales, `VENDAS.STATUS='E'` qualifies with `CONCLUIDO='N'`
 and `TIPO_VENDA='V'`; `P` qualifies with `N` and type `V/P/R/M`. Intake
 also requires one matching local `ENTREGAS` row with `STATUS='S'` inside
