@@ -291,7 +291,7 @@ def link_inbox(tmp_path, rejected, remote_state, qtbot, monkeypatch, worker_poli
     options = dict(connectionName="Loja Centro", externalOrderId="123", deliveries=[
         dict(id=f"0000000{i}-0000-4000-8000-000000000000", address=f"Rua A, {i}", additionalInfo="Casa",
              createdAt="2026-11-11T15:00:00Z", revision=str(i) * 64) for i in range(1, 7)])
-    responses = [dict(data=dict(farmaxDeliveryLinkOptions=options)), dict(data=dict(linkExistingDelivery={"success": True}))]
+    responses = [dict(data=dict(integrationDeliveryLinkOptions=options)), dict(data=dict(linkExistingDelivery={"success": True}))]
     requests = []
 
     def handle(request):
@@ -342,7 +342,7 @@ def test_link_from_middleware_only_selected_delivery_and_reconcile_after_restart
     preview, link = [json.loads(request.content) for request in f.requests]
     assert all(r.headers["Authorization"] == "Bearer original" and
                r.headers["X-Merchant-ID"] == NATIVE.merchant_id for r in f.requests)
-    assert "farmaxDeliveryLinkOptions" in preview["query"] and preview["variables"] == order
+    assert "integrationDeliveryLinkOptions" in preview["query"] and preview["variables"] == order
     selected = f.options["deliveries"][3]
     assert "linkExistingDelivery" in link["query"] and "importIntegrationOrder" not in link["query"]
     assert link["variables"] == {"input": dict(order, deliveryId=selected["id"], revision=selected["revision"])}

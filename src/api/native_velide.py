@@ -167,11 +167,11 @@ class NativeVelide:
 
     async def delivery_link_options(self, internal, job_id):
         result = await self._request("""query($merchantId:ID!, $connectionId:ID!, $externalOrderId:String!, $jobId:ID!) {
-            farmaxDeliveryLinkOptions(merchantId:$merchantId, connectionId:$connectionId,
+            integrationDeliveryLinkOptions(merchantId:$merchantId, connectionId:$connectionId,
                 externalOrderId:$externalOrderId, jobId:$jobId) {
                 externalOrderId connectionName deliveries { id address additionalInfo createdAt revision }
             }
-        }""", self._link_order(internal, job_id), "farmaxDeliveryLinkOptions")
+        }""", self._link_order(internal, job_id), "integrationDeliveryLinkOptions")
         if result is None:
             return None
         preview = LinkOptions.model_validate(result)
