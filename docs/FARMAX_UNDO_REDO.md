@@ -44,11 +44,6 @@ An intentional undo can reopen the delivery, not the commercial sale.
   session had not observed a return, preserve it too. The two changes cannot
   be ordered from their clock values. A pending or in-route Farmax delivery
   can still catch up directly to completed.
-- A queued departure or finish can predate a cashier return. A missing link
-  at scheduling time, a failed attempt (including waiting for checkout), or
-  restarting before the write ends the permission to replace a conflicting
-  return. Receiving the same trip again cannot renew it. The work still runs:
-  open deliveries catch up, and a later change to the trip is a new action.
 - A preserved difference is acknowledged as `RETURN_PRESERVED`, not a
   successful write or terminal match. It is visible without a retry loop,
   popup or cashier action. Recheck on the next audit or route change.
@@ -88,16 +83,6 @@ even if Farmax already matches. An invalidated but unacknowledged copy of the
 same target reuses that ID, so losing the SQLite acknowledgement cannot let
 the action overwrite a later manual return. Repaired drift receives a new
 immutable receipt.
-
-A delayed undo can still reverse an integration-owned completion. When an
-actual Firebird header update to `V` advances this sale's `DELIVERYLOG`, the
-same receipt records the resulting event ID. Recovery checks the previous
-execution, the locked header, the latest sale event and the capture triggers
-before using this evidence. A same-value header rewrite also changes the
-event ID. Absent or incompatible capture, an older receipt without this
-evidence, or a changed header leaves a conflicting return in Farmax.
-The header receipt does not authorize a delayed clock correction to reset
-an existing item that has since been edited in Farmax.
 
 Forward completion changes eligible `S` items to `V`. Reverse projection changes
 only exact owned items back to `S` when their current value **and write version**

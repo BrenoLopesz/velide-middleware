@@ -921,12 +921,10 @@ class SyncJournal:
                   "source_scope": sha256(encode([self.scope, self.source_identity]).encode("utf-8")).hexdigest()}
         # One target, not departure followed by completion. Reaudit acknowledged
         # fields every minute even when the remote facts have not changed.
-        effects = self._rows(conn, """SELECT generation,state,verified_at,payload,observation,attempts
-            FROM SyncEffects WHERE scope=? AND internal_id=? AND effect_key='projection'""", (internal,))
-        existing = effects[0] if effects else None
-        if (not existing or existing["generation"] != generation
-                or (existing["state"] == "ACKNOWLEDGED" and (existing["verified_at"] or 0) <= time.time()-60)):
-            if existing and existing["generation"] == generation:
+        existing = conn.execute("SELECT generation,state,verified_at,payload,observation FROM SyncEffects WHERE scope=? AND internal_id=? AND effect_key='projection'",
+                                (self.scope, internal)).fetchone()
+        if not existing or existing[0] != generation or (existing[1] == "ACKNOWLEDGED" and (existing[2] or 0) <= time.time()-60):
+            if existing and existing[0] == generation:
                 generation += 1
                 conn.execute("UPDATE SyncOrders SET effect_generation=? WHERE scope=? AND internal_id=?",
                              (generation, self.scope, internal))
@@ -937,7 +935,7 @@ class SyncJournal:
                     and state.get("deliveryId") and previous_state.get("deliveryId") == state["deliveryId"]
                     and previous_facts["deliveryStatus"] in ("PENDING", "IN_TRANSIT", "COMPLETED")
                     and not row["authority_conflict_revision"]):
-                self._route_action(effect, existing)
+                self._route_action(effect, json.loads(existing[3]), existing[1], existing[4])
             conn.execute("""INSERT INTO SyncEffects(scope,internal_id,effect_key,operation,payload,generation,application_id)
                 VALUES(?,?,'projection',?,?,?,?) ON CONFLICT(scope,internal_id,effect_key) DO UPDATE SET
                 operation=excluded.operation,payload=excluded.payload,generation=excluded.generation,
@@ -949,39 +947,25 @@ class SyncJournal:
                 self._begin_projection(conn, internal, operation, mapping)
         return None
 
-    def _fresh_action(self, payload, attempts):
-        # A cashier may have returned the delivery while this work was parked.
-        # Test the link as queued, before prepare_effect fills in a new mapping.
-        return (payload.get("route_action") and payload.get("session") == self._projection_session
-                and not attempts and (payload["operation"] == "WAITING" or payload.get("courier_local_id") is not None))
-
-    def _route_action(self, effect, existing):
+    @staticmethod
+    def _route_action(effect, prior, state, observation):
         # Merchant revisions, feed invalidations and periodic audits can all
         # advance without the operator changing this trip.
-        prior = json.loads(existing["payload"])
         old, new = _route_target(prior), _route_target(effect)
         if old is None or new is None:
             return
         if old == new:
-            # Keep the application ID even after a lost ACK. A notification
-            # resets the retry counter, but cannot renew an expired action.
-            if existing["state"] != "ACKNOWLEDGED" and (prior.get("route_action") or prior.get("previous_completion")):
-                effect["application_id"] = prior["application_id"]
-                if prior.get("previous_completion"):
-                    effect["previous_completion"] = prior["previous_completion"]
-                if (self._fresh_action(prior, existing["attempts"])
-                        and prior.get("courier_local_id") == effect.get("courier_local_id")):
-                    effect["route_action"] = True
+            # Supersession before ACK (possibly after ERP commit) must reuse
+            # the same one-shot permission, never mint a second one.
+            if state != "ACKNOWLEDGED" and prior.get("route_action"):
+                effect.update(route_action=True, application_id=prior["application_id"])
             return
         if (effect["operation"] == "DONE" and prior.get("session") != effect["session"]
-                and existing["observation"] not in ("RETURN_PRESERVED", "COMPLETED_FIELDS_MATCH")):
+                and observation not in ("RETURN_PRESERVED", "COMPLETED_FIELDS_MATCH")):
             # Both systems may have recorded a return while we were offline.
             # An open Farmax delivery can still catch up normally.
             return
         effect["route_action"] = True
-        if prior["operation"] == "DONE" and existing["observation"] != "RETURN_PRESERVED":
-            # A delayed undo can still reverse a proven, unchanged ERP write.
-            effect["previous_completion"] = prior.get("execution_id")
 
     def _begin_projection(self, conn, internal, operation, mapping):
         blocker = "MAPPING_MISSING" if operation != "WAITING" and not mapping else None
@@ -1235,8 +1219,6 @@ class SyncJournal:
             if not self._executable(effect["internal_id"]):
                 return None
             payload = json.loads(effect["payload"])
-            if payload.get("authoritative_projection") and not self._fresh_action(payload, effect["attempts"]):
-                payload.pop("route_action", None)
             order = self._rows(conn, "SELECT payload,source_context,farmax_progress,projection_blocker FROM SyncOrders WHERE scope=? AND internal_id=?", (effect["internal_id"],))[0]
             progress = json.loads(order["farmax_progress"] or "{}")
             source = (json.loads(order["source_context"]) if order["source_context"] else
