@@ -116,7 +116,24 @@ class FarmaxRepository:
         return ", ".join(":v{}".format(i) for i in range(len(values))), {"v{}".format(i): value for i, value in enumerate(values)}
 
     def _branch(self, conn):
-        branches = conn.execute(text("SELECT CD_FILIAL FROM PARAMETROS")).fetchall()
+        return self._checked_branch(conn.execute(text("SELECT CD_FILIAL FROM PARAMETROS")).fetchall())
+
+    def _detail_source(self, conn):
+        # Some installations lack ENDERECO. Check metadata in the same read
+        # as the branch, before preparing any query that names the column.
+        if self._engine.dialect.name == "sqlite":
+            sql = """SELECT CD_FILIAL, f.name FROM PARAMETROS
+                     LEFT JOIN (SELECT name FROM pragma_table_info('ENTREGAS')
+                                WHERE upper(name)='ENDERECO' LIMIT 1) f ON 1=1"""
+        else:
+            sql = """SELECT CD_FILIAL, f.RDB$FIELD_NAME FROM PARAMETROS
+                     LEFT JOIN RDB$RELATION_FIELDS f
+                     ON f.RDB$RELATION_NAME='ENTREGAS' AND f.RDB$FIELD_NAME='ENDERECO'"""
+        rows = conn.execute(text(sql)).fetchall()
+        branch = self._checked_branch(rows)
+        return branch, bool(rows[0][1])
+
+    def _checked_branch(self, branches):
         if len(branches) != 1:
             raise FarmaxEvidenceError("Local branch is not a singleton")
         branch = normalize_farmax_id(branches[0][0])
@@ -511,7 +528,7 @@ class FarmaxRepository:
                 raise FarmaxEvidenceError("Persisted sale-item projection does not match completion")
         return "COMPLETED_FIELDS_MATCH" if finish else "DEPARTURE_FIELDS_MATCH"
 
-    def _sale_batches(self, conn, sale_ids):
+    def _sale_batches(self, conn, sale_ids, include_address=False):
         """Read complete sale groups in request order, including missing IDs."""
         ids = list(dict.fromkeys(int(normalize_farmax_id(value)) for value in sale_ids))
         for start in range(0, len(ids), 100):
@@ -529,7 +546,8 @@ class FarmaxRepository:
                 return groups
 
             sales = grouped("SELECT " + self.SALE_FIELDS + " FROM VENDAS")
-            deliveries = grouped("SELECT " + self.DELIVERY_FIELDS + " FROM ENTREGAS")
+            fields = self.DELIVERY_FIELDS + (",ENDERECO" if include_address else "")
+            deliveries = grouped("SELECT " + fields + " FROM ENTREGAS")
             yield [(key, sales[key], deliveries[key]) for key in batch]
 
     def fetch_sales_statuses_by_id(self, cd_vendas: Tuple[float, ...]) -> List[FarmaxSale]:
@@ -575,9 +593,9 @@ class FarmaxRepository:
                         result.append(FarmaxSale(cd_venda=sale_id, status=None, evidence_complete=False))
             return result
 
-    def _detail_groups(self, conn, ids, branch):
+    def _detail_groups(self, conn, ids, branch, include_address):
         """Contacts belong to the local branch. Keep multiple matches for review."""
-        for batch in self._sale_batches(conn, ids):
+        for batch in self._sale_batches(conn, ids, include_address):
             customers = {headers[0]["cd_cliente"] for _, _, headers in batch
                          if len(headers) == 1 and headers[0]["cd_filial"] == int(branch)
                          and headers[0]["cd_cliente"] is not None}
@@ -598,8 +616,8 @@ class FarmaxRepository:
         valid = []
         since = self._journal.farmax_since if pending_only and self._journal else None
         with self._engine.connect() as conn:
-            branch = self._branch(conn)
-            for sale_id, sales, headers, phones in self._detail_groups(conn, cd_vendas, branch):
+            branch, include_address = self._detail_source(conn)
+            for sale_id, sales, headers, phones in self._detail_groups(conn, cd_vendas, branch, include_address):
                 try:
                     delivery = self._delivery_row(headers, branch)
                     context = self._sale_context(sales, branch, delivery)
@@ -620,11 +638,21 @@ class FarmaxRepository:
                     contacts = phones[delivery["cd_cliente"]]
                     if len(contacts) > 1:
                         raise FarmaxEvidenceError("Ambiguous composite customer identity")
-                    address, reference, hour = next(iter(details))
+                    sale_address, reference, hour = next(iter(details))
+                    # The editable destination is not the sale fingerprint:
+                    # TEMPENDERECO must still correlate after physical removal.
+                    address = (delivery.get("endereco") or "").strip() or (sale_address or "").strip()
+                    if not address:
+                        raise FarmaxEvidenceError("Missing delivery address")
                     data = dict(delivery, tempendereco=address, tempreferencia=reference, hora=hour,
                                 fone=contacts[0] if contacts else None, source_context=context)
                     valid.append(FarmaxDelivery.model_validate(data))
                 except (ValueError, TypeError) as error:
+                    if isinstance(error, ValidationError):
+                        # A pydantic exception can include the complete input row.
+                        error = FarmaxEvidenceError("Invalid delivery details")
+                        if not self._journal:
+                            raise error from None
                     if not self._journal:
                         raise
                     if pending_only and not self._journal.resolve_source("farmax:" + normalize_farmax_id(sale_id), str(error)):
@@ -638,6 +666,8 @@ class FarmaxRepository:
                         "Source delivery is no longer pending": "A entrega não está mais pendente no Farmax.",
                         "Conflicting item address/reference/time values":
                             "Confira endereço, referência e horário dos itens no Farmax.",
+                        "Missing delivery address":
+                            "Informe o endereço da entrega no Farmax.",
                         "Ambiguous composite customer identity":
                             "Confira o cadastro do cliente na filial do Farmax.",
                         "Sale and delivery customer identities disagree":
