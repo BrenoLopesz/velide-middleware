@@ -876,6 +876,7 @@ class SyncJournal:
 
     def _accept_effect_authority(self, conn, row, state, cancellation, restored_payload):
         internal, route = row["internal_id"], state.get("execution")
+        status = state.get("deliveryStatus")
         facts = projection_facts(state)
         previous_state = json.loads(row["remote_state"] or "{}")
         previous_facts = projection_facts(previous_state)
@@ -889,10 +890,29 @@ class SyncJournal:
             conn.execute("UPDATE SyncOrders SET authority_conflict_revision=? WHERE scope=? AND internal_id=?", (state["revision"], self.scope, internal))
         else:
             conn.execute("UPDATE SyncOrders SET authority_conflict_revision=NULL WHERE scope=? AND internal_id=?", (self.scope, internal))
+        # A declared outcome is not a physical trip. Invalidate any queued
+        # write, but keep the identity observable for revision or reopening.
+        administrative = None
+        if not blocked and state.get("code") == "RECONCILED_OUTCOME":
+            blocked = True
+            if state.get("deliveryId") and route is None and not state.get("error"):
+                administrative = {"INDETERMINATE": DeliveryStatus.INDETERMINATE,
+                                  "COMPLETED": DeliveryStatus.RECONCILED_COMPLETED}.get(status)
+            if not administrative:
+                error = "Resultado da conferência inconsistente. Confira a entrega no Velide."
+        elif not blocked and (state.get("code") == "UNRESOLVED_HISTORY" or status == "INDETERMINATE"):
+            blocked = True
+            error = "Histórico insuficiente para confirmar a situação da entrega no Farmax."
         authority = encode({"facts": facts, "blocked": bool(blocked)})
         if authority != row["effect_authority"]:
             self._invalidate_effects(conn, internal)
             conn.execute("UPDATE SyncOrders SET effect_authority=? WHERE scope=? AND internal_id=?", (authority, self.scope, internal))
+        if administrative:
+            conn.execute("""UPDATE SyncOrders SET projection_outcome='ADMINISTRATIVE',projection_reason=NULL
+                WHERE scope=? AND internal_id=?""", (self.scope, internal))
+            conn.execute("UPDATE DeliveryMapping SET status=? WHERE internal_delivery_id=?",
+                         (administrative.value, internal))
+            return None
         if blocked:
             outcome = "UNSUPPORTED" if state.get("deleted") or state.get("deliveryStatus") == "CANCELLED" else "PENDING"
             reason = ("Farmax não representa exclusão/cancelamento logístico; identidade preservada."
@@ -900,7 +920,6 @@ class SyncJournal:
             conn.execute("UPDATE SyncOrders SET projection_outcome=?,projection_reason=? WHERE scope=? AND internal_id=?",
                          (outcome, reason, self.scope, internal))
             return error
-        status = state.get("deliveryStatus")
         if status not in ("PENDING", "IN_TRANSIT", "COMPLETED"):
             return None
         if status != "PENDING" and (not route or not route.get("id") or not route.get("startedAt") or not route.get("courierId")):

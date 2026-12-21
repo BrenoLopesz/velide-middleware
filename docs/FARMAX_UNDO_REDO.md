@@ -15,10 +15,17 @@ state**, not an inverse command for each historical action:
 | Pending, including undo-start/abort | `S`; clear courier/departure/arrival |
 | In transit, including paused route/undo-complete/undo-abort | `R`; actual courier/start; clear arrival |
 | Completed, including redo | `V`; actual courier/start/completion |
+| Administrative `COMPLETED` / `INDETERMINATE` with `code=RECONCILED_OUTCOME` | **Entregue s/ hora** / **Sem confirmação**. No physical trip or ERP return is inferred. Preserve the mapping for revision or reopening. |
 | Pending on hold | Waiting fields; explicit partial representation (Farmax cannot enforce hold) |
 | Cancelled or soft deleted | Suppress effects/intake; retain identity; explicit unsupported native representation |
 | Restored | Resume projection/tracking for the original identity |
 | Missing/unresolved state | Invalidate effects and reconcile; never infer cancellation |
+
+The companion API identifies administrative outcomes from the current or
+retained delivery fact. A missing execution alone is not proof. Older servers
+without this marker leave indeterminate results or missing trips **A conferir**.
+An administrative result does not confirm the return in Farmax: check the sale
+there. A later conventional route uses the same identity and normal write checks.
 
 Direct and same-status transitions include `S → V`, `V → S` and corrections to
 the courier, execution or times. Original timezone-aware instants are retained

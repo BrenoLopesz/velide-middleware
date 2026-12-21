@@ -341,7 +341,8 @@ class DeliveriesService(QObject):
             self._show_cancellation(internal_id, state["_sync_status"])
             return
         if state.get("_sync_status") in (DeliveryRowStatus.LINK_COURIER, DeliveryRowStatus.CHECKOUT,
-                                         DeliveryRowStatus.CHECK_PRESALE, DeliveryRowStatus.WRITE_PENDING):
+                                         DeliveryRowStatus.CHECK_PRESALE, DeliveryRowStatus.WRITE_PENDING,
+                                         DeliveryRowStatus.INDETERMINATE, DeliveryRowStatus.RECONCILED_COMPLETED):
             if state.get("deliveryId"):
                 self._repository.link_ids(internal_id, state["deliveryId"])
             self.delivery_update.emit(internal_id, state["_sync_status"])
@@ -350,6 +351,9 @@ class DeliveriesService(QObject):
             if state.get("deliveryId"):
                 self._repository.link_ids(internal_id, state["deliveryId"])
             self.delivery_update.emit(internal_id, DeliveryRowStatus[state["_projection_outcome"]])
+            return
+        if state.get("_sync_status") == DeliveryRowStatus.REVIEW and state.get("error") and state.get("deliveryId"):
+            self._native_failure(state, state["error"])
             return
         if state.get("deliveryId"):
             self._on_add_delivery_request_success(internal_id, state["deliveryId"])

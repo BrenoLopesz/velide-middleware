@@ -158,6 +158,11 @@ def projection_details(row):
     facts = json.loads(row.get("effect_authority") or "{}").get("facts", {})
     remote = json.loads(row.get("remote_state") or "{}") or facts
     outcome = row.get("projection_outcome")
+    if outcome == "ADMINISTRATIVE":
+        return "Conferência no Velide sem baixa automática no Farmax. Confira a venda no Farmax."
+    if outcome == "PENDING" and (remote.get("code") in ("RECONCILED_OUTCOME", "UNRESOLVED_HISTORY")
+                                 or remote.get("deliveryStatus") == "INDETERMINATE"):
+        return "Sem confirmação da rota no Velide. Confira a venda no Farmax antes de prosseguir."
     if outcome == "RETURN_PRESERVED":
         message = ("Aguardando finalização da rota no Velide." if remote.get("deliveryStatus") == "IN_TRANSIT"
                    else "Dados mantidos até a próxima alteração da rota no Velide.")
@@ -230,6 +235,10 @@ def sync_row_status(row) -> DeliveryRowStatus:
             return DeliveryRowStatus.REVIEW
         if error and submission != "SUBMITTING":
             return DeliveryRowStatus.REVIEW
+        if row.get("projection_outcome") == "ADMINISTRATIVE":
+            return {"INDETERMINATE": DeliveryRowStatus.INDETERMINATE,
+                    "COMPLETED": DeliveryRowStatus.RECONCILED_COMPLETED}.get(
+                        remote.get("deliveryStatus"), DeliveryRowStatus.REVIEW)
     if row.get("projection_outcome") in ("PARTIAL", "UNSUPPORTED", "RETURN_PRESERVED"):
         return DeliveryRowStatus[row["projection_outcome"]]
     if row.get("cancellation") == "ACKNOWLEDGED":
