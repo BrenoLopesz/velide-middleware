@@ -346,6 +346,7 @@ class NativeReconciliationService(QObject):
                 state = dict(state, _sync_review=json.loads(row["source_review"]))
             if row:
                 state = dict(state, _sync_status=sync_row_status(row), _projection_outcome=row.get("projection_outcome"),
+                             _projection_blocker=row.get("projection_blocker"),
                              _projection_reason=row.get("projection_reason"))
             from api.address_cases import rejection
             if (self.target == TargetSystem.FARMAX and row.get("cancellation") == "NONE"

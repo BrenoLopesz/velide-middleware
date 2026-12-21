@@ -337,6 +337,42 @@ def test_queued_committed_source_callback_cannot_recreate_superseded_intent(comp
     assert app.journal.get_order("123")["cancellation_request_id"] == original
 
 
+@pytest.mark.parametrize("code", ["E", "P"])
+def test_native_checkout_wakes_deferred_return_before_backoff_expires(composition, code):
+    from models.delivery_table_model import DeliveryRowStatus, sync_row_status
+
+    with composition.engine.begin() as conn:
+        conn.execute(text("UPDATE VENDAS SET STATUS=:code,CONCLUIDO='N',HORAFINAL=NULL"), {"code": code})
+    app = composition()
+    app.route([native_state(123, "IN_TRANSIT")])
+    finish = native_state(123, "COMPLETED", revision="2", completed="2026-11-11T16:00:00Z")
+    app.server.states["123"] = finish
+    app.reconciler._publish([finish], app.journal.native_states([finish]))
+    app.wait(lambda: app.journal.get_order("123")["projection_blocker"] == "CHECKOUT_PENDING"
+             and not app.service._callbacks and not app.strategy._updater._busy)
+    with sqlite3.connect(app.path) as conn:
+        conn.execute("UPDATE SyncEffects SET retry_at=strftime('%s','now')+900")
+    if code == "P":
+        app = composition(restart=app)
+    app.reconciler._publish([finish], app.journal.native_states([finish]))
+    app.wait(lambda: not app.strategy._updater._busy and not app.service._callbacks)
+    assert 123 in app.persistence.get_active_monitored_ids()
+    assert sync_row_status(app.journal.get_order("123")) == DeliveryRowStatus.CHECKOUT
+    app.poll()  # An unchanged open sale must not wake a tight write loop.
+    assert app.journal.next_effect() is None
+    with app.engine.begin() as conn:
+        assert conn.execute(text("SELECT STATUS,HORA_CHEGADA FROM ENTREGAS")).one() == ("R", None)
+        conn.execute(text("UPDATE VENDAS SET STATUS='S',CONCLUIDO='S',HORAFINAL='13:15:00'"))
+    app.poll()
+    app.strategy._updater._pump()
+    app.wait(lambda: ("123", "DONE") in app.applied and app.persistence.is_archived("123"))
+    assert app.applied.count(("123", "DONE")) == 1 and not app.intents
+    assert 123 not in app.persistence.get_active_monitored_ids()
+    with app.engine.connect() as conn:
+        assert conn.execute(text("SELECT STATUS,HORA_CHEGADA FROM ENTREGAS")).one() == ("V", "13:00:00")
+        assert conn.execute(text("SELECT DISTINCT HORAFINAL FROM VENDAS")).one() == ("13:15:00",)
+
+
 def test_manual_return_publishes_quiet_status_until_operator_finishes_route(composition):
     from models.delivery_table_model import DeliveryRowStatus
 
