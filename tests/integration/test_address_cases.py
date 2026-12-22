@@ -197,6 +197,7 @@ def test_offline_web_correction_supersedes_rejection_without_import(tmp_path, re
     row, = journal.address_history()
     assert row["case_state"] == "PENDING"
     link = correction_link(NATIVE, row)
+    assert link.startswith("https://velide.com.br/?")
     assert NATIVE.merchant_id in link and "correctImport=original" in link and "Rua" not in link
     assert not correction_link(NATIVE.model_copy(update={"merchant_id": "other"}), row)
     journal.review_address("123", 1, True)
