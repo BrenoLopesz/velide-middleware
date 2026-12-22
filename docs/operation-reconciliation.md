@@ -47,7 +47,8 @@ Recovery-enabled clients use `importDelivery(input: ImportDeliveryInput!)`, then
 `getJobStatus(jobId: ID!)`. They send the bound `X-Merchant-ID` and authenticated
 Authorization headers. SQLite freezes the exact input and a
 merchant/source/branch/order-scoped key **before** sending. Lost acceptance replies
-repeat that command; accepted jobs are polled by the periodic recovery worker
+normally repeat that command. [Guarded Farmax](FARMAX_DISPATCH.md) requires
+reconciliation instead; accepted jobs are polled by the periodic recovery worker
 across restarts. `PENDING`/`PROCESSING` are pending import, not delivery failure.
 `FAILED` retains its identity/error without silently creating another job.
 `COMPLETED` atomically persists the response, mapping and initial execution

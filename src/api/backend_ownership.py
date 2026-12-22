@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import json
 import sqlite3
 import uuid
+from api.source_payload import presale_seen, receipt_changes, retained_presale
 
 
 class OwnershipError(ValueError):
@@ -19,11 +20,13 @@ class BackendOwnership:
         self.path, self.source_identity = str(path), source_identity
         with self._db() as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1):
+            if version not in (0, 1, 2):
                 raise OwnershipError("A versão do registro de propriedade não é compatível.")
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             expected = {"Installation", "Profiles", "Owners"}
-            if tables - expected or version == 1 and tables != expected:
+            if version == 2:
+                expected.update(("ReceiptConflicts", "FarmaxHistory"))
+            if tables - expected or version and tables != expected:
                 raise OwnershipError("O arquivo informado não é um registro de propriedade de conexões.")
             conn.execute("CREATE TABLE IF NOT EXISTS Installation(id INTEGER PRIMARY KEY CHECK(id=1),source TEXT NOT NULL,active TEXT,identity TEXT NOT NULL)")
             conn.execute("INSERT OR IGNORE INTO Installation(id,source,identity) VALUES(1,?,?)", (source_identity, str(uuid.uuid4())))
@@ -37,7 +40,22 @@ class BackendOwnership:
                 internal_id TEXT PRIMARY KEY,profile TEXT NOT NULL REFERENCES Profiles(name),
                 payload TEXT,source_file TEXT,recorded INTEGER NOT NULL DEFAULT 0,conflict TEXT)""")
             conn.execute("CREATE INDEX IF NOT EXISTS owners_profile_receipts ON Owners(profile,recorded)")
-            conn.execute("PRAGMA user_version=1")
+            if version < 2:
+                conn.execute("ALTER TABLE Owners ADD COLUMN episode TEXT")
+                conn.execute("ALTER TABLE Owners ADD COLUMN presale_observed INTEGER NOT NULL DEFAULT 0")
+                conn.execute("ALTER TABLE Owners ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+                conn.execute("""CREATE TABLE ReceiptConflicts(
+                    internal_id TEXT NOT NULL, revision INTEGER NOT NULL, reader TEXT, changes TEXT NOT NULL,
+                    observed_payload TEXT NOT NULL, episode TEXT,
+                    observed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                    PRIMARY KEY(internal_id,revision))""")
+                conn.execute("""CREATE TABLE FarmaxHistory(internal_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL, observed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+                receipts = conn.execute("""SELECT internal_id,payload FROM Owners o JOIN Profiles p ON o.profile=p.name
+                    WHERE p.scope LIKE '%|Farmax%' AND o.payload IS NOT NULL""")
+                conn.executemany("UPDATE Owners SET presale_observed=1 WHERE internal_id=?",
+                                 [(key,) for key, payload in receipts if retained_presale(payload)])
+                conn.execute("PRAGMA user_version=2")
 
     def fork_identity(self):
         """Give a private cutover copy its own config binding before publication."""
@@ -114,20 +132,45 @@ class BackendOwnership:
                 raise OwnershipError("Esta conta não pode assumir os pedidos do Velide Legado. Entre com a conta original ou solicite revisão ao suporte.")
 
     def intake(self, internal, payload, source_file=None):
+        return self.capture(internal, payload, source_file)["profile"]
+
+    def capture(self, internal, payload, source_file=None, reader=None, episode=None):
+        """Return the first receipt, including when a different scanner got there first."""
         encoded = json.dumps({k: v for k, v in payload.items() if v is not None}, sort_keys=True, ensure_ascii=False)
         with self._db() as conn:
             selected = conn.execute("SELECT active FROM Installation WHERE id=1").fetchone()[0]
             if selected is None:
                 raise OwnershipError("Selecione uma conexão provisionada antes de receber pedidos.")
-            conn.execute("INSERT OR IGNORE INTO Owners(internal_id,profile,payload,source_file) VALUES(?,?,?,?)",
-                         (internal, selected, encoded, source_file))
-            owner, original = conn.execute("SELECT profile,payload FROM Owners WHERE internal_id=?", (internal,)).fetchone()
+            conn.execute("INSERT OR IGNORE INTO Owners(internal_id,profile) VALUES(?,?)", (internal, selected))
+            profile, original, anchor = conn.execute(
+                "SELECT profile,payload,episode FROM Owners WHERE internal_id=?", (internal,)).fetchone()
+            scope = conn.execute("SELECT scope FROM Profiles WHERE name=?", (profile,)).fetchone()[0]
+            farmax = scope.split("|")[1:2] == ["Farmax"]
+            if not farmax:
+                episode = None
             if original is None:
-                conn.execute("UPDATE Owners SET payload=?,source_file=?,recorded=0 WHERE internal_id=?", (encoded, source_file, internal))
-            elif original != encoded:
-                conn.execute("UPDATE Owners SET conflict=?,recorded=0 WHERE internal_id=?",
-                             ("Os dados originais do pedido foram alterados. Confira a origem antes de reenviar.", internal))
-            return owner
+                conn.execute("""UPDATE Owners SET payload=?,source_file=?,episode=?,recorded=0,revision=revision+1
+                    WHERE internal_id=?""", (encoded, source_file, episode, internal))
+            else:
+                changes = receipt_changes(json.loads(original), json.loads(encoded), internal, anchor, episode)
+                if changes:
+                    conn.execute("UPDATE Owners SET conflict=?,recorded=0,revision=revision+1 WHERE internal_id=?",
+                                 ("Os dados originais do pedido foram alterados. Confira a origem antes de reenviar.", internal))
+                    conn.execute("""INSERT INTO ReceiptConflicts(internal_id,revision,reader,changes,observed_payload,episode)
+                        SELECT internal_id,revision,?,?,?,? FROM Owners WHERE internal_id=?""",
+                        (reader, json.dumps(changes), encoded, episode, internal))
+            if farmax and presale_seen(payload):
+                conn.execute("""UPDATE Owners SET presale_observed=1,recorded=0,revision=revision+1
+                    WHERE internal_id=? AND presale_observed=0""", (internal,))
+            return self._receipt(conn, internal)
+
+    def remember_history(self, internal, status):
+        with self._db() as conn:
+            conn.execute("INSERT OR IGNORE INTO FarmaxHistory(internal_id,status) VALUES(?,?)", (internal, status))
+
+    def historical(self, internal):
+        with self._db() as conn:
+            return bool(conn.execute("SELECT 1 FROM FarmaxHistory WHERE internal_id=?", (internal,)).fetchone())
 
     def owner(self, internal):
         with self._db() as conn:
@@ -156,15 +199,30 @@ class BackendOwnership:
 
     def receipts(self, name):
         with self._db() as conn:
-            return [dict(internal_id=row[0], payload=json.loads(row[1]), source_file=row[2], conflict=row[3])
-                    for row in conn.execute("SELECT internal_id,payload,source_file,conflict FROM Owners WHERE profile=? AND recorded=0 AND payload IS NOT NULL", (name,))]
+            return [self._receipt(conn, row[0]) for row in conn.execute(
+                "SELECT internal_id FROM Owners WHERE profile=? AND recorded=0 AND payload IS NOT NULL", (name,))]
 
-    def recorded(self, name, internal, conflict=None):
+    @staticmethod
+    def _receipt(conn, internal):
+        row = conn.execute("""SELECT profile,payload,source_file,conflict,episode,presale_observed,revision
+            FROM Owners WHERE internal_id=?""", (internal,)).fetchone()
+        result = dict(internal_id=internal, profile=row[0], payload=json.loads(row[1]), source_file=row[2],
+                      conflict=row[3], episode=row[4], presale_observed=row[5], revision=row[6])
+        if row[3]:
+            conflict = conn.execute("""SELECT revision,reader,changes,observed_payload,observed_at,episode
+                FROM ReceiptConflicts WHERE internal_id=? ORDER BY revision DESC LIMIT 1""", (internal,)).fetchone()
+            if conflict:
+                result["evidence"] = dict(revision=conflict[0], reader=conflict[1], changes=json.loads(conflict[2]),
+                                          observed_payload=json.loads(conflict[3]), observed_at=conflict[4],
+                                          episode=conflict[5])
+        return result
+
+    def recorded(self, name, internal, conflict=None, revision=None):
         with self._db() as conn:
             # A scanner may latch a conflict after the owner-journal commit.
             # Only acknowledge the conflict snapshot already presented there.
-            conn.execute("UPDATE Owners SET recorded=1 WHERE internal_id=? AND profile=? AND conflict IS ?",
-                         (internal, name, conflict))
+            conn.execute("""UPDATE Owners SET recorded=1 WHERE internal_id=? AND profile=? AND conflict IS ?
+                AND (? IS NULL OR revision=?)""", (internal, name, conflict, revision, revision))
 
     def transfer(self, internal_ids, previous, destination):
         """Offline cutover only; caller publishes a private ledger copy with config."""
@@ -174,7 +232,8 @@ class BackendOwnership:
                 if row and row[0] not in (previous, destination):
                     raise OwnershipError("O pacote contradiz a propriedade retida do pedido.")
                 conn.execute("INSERT OR IGNORE INTO Owners(internal_id,profile,recorded) VALUES(?,?,1)", (internal, destination))
-                conn.execute("UPDATE Owners SET profile=?,payload=NULL,recorded=1 WHERE internal_id=?", (destination, internal))
+                conn.execute("""UPDATE Owners SET profile=?,payload=NULL,episode=NULL,recorded=1,
+                    revision=revision+1 WHERE internal_id=?""", (destination, internal))
 
 
 class ProfileOwnership:

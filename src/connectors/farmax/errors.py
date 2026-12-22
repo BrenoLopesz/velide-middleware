@@ -14,5 +14,9 @@ class FarmaxCheckoutPending(FarmaxWaitingError):
     kind = "CHECKOUT_PENDING"
 
 
+class FarmaxReturnRecorded(FarmaxWaitingError):
+    kind = "RETURN_RECORDED"
+
+
 class FarmaxMappingMissing(FarmaxEvidenceError):
     kind = "MAPPING_MISSING"

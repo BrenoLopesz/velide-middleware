@@ -214,6 +214,10 @@ class RecoveryStore:
             ).fetchone()
             if row:
                 frozen, response = json.loads(row[0]), json.loads(row[1]) if row[1] else None
+                if journal_claim and getattr(self, "farmax_dispatch", None):
+                    # The only valid handoff creates both receipts atomically.
+                    # An older intent may have reached the server before upgrade.
+                    raise RecoveryBlocked("An existing Farmax import requires reconciliation")
                 if response:
                     if journal_claim:
                         raise RecoveryBlocked("Journal claim conflicts with an existing import receipt")
@@ -238,7 +242,9 @@ class RecoveryStore:
                 db.execute("INSERT INTO IntegrationImportJob VALUES(?,NULL,'UNSENT',NULL)",
                            (internal_id,))
             if journal_claim:
-                db.execute("UPDATE SyncOrders SET request=? WHERE scope=? AND internal_id=?",
+                db.execute("""UPDATE SyncOrders SET request=?,
+                    dispatch_state=CASE WHEN dispatch_state='RESERVED' THEN 'STAGED' ELSE dispatch_state END
+                    WHERE scope=? AND internal_id=?""",
                            (canonical(frozen), scope, internal_identity(internal_id)))
             return frozen, None
 
@@ -246,7 +252,8 @@ class RecoveryStore:
     def _finish_journal_import(db, internal_id, external_id=None, error=None):
         # Only advance the intake row that handed this exact command to recovery.
         db.execute("""
-            UPDATE SyncOrders SET submission=?, external_id=?, last_error=?, retry_at=0
+            UPDATE SyncOrders SET submission=?, external_id=?, last_error=?, retry_at=0,
+                dispatch_state=CASE WHEN dispatch_state IS NOT NULL THEN 'CONFIRMED' END,dispatch_reason=NULL
             WHERE scope=(SELECT scope FROM SyncScope WHERE id=1) AND internal_id=?
             AND submission='ACCEPTED' AND external_id IS NULL
             AND request=(SELECT variables FROM IntegrationImportIntent WHERE internal_id=?)
@@ -277,6 +284,12 @@ class RecoveryStore:
                 "WHERE internal_id=? AND status <> 'COMPLETED'",
                 (job_id, internal_id),
             )
+            if getattr(self, "farmax_dispatch", None):
+                db.execute("""UPDATE SyncOrders SET dispatch_state='CONFIRMED', job_id=?
+                    WHERE scope=(SELECT scope FROM SyncScope WHERE id=1) AND internal_id=?
+                    AND submission='ACCEPTED' AND dispatch_state='TRANSMITTING'
+                    AND request=(SELECT variables FROM IntegrationImportIntent WHERE internal_id=?)""",
+                    (job_id, internal_identity(internal_id), internal_id))
 
     def update_import_job(self, internal_id, status, error=None):
         if status not in ("PENDING", "PROCESSING", "FAILED"):

@@ -33,8 +33,9 @@ class ImportFailed(RecoveryBlocked):
 
 
 class ImportDelivery:
-    def __init__(self, client, store):
+    def __init__(self, client, store, ready=None):
         self.client, self.store = client, store
+        self.ready = ready
 
     async def query(self, document, variables, field):
         if self.client._client is None:
@@ -93,6 +94,9 @@ class ImportDelivery:
         if not job_id:
             if any(internal_identity(internal) == internal_id for _, internal in self.store.mappings()):
                 raise RecoveryBlocked("Existing mapping forbids another import")
+            guard = getattr(self.store, "farmax_dispatch", None)
+            if guard and (not self.ready or not guard.staged_preflight(internal_id, frozen, self.ready)):
+                raise ImportPending("Farmax import awaiting verification")
             accepted = await self.query(IMPORT_MUTATION, {"input": frozen["input"]},
                                         "importDelivery")
             if accepted.get("idempotencyKey") != frozen["input"]["idempotencyKey"]:

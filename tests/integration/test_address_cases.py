@@ -174,6 +174,13 @@ def test_v8_hidden_rejection_is_backfilled_once_without_replay(rejected):
     journal, _, _ = rejected
     with sqlite3.connect(journal.path) as db:
         db.executescript("""
+            DROP TABLE SyncFarmaxDecisions;
+            ALTER TABLE SyncOrders DROP COLUMN farmax_episode;
+            ALTER TABLE SyncOrders DROP COLUMN presale_observed;
+            ALTER TABLE SyncOrders DROP COLUMN dispatch_state;
+            ALTER TABLE SyncOrders DROP COLUMN dispatch_reason;
+            ALTER TABLE SyncOrders DROP COLUMN dispatch_started_at;
+            ALTER TABLE SyncEffects DROP COLUMN suspended;
             DROP TRIGGER address_case_linked;
             DROP TABLE SyncAddressEvents;
             DROP TABLE SyncAddressCases;

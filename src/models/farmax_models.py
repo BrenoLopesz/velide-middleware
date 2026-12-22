@@ -42,10 +42,12 @@ class FarmaxSale(BaseModel):
     # Only the full repository snapshot can establish this. Never infer it
     # from delivery_exists, including when reading pre-upgrade snapshots.
     pending_delivery: Optional[bool] = None
+    delivery_status: Optional[str] = None
 
 
 class FarmaxDelivery(BaseModel):
     source_context: Optional[dict] = None
+    episode: Optional[str] = Field(None, exclude=True)
     # We use aliases to map the database's uppercase names
     # to clean, Pythonic lowercase names.
     sale_id: float = Field(..., alias="cd_venda")

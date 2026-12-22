@@ -11,6 +11,7 @@ import os
 import sqlite3
 import tempfile
 import uuid
+from contextlib import closing
 from pathlib import Path
 from datetime import datetime
 from utils.source_identity import cds_file_identity
@@ -181,7 +182,9 @@ def migrate(path, manifest, apply=False):
         fd, backup_path = tempfile.mkstemp(prefix=Path(path).name + ".native-" + identity[:12] + "-",
                                          suffix=".db", dir=str(Path(path).resolve().parent))
         os.close(fd)
-        with sqlite3.connect(backup_path) as backup:
+        # The rollout may immediately remove this private staging backup.
+        # A transaction context alone leaves Windows holding the file open.
+        with closing(sqlite3.connect(backup_path)) as backup:
             conn.backup(backup)
         conn.execute("BEGIN IMMEDIATE")
         validate_manifest(conn, manifest)

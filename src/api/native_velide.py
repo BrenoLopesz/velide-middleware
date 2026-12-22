@@ -4,6 +4,7 @@ from typing import List, Optional
 from uuid import UUID
 
 import httpx
+from utils.sync_timing import http_options
 import pytz
 from pydantic import AwareDatetime, BaseModel, Field
 
@@ -57,7 +58,8 @@ class NativeVelide:
         await self._client.aclose()
 
     async def _request(self, query, variables, field):
-        response = await self._client.post(self.config.velide_server, json={"query": query, "variables": variables})
+        response = await self._client.post(self.config.velide_server, json={"query": query, "variables": variables},
+                                           **http_options(self))
         if response.status_code != 200:
             raise NativeApiError("Native API HTTP {}".format(response.status_code),
                                  "HTTP_{}".format(response.status_code), response.status_code in (401, 408, 429) or response.status_code >= 500)

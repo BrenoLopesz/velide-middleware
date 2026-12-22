@@ -3,7 +3,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 
 def migrate_sync_schema(conn, path):
@@ -120,7 +120,23 @@ def migrate_sync_schema(conn, path):
         if version < 9:
             from api.address_cases import migrate
             migrate(conn)
-        conn.execute("PRAGMA user_version={}".format(SCHEMA_VERSION))
+        if version < 10:
+            from api.source_payload import retained_presale
+            for field in ("farmax_episode TEXT", "presale_observed INTEGER NOT NULL DEFAULT 0",
+                          "dispatch_state TEXT", "dispatch_reason TEXT", "dispatch_started_at TEXT"):
+                conn.execute("ALTER TABLE SyncOrders ADD COLUMN " + field)
+            receipts = conn.execute("""SELECT rowid,payload,farmax_progress,source_context FROM SyncOrders
+                WHERE scope LIKE '%|Farmax%'""")
+            conn.executemany("UPDATE SyncOrders SET presale_observed=1 WHERE rowid=?",
+                             [(key,) for key, *raw in receipts if retained_presale(*raw)])
+            conn.execute("""CREATE TABLE SyncFarmaxDecisions(
+                sequence INTEGER PRIMARY KEY, scope TEXT NOT NULL, internal_id TEXT NOT NULL,
+                decision TEXT NOT NULL, evidence TEXT NOT NULL,
+                observed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')))""")
+            conn.execute("CREATE INDEX farmax_decisions ON SyncFarmaxDecisions(scope,internal_id,sequence)")
+            conn.execute("ALTER TABLE SyncEffects ADD COLUMN suspended TEXT")
+        if version != SCHEMA_VERSION:
+            conn.execute("PRAGMA user_version={}".format(SCHEMA_VERSION))
         conn.commit()
     except Exception:
         conn.rollback()

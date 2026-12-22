@@ -17,6 +17,17 @@ def _mismatch(result, field):
     return dict(result, mismatch=field, reason=f"Farmax: divergência de {_FIELDS[field]}. {action}")
 
 
+def ambiguous_positions(evidence, expected):
+    """Never pair a disappeared non-cancelled key with another position by product."""
+    if not evidence["accepted"] or not evidence.get("unknown_items") or not expected:
+        return False
+    current = {tuple(key) for key in evidence.get("item_keys", [])}
+    retained = {tuple(key) for key in expected.get("item_keys", [])}
+    products = {key[:-1] for key in current if key[-2:] not in retained}
+    return any(item["status"] == "UNKNOWN" and tuple(item["key"]) not in current
+               and tuple(item["key"][:-1]) in products for item in evidence["ledger"])
+
+
 def _whole_presale(snapshot, status, concluded):
     items = snapshot.get("items") or []
     ledger = snapshot.get("ledger") or []

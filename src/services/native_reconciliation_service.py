@@ -337,6 +337,14 @@ class NativeReconciliationService(QObject):
                  if row["internal_id"] == state["externalOrderId"]), None)
             if row is None:
                 continue  # An unknown identity's read may have been invalidated.
+            if (row.get("source_review") and state.get("found") and not row.get("external_id")
+                    and not row.get("job_id") and row.get("payload") and self.target == TargetSystem.FARMAX):
+                # Do not publish an unverified link to the in-memory tracking cache.
+                order = Order.model_validate(json.loads(row["payload"]))
+                order.ui_status_hint = sync_row_status(row)
+                order.sync_details = json.loads(row["source_review"]).get("message")
+                self.order_restored.emit(order, None)
+                continue
             if row and row["remote_state"]:
                 accepted = json.loads(row["remote_state"])
                 if accepted != state:
@@ -363,6 +371,11 @@ class NativeReconciliationService(QObject):
                 from models.delivery_table_model import projection_details
                 order.sync_details = projection_details(row)
                 self.order_restored.emit(order, row["external_id"])
+            if (not state.get("found") and row.get("dispatch_state")
+                    and not row.get("job_id") and not row.get("external_id")):
+                # A negative read cannot replace the local wait/reconciliation
+                # reason with "missing from the board".
+                continue
             self.order_state.emit(state)
 
     def feed_freshness(self, current):

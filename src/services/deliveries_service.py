@@ -402,6 +402,9 @@ class DeliveriesService(QObject):
             else:
                 message = f"Pedido {internal_id}: {message}"
             self.logger.warning("Dispatch %s: %s", internal_id, error, extra={"user_message": message})
+            if self._journal.journal.diagnostics:
+                from utils.sync_timing import timing
+                timing("dispatch.presentation", sale=internal_id, attempt=row["attempts"])
             self.delivery_failed.emit(internal_id, error)
             self.delivery_update.emit(internal_id, status)
 

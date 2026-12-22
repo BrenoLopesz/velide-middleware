@@ -48,6 +48,7 @@ class FarmaxMapper:
             createdAt=delivery.created_at,
             internal_id=str(delivery.sale_id),
             source_context=delivery.source_context,
+            farmax_episode=delivery.episode,
         )
 
     @staticmethod

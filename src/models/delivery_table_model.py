@@ -153,6 +153,10 @@ def checkout_minutes(row):
 def projection_details(row):
     if row.get("cancellation") in ("REQUESTED", "CONFLICT"):
         return STATUS_DETAILS.get(sync_row_status(row))
+    if row.get("dispatch_reason") and not (row.get("external_id") or row.get("job_id")):
+        return row["dispatch_reason"]
+    if row.get("projection_blocker") == "RETURN_RECORDED":
+        return row.get("projection_reason")
     if row.get("submission") == "RETRY" and row.get("cancellation") == "NONE":
         return "Há uma nova tentativa automática agendada. Aguarde."
     facts = json.loads(row.get("effect_authority") or "{}").get("facts", {})
@@ -200,6 +204,8 @@ def sync_row_status(row) -> DeliveryRowStatus:
         return DeliveryRowStatus.CANCEL_REVIEW
     if row.get("source_review"):
         return DeliveryRowStatus.REVIEW
+    if row.get("projection_blocker") == "RETURN_RECORDED" and row.get("cancellation") == "NONE":
+        return DeliveryRowStatus.RETURN_PRESERVED
     if row.get("cancellation") == "REQUESTED":
         state = json.loads(row.get("remote_state") or "{}")
         if (state.get("code") == "CANCELLATION_DEFERRED" or
@@ -207,6 +213,16 @@ def sync_row_status(row) -> DeliveryRowStatus:
             return DeliveryRowStatus.ROUTE_WAIT
         return DeliveryRowStatus.DELETING
     if row.get("cancellation") in (None, "NONE"):
+        if not (row.get("external_id") or row.get("job_id")):
+            dispatch = row.get("dispatch_state")
+            if dispatch == "RECONCILE":
+                return DeliveryRowStatus.UNCONFIRMED
+            if dispatch in ("HISTORY", "OBSERVED"):
+                return DeliveryRowStatus.WITHDRAWN
+            if dispatch == "WAIT_CHECKOUT":
+                return DeliveryRowStatus.CHECKOUT
+            if dispatch in ("WAIT_CLOCK", "WAIT_READ"):
+                return DeliveryRowStatus.RETRY
         submission = row.get("submission")
         remote = json.loads(row.get("remote_state") or "{}")
         error = row.get("last_error") or ""

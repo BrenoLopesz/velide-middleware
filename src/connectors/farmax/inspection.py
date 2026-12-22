@@ -81,6 +81,16 @@ def _journal(profile, key, identity, current, owner):
             attempts AS tentativas, external_id IS NOT NULL AS vinculado, job_id IS NOT NULL AS processamento,
             source_review IS NOT NULL AS revisao FROM SyncOrders WHERE scope=? AND internal_id=?""",
                            (scope, key)).fetchone()
+        order = dict(order) if order else None
+        decisions = []
+        if "dispatch_state" in {col[1] for col in db.execute("PRAGMA table_info(SyncOrders)")}:
+            if order:
+                order.update(db.execute("""SELECT dispatch_state AS despacho, dispatch_started_at AS inicio_envio_utc,
+                    presale_observed AS pre_venda_observada FROM SyncOrders WHERE scope=? AND internal_id=?""",
+                    (scope, key)).fetchone())
+            decisions = [dict(row) for row in db.execute("""SELECT decision AS decisao, observed_at AS observada_utc
+                FROM SyncFarmaxDecisions WHERE scope=? AND internal_id=? ORDER BY sequence DESC LIMIT 3""",
+                (scope, key))]
         mapped = db.execute("SELECT 1 FROM DeliveryMapping WHERE internal_delivery_id=?", (key,)).fetchone()
         observations = []
         for row in db.execute("""SELECT evidence FROM SyncFarmaxEvents WHERE scope=? AND internal_id=?
@@ -93,8 +103,8 @@ def _journal(profile, key, identity, current, owner):
         source = dict(receipt) if receipt else None
         if source:
             del source["payload"]
-        return {"origem": source, "pedido": dict(order) if order else None, "janela_entrada": window,
-                "mapeado": bool(mapped), "ultimas_leituras": observations}
+        return {"origem": source, "pedido": order, "janela_entrada": window,
+                "mapeado": bool(mapped), "ultimas_leituras": observations, "ultimas_decisoes": decisions}
 
 
 def _farmax(source, sale):

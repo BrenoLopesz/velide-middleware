@@ -7,13 +7,15 @@ import uuid
 from datetime import datetime
 from hashlib import sha256
 from threading import RLock, Lock
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 from api.sqlite_manager import SQLiteManager, DeliveryStatus
 from connectors.farmax.identity import normalize_farmax_id
 from connectors.farmax.intake_window import local_cutoff
-from api.source_payload import canonical_payload, comparable_payload
+from api.source_payload import canonical_payload, comparable_payload, presale_seen, receipt_changes
 from api import address_cases
+from api.farmax_dispatch import decision, never_sent, park, recovery_matches, HISTORY, RECONCILE
+from utils.sync_timing import timing
 from connectors.farmax.errors import FarmaxEvidenceError, FarmaxMappingMissing
 
 
@@ -59,6 +61,9 @@ class SyncJournal:
         self.farmax_since = None
         self.checkout_warning_minutes = 30
         self._farmax_holds = set()
+        self.farmax_dispatch = None
+        self.diagnostics = False
+        self.profile = "native" if len(scope.split("|")) == 4 else "legacy"
 
     def prepare_farmax_intake(self):
         """Before starting any worker, fence discovery and pre-fix legacy receipts.
@@ -142,18 +147,25 @@ class SyncJournal:
         if self.ownership is None:
             return
         for receipt in self.ownership.registry.receipts(self.ownership.name):
-            self.accept(receipt["internal_id"], receipt["payload"], receipt["source_file"])
-            if receipt["conflict"]:
-                self.source_review(receipt["internal_id"], {"kind": "SOURCE_CONFLICT", "message": receipt["conflict"]})
-            self.ownership.registry.recorded(self.ownership.name, receipt["internal_id"], receipt["conflict"])
+            # Replay the committed ledger snapshot, not a new scanner observation.
+            # A business hold commits and drains; a failed transaction still stops us.
+            self.accept(receipt["internal_id"], receipt["payload"], receipt["source_file"],
+                        receipt["episode"], replay=receipt)
 
     @contextmanager
     def _db(self):
         # Serialize local invalidation with the final ERP check/write/commit.
         # Reentrant for repository branch checks on the same worker thread.
+        start = time.monotonic()
         with self._effect_lock:
+            if self.diagnostics:
+                acquired = timing("journal.lock", start, profile=self.profile)
             with self._transaction_db() as db:
+                if self.diagnostics:
+                    ready = timing("sqlite.begin", acquired, profile=self.profile)
                 yield db
+            if self.diagnostics:
+                timing("sqlite.commit", ready, profile=self.profile)
 
     @contextmanager
     def _transaction_db(self):
@@ -178,7 +190,8 @@ class SyncJournal:
                 previous_zone = conn.execute("SELECT source_timezone FROM SyncScope WHERE id=1").fetchone()[0]
                 if previous_zone is not None and previous_zone != self.source_timezone:
                     raise ValueError("Bound source timezone changed; qualify original receipts offline")
-                conn.execute("UPDATE SyncScope SET source_timezone=? WHERE id=1", (self.source_timezone,))
+                if previous_zone is None:
+                    conn.execute("UPDATE SyncScope SET source_timezone=? WHERE id=1", (self.source_timezone,))
             if self.source_identity:
                 previous = conn.execute("SELECT source_identity FROM SyncScope WHERE id=1").fetchone()[0]
                 if previous != self.source_identity:
@@ -238,25 +251,32 @@ class SyncJournal:
                     row["historical_hold"] = True
             return rows
 
-    def accept(self, internal_id, payload, source_file=None):
+    def accept(self, internal_id, payload, source_file=None, episode=None, *, replay=None):
         conflict = False
+        farmax = self.scope.split("|")[1:2] == ["Farmax"]
+        if not farmax:
+            episode = None
         normalized = canonical_payload(payload, self.source_timezone, len(self.scope.split("|")) == 2)
+        receipt = replay
         if self.ownership:
-            owner = self.ownership.registry.intake(internal_id, normalized, source_file)
-            if owner != self.ownership.name:
+            receipt = receipt or self.ownership.registry.capture(
+                internal_id, normalized, source_file, self.ownership.name, episode)
+            if receipt["profile"] != self.ownership.name:
                 # The receipt is durable in the common ledger and will be
                 # drained by its owner's dispatcher, even if it is logged out.
                 return {"internal_id": internal_id, "submission": "TERMINAL",
                         "cancellation": "NONE", "external_id": None, "source_review": None,
                         "skipped_backend": True}
+            if farmax:
+                payload, episode = receipt["payload"], receipt["episode"]
         with self._db() as db:
             conn = db._get_conn()
             zone = conn.execute("SELECT source_timezone FROM SyncScope WHERE id=1").fetchone()[0]
             raw_receipt = payload.get("createdAt")
             allow_naive = len(self.scope.split("|")) == 2
             normalized = canonical_payload(payload, zone, allow_naive)
-            conn.execute("""INSERT OR IGNORE INTO SyncOrders(scope,internal_id,payload,source_receipt_raw)
-                VALUES(?,?,?,?)""", (self.scope, internal_id, encode(normalized), raw_receipt))
+            conn.execute("""INSERT OR IGNORE INTO SyncOrders(scope,internal_id,payload,source_receipt_raw,farmax_episode)
+                VALUES(?,?,?,?,?)""", (self.scope, internal_id, encode(normalized), raw_receipt, episode))
             # Restoration may supply the missing source snapshot, but never change
             # an already accepted payload or reset a tombstone.
             conn.execute("""UPDATE SyncOrders SET payload=? WHERE scope=? AND internal_id=?
@@ -265,15 +285,27 @@ class SyncJournal:
             original = json.loads(row["payload"])
             before = comparable_payload(original, zone, allow_naive)
             after = comparable_payload(normalized, zone, allow_naive)
-            if before != after:
+            changes = receipt_changes(before, after, internal_id, row["farmax_episode"], episode)
+            if changes:
                 conflict = True
                 self._latch_source_review(conn, internal_id, {"kind": "SOURCE_CONFLICT",
                     **({"filename": source_file} if source_file else {}),
+                    "changes": changes, "reader": self.ownership.name if self.ownership else "local",
                     "message": "Source payload conflicts with an already accepted order", "observed_payload": normalized})
-            else:
+            elif not farmax:
                 conn.execute("UPDATE SyncOrders SET payload=?,source_receipt_raw=COALESCE(source_receipt_raw,?) WHERE scope=? AND internal_id=?",
                     (encode(canonical_payload(original, zone, allow_naive)), raw_receipt, self.scope, internal_id))
-                row = self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=? AND internal_id=?", (internal_id,))[0]
+            if receipt and receipt["conflict"]:
+                self._latch_source_review(conn, internal_id, dict(
+                    receipt.get("evidence", {}), kind="SOURCE_CONFLICT", message=receipt["conflict"]))
+                conflict = True
+            if farmax:
+                if presale_seen(original) or presale_seen(normalized) or (receipt and receipt["presale_observed"]):
+                    conn.execute("UPDATE SyncOrders SET presale_observed=1 WHERE scope=? AND internal_id=? AND presale_observed=0",
+                                 (self.scope, internal_id))
+                conn.execute("UPDATE SyncSource SET resolved=1,last_error=NULL WHERE scope=? AND source_id=? AND resolved=0",
+                             (self.scope, "farmax:" + internal_id))
+            row = self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=? AND internal_id=?", (internal_id,))[0]
             if self.scope.split("|")[-1] == "CDS" or "|CDS|" in self.scope:
                 from upgrade_cds import cds_upgrade_hold
                 hold = cds_upgrade_hold(conn, self.scope, internal_id, source_file)
@@ -283,10 +315,10 @@ class SyncJournal:
                     row = self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=? AND internal_id=?", (internal_id,))[0]
         # The hold must commit before the caller receives the conflict. Raising
         # inside the transaction would roll back the very protection required.
-        if conflict:
-            raise ValueError("Source payload conflicts with an already accepted order; durable review hold recorded")
         if self.ownership:
-            self.ownership.registry.recorded(self.ownership.name, internal_id)
+            self.ownership.registry.recorded(self.ownership.name, internal_id, receipt["conflict"], receipt["revision"])
+        if conflict and replay is None:
+            raise ValueError("Source payload conflicts with an already accepted order; durable review hold recorded")
         return row
 
     def active_orders(self):
@@ -294,7 +326,8 @@ class SyncJournal:
             # Linked terminal deliveries remain observable: native undo/redo can
             # change them after an ERP match was acknowledged.
             return self._owned_rows(self._rows(db._get_conn(), """SELECT internal_id FROM SyncOrders WHERE scope=?
-                AND (external_id IS NOT NULL OR (submission<>'TERMINAL' AND cancellation<>'ACKNOWLEDGED')) ORDER BY internal_id"""))
+                AND (external_id IS NOT NULL OR (submission<>'TERMINAL' AND cancellation<>'ACKNOWLEDGED'
+                AND dispatch_state IS NOT 'OBSERVED')) ORDER BY internal_id"""))
 
     def get_order(self, internal):
         with self._db() as db:
@@ -434,14 +467,28 @@ class SyncJournal:
                      (request IS NOT NULL AND payload IS NOT NULL AND submission IN ('SUBMITTING','RETRY','NEEDS_REVIEW'))))
                      OR (cancellation='NONE' AND submission IN ('QUEUED','SUBMITTING','RETRY')
                          AND payload IS NOT NULL AND source_review IS NULL))
-                ORDER BY rowid""", (time.time(), native))
+                ORDER BY (? AND cancellation='REQUESTED') DESC,rowid""", (time.time(), native, bool(self.farmax_dispatch)))
             rows = self._owned_rows(rows, executable=True)
             # The dispatcher can lose recovery readiness while queued behind
             # another journal writer. Recheck under the lock before claiming.
             if not rows or (ready is not None and not ready()):
                 return None
-            row = rows[0]
-            row["operation"] = "DELETE" if row["cancellation"] == "REQUESTED" and (row["external_id"] or native) else "ADD"
+            for row in rows:
+                if self.farmax_dispatch and row["source_review"]:
+                    continue  # Do not cancel a different sale after an identity conflict.
+                if (self.farmax_dispatch and native and row["cancellation"] == "REQUESTED"
+                        and not (row["job_id"] or row["external_id"])):
+                    # The native change/audit readers must establish which order
+                    # accepted the lost ADD before a cancellation by number.
+                    continue
+                row["operation"] = "DELETE" if row["cancellation"] == "REQUESTED" and (row["external_id"] or native) else "ADD"
+                if self.farmax_dispatch and row["operation"] == "ADD":
+                    if self.farmax_dispatch.reserve(conn, row):
+                        return address_cases.for_dispatch(conn, row)
+                    continue
+                break
+            else:
+                return None
             if native and row["operation"] == "DELETE" and not row["cancellation_request_id"]:
                 row["cancellation_request_id"] = "legacy"
                 row["cancellation_evidence"] = row["cancellation_evidence"] or "RECOVERED_UNKNOWN"
@@ -465,7 +512,7 @@ class SyncJournal:
                 return False
             row = rows[0]
             if operation == "DELETE":
-                return row["cancellation"] == "REQUESTED"
+                return row["cancellation"] == "REQUESTED" and not (self.farmax_dispatch and row["source_review"])
             if db._get_conn().execute("""SELECT 1 FROM SyncAddressCases c JOIN DeliveryMapping m
                     ON m.internal_delivery_id=c.internal_id WHERE c.scope=? AND c.internal_id=?""",
                     (self.scope, internal)).fetchone():
@@ -483,20 +530,28 @@ class SyncJournal:
             if row["external_id"] and row["external_id"] != external_id:
                 raise ValueError("Conflicting remote delivery mapping")
             conn.execute("""UPDATE SyncOrders SET external_id=?, submission='IMPORTED',
-                retry_at=0,last_error=NULL WHERE scope=? AND internal_id=?""",
+                dispatch_state=CASE WHEN dispatch_state IS NOT NULL THEN 'CONFIRMED' END,
+                dispatch_reason=NULL,retry_at=0,last_error=NULL WHERE scope=? AND internal_id=?""",
                          (external_id, self.scope, internal_id))
             existing = db.get_delivery_by_internal_id(internal_id)
             if existing and existing[0] != external_id:
                 raise ValueError("Conflicting remote delivery mapping")
             if not existing and not db.add_delivery_mapping(external_id, internal_id, DeliveryStatus.ADDED):
                 raise RuntimeError("Could not persist delivery mapping")
+            if row["dispatch_state"] and row["dispatch_state"] != "CONFIRMED":
+                decision(conn, self.scope, internal_id, "CONFIRMED", outcome="LINK", attempt=row["attempts"])
         return external_id
 
     def accepted_job(self, internal_id, job_id, attempt=None):
         with self._db() as db:
-            result = db._get_conn().execute("""UPDATE SyncOrders SET job_id=?,submission='ACCEPTED',last_error=NULL,retry_at=0
+            result = db._get_conn().execute("""UPDATE SyncOrders SET job_id=?,submission='ACCEPTED',last_error=NULL,retry_at=0,
+                dispatch_state=CASE WHEN dispatch_state IS NOT NULL THEN 'CONFIRMED' END,dispatch_reason=NULL
                 WHERE scope=? AND internal_id=? AND external_id IS NULL AND submission<>'TERMINAL'
-                AND cancellation<>'ACKNOWLEDGED' AND (? IS NULL OR attempts=?)""", (job_id, self.scope, internal_id, attempt, attempt))
+                AND cancellation<>'ACKNOWLEDGED' AND (? IS NULL OR attempts=?)
+                AND (dispatch_state IS NULL OR dispatch_state='TRANSMITTING')""",
+                (job_id, self.scope, internal_id, attempt, attempt))
+            if result.rowcount == 1 and self.farmax_dispatch:
+                decision(db._get_conn(), self.scope, internal_id, "CONFIRMED", outcome="JOB", attempt=attempt)
             return result.rowcount == 1
 
     @staticmethod
@@ -529,6 +584,12 @@ class SyncJournal:
             if result.rowcount != 1:
                 return None
             row = self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=? AND internal_id=?", (internal_id,))[0]
+            if operation == "ADD" and row["dispatch_state"] == "TRANSMITTING":
+                state = "REFUSED" if address_cases.rejection(row) else "RECONCILE"
+                conn.execute("UPDATE SyncOrders SET dispatch_state=? WHERE scope=? AND internal_id=?",
+                             (state, self.scope, internal_id))
+                row["dispatch_state"] = state
+                decision(conn, self.scope, internal_id, state, code=code, attempt=attempt)
             address_cases.observe(conn, row)
             return row
 
@@ -606,6 +667,17 @@ class SyncJournal:
                                  (encode(state), revision, self.scope, internal))
                     continue
                 source, request = state.get("source"), state.get("request")
+                if farmax and known and self.farmax_dispatch:
+                    local = self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=? AND internal_id=?", (internal,))[0]
+                    if not recovery_matches(local, state):
+                        self._latch_source_review(conn, internal, {
+                            "kind": "REMOTE_IDENTITY", "revision": revision,
+                            "message": "Não foi possível confirmar a identidade da venda no histórico do Velide."})
+                        # This revision was inspected and durably held. Do not block
+                        # recovery of unrelated orders behind the same feed entry.
+                        conn.execute("DELETE FROM SyncDirtyOrders WHERE scope=? AND internal_id=?",
+                                     (self.scope, internal))
+                        continue
                 payload = None
                 if source and request:
                     payload = encode(canonical_payload({"internal_id": internal, "customerName": source["customerName"],
@@ -693,7 +765,11 @@ class SyncJournal:
                     error = json.loads(row["source_review"]).get("message") or "Source review is required"
                 if farmax and self._completion_observed(conn, internal):
                     submission = "TERMINAL"
+                if row["dispatch_state"] and (row["dispatch_state"] != "CONFIRMED" or (external and not row["external_id"])):
+                    decision(conn, self.scope, internal, "CONFIRMED", outcome="LINK" if external else "REMOTE_STATE",
+                             attempt=row["attempts"])
                 conn.execute("""UPDATE SyncOrders SET submission=?,cancellation=?,external_id=COALESCE(?,external_id),
+                    dispatch_state=CASE WHEN dispatch_state IS NOT NULL THEN 'CONFIRMED' END,dispatch_reason=NULL,
                     job_id=COALESCE(?,job_id),payload=COALESCE(payload,?),remote_state=?,remote_revision=COALESCE(?,remote_revision),last_error=? WHERE scope=? AND internal_id=?""",
                     (submission, cancellation, external, state.get("jobId"), payload, encode(state), revision, error, self.scope, internal))
                 if (remote_terminal or cancellation == "ACKNOWLEDGED") and submission == "TERMINAL":
@@ -760,10 +836,27 @@ class SyncJournal:
         history = [json.loads(event[0]) for event in events]
         return bool(history and history[0] == previous and retained_presale_void(evidence, history))
 
-    def record_farmax_progress(self, internal, progress):
-        from api.farmax_progress import correlate_progress
-        internal = normalize_farmax_id(internal)
+    def record_farmax_batch(self, observations):
+        """One bounded commit, preserving every transition and per-sale outcome."""
+        results = []
         with self._db() as db:
+            conn = db._get_conn()
+            for internal, progress in observations:
+                conn.execute("SAVEPOINT observation")
+                try:
+                    result = self.record_farmax_progress(internal, progress, batch_db=db)
+                except (ValueError, KeyError, TypeError) as error:
+                    conn.execute("ROLLBACK TO observation")
+                    results.append((None, str(error)))
+                else:
+                    results.append((result, None))
+                conn.execute("RELEASE observation")
+        return results
+
+    def record_farmax_progress(self, internal, progress, *, batch_db=None):
+        from api.farmax_progress import ambiguous_positions, correlate_progress
+        internal = normalize_farmax_id(internal)
+        with (nullcontext(batch_db) if batch_db is not None else self._db()) as db:
             conn = db._get_conn()
             rows = self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=? AND internal_id=?", (internal,))
             if not rows:
@@ -776,7 +869,7 @@ class SyncJournal:
             # Status can change before CONCLUIDO during checkout. Keep evidence
             # across snapshots and execution changes, separate from sale identity.
             if evidence["accepted"] and (
-                    (expected or {}).get("presale_observed") or previous.get("presale_observed")
+                    row["presale_observed"] or (expected or {}).get("presale_observed") or previous.get("presale_observed")
                     or row["projection_blocker"] == "CHECKOUT_PENDING"
                     or any(item["status"] in ("P", "E") for snapshot in (previous, evidence)
                            for item in snapshot.get("ledger", []))):
@@ -799,24 +892,47 @@ class SyncJournal:
                     if row["projection_blocker"] == "CHECKOUT_PENDING" and evidence["decision"] == "ACTIVE":
                         conn.execute("""UPDATE SyncEffects SET retry_at=0 WHERE scope=? AND internal_id=?
                             AND state='PENDING' AND generation=?""", (self.scope, internal, row["effect_generation"]))
-                    conn.execute("UPDATE SyncOrders SET farmax_progress=? WHERE scope=? AND internal_id=?", (serialized, self.scope, internal))
+                    conn.execute("""UPDATE SyncOrders SET farmax_progress=?,presale_observed=MAX(presale_observed,?)
+                        WHERE scope=? AND internal_id=?""",
+                        (serialized, bool(evidence.get("presale_observed")), self.scope, internal))
                     if evidence["source_context"].get("delivery_date") is not None:
                         conn.execute("UPDATE SyncOrders SET source_context=? WHERE scope=? AND internal_id=?", (encode(evidence["source_context"]), self.scope, internal))
             elif not evidence["accepted"]:
                 conn.execute("UPDATE SyncFarmaxEvents SET repeats=repeats+1,last_seen=CURRENT_TIMESTAMP "
                              "WHERE sequence=?", (latest[0],))
-            if evidence["accepted"] and payload:
-                current = evidence["source_context"]
-                # Physical removal has no delivery date. Preserve the original
-                # receipt identity; no writer will run for cancellation intent.
-                if current.get("delivery_date") is not None:
-                    if (payload.get("source_context") or {}).get("presale_observed"):
-                        current = dict(current, presale_observed=True)
-                    payload["source_context"] = current
-                    conn.execute("""UPDATE SyncOrders SET payload=? WHERE scope=? AND internal_id=?
-                        AND NOT EXISTS (SELECT 1 FROM SyncAddressCases c WHERE c.scope=SyncOrders.scope
-                          AND c.internal_id=SyncOrders.internal_id AND c.corrected_request IS NOT NULL)""",
-                        (encode(payload), self.scope, internal))
+            # Current item evidence lives in source_context and farmax_progress.
+            # Never rewrite the intake receipt to make a later item set match it.
+            items = evidence.get("items", [])
+            refresh_dispatch = False
+            if not row["source_review"] and ambiguous_positions(evidence, expected):
+                self._latch_source_review(conn, internal, {"kind": "SOURCE_CONFLICT",
+                    "message": "A posição dos itens da venda mudou no Farmax. Confira a troca antes de continuar.",
+                    "mismatch": "item_keys", "original": (expected or {}).get("item_keys"),
+                    "observed": evidence["source_context"]["item_keys"]})
+                refresh_dispatch = True
+            elif (not row["source_review"] and not evidence["accepted"] and evidence.get("snapshot_complete")
+                    and evidence.get("mismatch") in ("customer_id", "sale_date", "delivery_date", "branch_id", "sale_id")
+                    and items and all(item.get("delivery_exists") is False for item in items)):
+                # A missing courier is not the problem when the target no longer
+                # exists and the remaining items contradict the retained sale.
+                self._latch_source_review(conn, internal, {"kind": "SOURCE_CONFLICT",
+                    "message": evidence["reason"], "mismatch": evidence["mismatch"], "delivery_missing": True})
+                refresh_dispatch = True
+            if (self.farmax_dispatch and never_sent(row) and row["cancellation"] == "NONE"
+                    and row["dispatch_state"] not in ("OBSERVED", "HISTORY", "REVIEW")
+                    and not row["source_review"] and evidence["decision"] != "CANCEL"):
+                statuses = {item.get("delivery_status") for item in items}
+                if (not evidence["accepted"] or evidence["decision"] != "ACTIVE"
+                        or (expected or {}).get("item_keys") != evidence["source_context"].get("item_keys")):
+                    park(conn, row, "REVIEW", "Não foi possível confirmar a venda e os itens originais no Farmax.",
+                         mismatch=evidence.get("mismatch"), observation=evidence["decision"])
+                    refresh_dispatch = True
+                elif statuses in ({"R"}, {"V"}):
+                    park(conn, row, "HISTORY", HISTORY, status=items[0]["delivery_status"])
+                    refresh_dispatch = True
+                elif changed and row["dispatch_state"] == "WAIT_CHECKOUT":
+                    conn.execute("UPDATE SyncOrders SET retry_at=0 WHERE scope=? AND internal_id=?",
+                                 (self.scope, internal))
             request_cancel = False
             conflict_payload = None
             if evidence["accepted"] and evidence["decision"] == "CANCEL":
@@ -827,7 +943,7 @@ class SyncJournal:
                 # One cancellation per observed source lifetime. Metadata or item
                 # churn within a cancelled lifetime cannot override user restoration.
                 if row["cancellation"] == "NONE" and row["cancellation_evidence"] is None:
-                    unsent = (row["submission"] == "QUEUED" and row["attempts"] == 0 and not row["request"] and not row["job_id"] and not row["external_id"])
+                    unsent = never_sent(row)
                     disposition = "ACKNOWLEDGED" if unsent else "REQUESTED"
                     if self._refused_or_unsent_correction(conn, row):
                         disposition = "CONFLICT"
@@ -843,7 +959,7 @@ class SyncJournal:
                             "Pedido %s: envio recusado por endereço inválido. Confira o cancelamento no Velide.", internal)
                 elif row["cancellation"] == "REQUESTED":
                     request_cancel = True
-            elif evidence["accepted"] and evidence["decision"] == "ACTIVE":
+            elif row["cancellation_evidence"] and evidence["accepted"] and evidence["decision"] == "ACTIVE":
                 # A genuinely new cancellation after an observed active source
                 # starts a new evidence lifetime; repeated C snapshots do not.
                 conn.execute("UPDATE SyncOrders SET cancellation_evidence=NULL WHERE scope=? AND internal_id=? AND cancellation='NONE'",
@@ -863,6 +979,7 @@ class SyncJournal:
             elif evidence.get("decision") in ("UNRESOLVED", "REMOVAL_CANDIDATE") or not evidence["accepted"]:
                 logger.warning("Pedido %s: %s", internal, evidence.get("reason"))
         return dict(evidence, changed=changed, request_cancel=request_cancel, conflict_payload=conflict_payload,
+                    refresh_dispatch=refresh_dispatch,
                     external_id=row["external_id"],
                     cancellation_request_id=current_request[0], cancellation_evidence=current_request[1])
 
@@ -870,6 +987,11 @@ class SyncJournal:
         row = conn.execute("SELECT source_review FROM SyncOrders WHERE scope=? AND internal_id=?", (self.scope, internal)).fetchone()
         value = encode(evidence) if evidence else None
         if row and row[0] != value:
+            if evidence and self.scope.split("|")[1:2] == ["Farmax"]:
+                conn.execute("""INSERT INTO SyncFarmaxDecisions(scope,internal_id,decision,evidence)
+                    VALUES(?,?,'SOURCE_REVIEW',?)""", (self.scope, internal, value))
+                if row[0]:
+                    return
             self._invalidate_effects(conn, internal)
             conn.execute("UPDATE SyncOrders SET source_review=?,last_error=? WHERE scope=? AND internal_id=?",
                          (value, evidence.get("message") if evidence else None, self.scope, internal))
@@ -940,7 +1062,7 @@ class SyncJournal:
                 VALUES(?,?,'projection',?,?,?,?) ON CONFLICT(scope,internal_id,effect_key) DO UPDATE SET
                 operation=excluded.operation,payload=excluded.payload,generation=excluded.generation,
                 application_id=excluded.application_id,state='PENDING',retry_at=0,last_error=NULL,
-                observation=NULL,observed_at=NULL,attempts=0""",
+                observation=NULL,observed_at=NULL,attempts=0,suspended=NULL""",
                 (self.scope, internal, operation, encode(effect), generation, effect["application_id"]))
             if (row["projection_outcome"] != "RETURN_PRESERVED" or effect.get("route_action")
                     or (operation != "WAITING" and not mapping)):
@@ -984,7 +1106,7 @@ class SyncJournal:
             for row in self._owned_rows(rows, executable=True):
                 courier = json.loads(row["payload"]).get("courier")
                 if conn.execute("SELECT 1 FROM DeliverymenMapping WHERE velide_id=?", (courier,)).fetchone():
-                    conn.execute("UPDATE SyncEffects SET retry_at=0 WHERE sequence=?", (row["sequence"],))
+                    conn.execute("UPDATE SyncEffects SET retry_at=0,suspended=NULL WHERE sequence=?", (row["sequence"],))
 
     def _cancellation_receipt(self, conn, row, disposition, revision=None):
         request = row.get("cancellation_request_id")
@@ -1025,11 +1147,11 @@ class SyncJournal:
                 add_attempts=CASE WHEN cancellation='NONE' AND external_id IS NULL AND request IS NOT NULL THEN 0 ELSE add_attempts END,
                 cancellation=CASE WHEN cancellation IN ('ACKNOWLEDGED','CONFLICT') THEN cancellation
                 WHEN ? THEN 'CONFLICT'
-                WHEN submission='QUEUED' AND attempts=0 AND request IS NULL AND job_id IS NULL AND external_id IS NULL AND ? IS NULL
+                WHEN ? AND ? IS NULL
                     THEN 'ACKNOWLEDGED' ELSE 'REQUESTED' END
                 WHERE scope=? AND internal_id=?""",
                 (external_id, bool(rows and not external_id and self._refused_or_unsent_correction(conn, rows[0])),
-                 external_id, self.scope, internal_id))
+                 bool(rows and never_sent(rows[0])), external_id, self.scope, internal_id))
             self._invalidate_effects(conn, internal_id)
             return self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=? AND internal_id=?", (internal_id,))[0]
 
@@ -1065,6 +1187,11 @@ class SyncJournal:
         with self._db() as db:
             conn = db._get_conn()
             row = self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=? AND internal_id=?", (internal_id,))[0]
+            if (operation == "ADD" and row["dispatch_state"] == "TRANSMITTING"
+                    and (attempt is None or row["attempts"] == attempt)
+                    and not row["external_id"] and not row["job_id"] and row["cancellation"] != "ACKNOWLEDGED"):
+                park(conn, row, "RECONCILE", RECONCILE, code=code)
+                return True
             phase_attempt = row["delete_attempts" if operation == "DELETE" else "add_attempts"]
             exhausted = max_attempts is not None and phase_attempt >= max(1, max_attempts)
             delay = min(300, initial_delay * backoff_factor ** min(max(0, phase_attempt - 1), 20))
@@ -1107,6 +1234,10 @@ class SyncJournal:
         with self._db() as db:
             conn = db._get_conn()
             checkpoint = conn.execute("SELECT cursor FROM SyncCheckpoints WHERE scope=?", (self.scope,)).fetchone()
+            conn.execute("""UPDATE SyncSource SET resolved=1,last_error=NULL WHERE scope=? AND resolved=0
+                AND source_id LIKE 'farmax:%' AND EXISTS(SELECT 1 FROM SyncOrders o
+                    WHERE o.scope=SyncSource.scope AND o.internal_id=substr(SyncSource.source_id,8)
+                    AND o.payload IS NOT NULL)""", (self.scope,))
             pending = self._rows(conn, """SELECT * FROM SyncSource WHERE scope=? AND resolved=0
                 AND source_id LIKE 'farmax:%' AND retry_at<=? ORDER BY attempts,rowid LIMIT 100""", (time.time(),))
             if self.ownership:
@@ -1126,6 +1257,22 @@ class SyncJournal:
                 conn.execute("UPDATE SyncSource SET attempts=attempts+1,retry_at=?,last_error=COALESCE(last_error,?) WHERE scope=? AND source_id=?",
                              (time.time()+delay, "Os detalhes do pedido ainda não foram confirmados.", self.scope, row["source_id"]))
             return {"cursor": checkpoint[0] if checkpoint else None, "pending": pending}
+
+    def remember_history(self, internal, status, context):
+        """A late first read is local history, even when the other profile scans first."""
+        if self.ownership:
+            self.ownership.registry.remember_history(internal, status)
+        with self._db() as db:
+            conn = db._get_conn()
+            conn.execute("""INSERT INTO SyncSource(scope,source_id,payload,resolved)
+                VALUES(?,?,?,1) ON CONFLICT(scope,source_id) DO UPDATE SET resolved=1,last_error=NULL""",
+                (self.scope, "farmax:" + internal, encode({"sale_id": internal})))
+            rows = self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=? AND internal_id=?", (internal,))
+            if (rows and never_sent(rows[0]) and rows[0]["dispatch_state"] not in ("OBSERVED", "HISTORY", "REVIEW")
+                    and not rows[0]["source_review"] and rows[0]["cancellation"] == "NONE"):
+                park(conn, rows[0], "HISTORY", HISTORY, status=status, context=context)
+            else:
+                decision(conn, self.scope, internal, "HISTORY", status=status, context=context)
 
     def exclude_before_intake(self, source_id, timestamp):
         """Keep the original decision even if the ERP dates later change."""
@@ -1188,7 +1335,7 @@ class SyncJournal:
             value["source_context"] = json.loads(row["payload"] or "{}").get("source_context") or value.get("source_context")
             conn.execute("""INSERT INTO SyncEffects(scope,internal_id,effect_key,operation,payload,generation) VALUES(?,?,?,?,?,?)
                 ON CONFLICT(scope,internal_id,effect_key) DO UPDATE SET payload=excluded.payload,generation=excluded.generation,
-                state='PENDING',retry_at=0,last_error=NULL,attempts=0 WHERE SyncEffects.generation<>excluded.generation""",
+                state='PENDING',retry_at=0,last_error=NULL,attempts=0,suspended=NULL WHERE SyncEffects.generation<>excluded.generation""",
                 (self.scope, internal_id, key, operation, encode(value), generation))
             if authority != previous:
                 self._begin_projection(conn, internal_id, operation, mapping)
@@ -1198,7 +1345,7 @@ class SyncJournal:
         with self._db() as db:
             rows = self._rows(db._get_conn(), """SELECT E.* FROM SyncEffects E
                 JOIN SyncOrders O ON O.scope=E.scope AND O.internal_id=E.internal_id
-                WHERE E.scope=? AND E.state='PENDING' AND E.retry_at<=?
+                WHERE E.scope=? AND E.state='PENDING' AND E.suspended IS NULL AND E.retry_at<=?
                 AND E.generation=O.effect_generation AND O.effect_authority IS NOT NULL
                 AND O.cancellation='NONE' AND O.source_review IS NULL
                 AND NOT EXISTS (SELECT 1 FROM SyncEffects P WHERE P.scope=E.scope AND P.internal_id=E.internal_id
@@ -1212,20 +1359,24 @@ class SyncJournal:
             conn = db._get_conn()
             rows = self._rows(conn, """SELECT E.* FROM SyncEffects E JOIN SyncOrders O ON O.scope=E.scope AND O.internal_id=E.internal_id
                 WHERE E.scope=? AND E.sequence=? AND E.generation=? AND E.generation=O.effect_generation
-                AND E.state='PENDING' AND O.cancellation='NONE' AND O.source_review IS NULL AND O.effect_authority IS NOT NULL""", (sequence, generation))
+                AND E.state='PENDING' AND E.suspended IS NULL AND O.cancellation='NONE' AND O.source_review IS NULL AND O.effect_authority IS NOT NULL""", (sequence, generation))
             if not rows:
                 return None
             effect = rows[0]
             if not self._executable(effect["internal_id"]):
                 return None
             payload = json.loads(effect["payload"])
-            order = self._rows(conn, "SELECT payload,source_context,farmax_progress,projection_blocker FROM SyncOrders WHERE scope=? AND internal_id=?", (effect["internal_id"],))[0]
+            order = self._rows(conn, """SELECT payload,source_context,farmax_progress,projection_blocker,
+                presale_observed,farmax_episode FROM SyncOrders WHERE scope=? AND internal_id=?""",
+                (effect["internal_id"],))[0]
+            if order["farmax_episode"]:
+                payload["farmax_episode"] = order["farmax_episode"]
             progress = json.loads(order["farmax_progress"] or "{}")
             source = (json.loads(order["source_context"]) if order["source_context"] else
                       progress.get("source_context") or
                       json.loads(order["payload"] or "{}").get("source_context"))
             if source:
-                if progress.get("presale_observed") or order["projection_blocker"] == "CHECKOUT_PENDING":
+                if order["presale_observed"] or progress.get("presale_observed") or order["projection_blocker"] == "CHECKOUT_PENDING":
                     source["presale_observed"] = True
                 payload["source_context"] = source
             payload["legacy_adopted"] = self._legacy_adopted(conn)
@@ -1252,7 +1403,7 @@ class SyncJournal:
             current = db._get_conn().execute("""SELECT E.operation,E.payload FROM SyncEffects E JOIN SyncOrders O
                 ON O.scope=E.scope AND O.internal_id=E.internal_id
                 WHERE E.scope=? AND E.sequence=? AND E.generation=? AND O.effect_generation=?
-                AND E.state='PENDING' AND O.cancellation='NONE' AND O.source_review IS NULL""",
+                AND E.state='PENDING' AND E.suspended IS NULL AND O.cancellation='NONE' AND O.source_review IS NULL""",
                 (self.scope, sequence, generation, generation)).fetchone()
             if not current or current[0] == "WAITING":
                 return bool(current)
@@ -1346,9 +1497,16 @@ class SyncJournal:
                 until_warning = since + self.checkout_warning_minutes * 60 - now
                 if until_warning > 0:
                     delay = min(delay, until_warning)
-            conn.execute("""UPDATE SyncEffects SET state=?,last_error=?, attempts=attempts+1,retry_at=?
+            suspended = blocker if blocker in ("RETURN_RECORDED", "MAPPING_MISSING") else None
+            if suspended == "MAPPING_MISSING" and not json.loads(row[6]).get("courier_local_id"):
+                # Mapping might have committed between the failed read and this callback.
+                courier = json.loads(row[6]).get("courier")
+                if conn.execute("SELECT 1 FROM DeliverymenMapping WHERE velide_id=?", (courier,)).fetchone():
+                    suspended, delay = None, 0
+            conn.execute("""UPDATE SyncEffects SET state=?,last_error=?, attempts=attempts+1,retry_at=?,suspended=?
                 WHERE scope=? AND sequence=?""",
-                         ("PENDING" if error else "ACKNOWLEDGED", error, now+delay if error else 0, self.scope, sequence))
+                         ("PENDING" if error else "ACKNOWLEDGED", error, now+delay if error else 0,
+                          suspended, self.scope, sequence))
             if error is None:
                 conn.execute("UPDATE SyncEffects SET observation=?,observed_at=CURRENT_TIMESTAMP,verified_at=? WHERE scope=? AND sequence=?",
                              (observation, time.time(), self.scope, sequence))
@@ -1390,6 +1548,8 @@ class SyncJournal:
                 raise ValueError("Use Pendências para conferir o endereço antes de reenviar.")
             if row["source_review"]:
                 raise ValueError("Resolve the source review explicitly before retrying synchronization")
+            if row["dispatch_state"] and not (row["external_id"] or row["job_id"]):
+                raise ValueError("Confira a situação da venda e o histórico na conexão de origem antes de continuar.")
             if row["cancellation"] == "CONFLICT":
                 if self._refused_or_unsent_correction(conn, row):
                     raise ValueError("O envio foi recusado por endereço inválido. Confira o cancelamento no Velide antes de continuar.")

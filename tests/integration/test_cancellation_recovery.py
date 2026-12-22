@@ -19,16 +19,21 @@ def test_v5_migration_preserves_native_cancellation_receipt_identity():
     with sqlite3.connect(":memory:") as conn:
         conn.executescript("""
             CREATE TABLE SyncOrders(scope TEXT,internal_id TEXT,cancellation TEXT,effect_authority TEXT,
-                submission TEXT,external_id TEXT,attempts INTEGER,job_id TEXT);
+                submission TEXT,external_id TEXT,attempts INTEGER,job_id TEXT,
+                payload TEXT,farmax_progress TEXT,source_context TEXT);
             CREATE TABLE SyncEffects(scope TEXT,state TEXT);
             CREATE TABLE SyncFarmaxEvents(sequence INTEGER PRIMARY KEY,scope TEXT,internal_id TEXT,evidence TEXT);
             INSERT INTO SyncOrders(scope,internal_id,cancellation) VALUES('https://native.invalid|Farmax|merchant|source','123','REQUESTED');
             INSERT INTO SyncOrders(scope,internal_id,cancellation) VALUES('https://legacy.invalid|Farmax','456','REQUESTED');
+            UPDATE SyncOrders SET farmax_progress='{"presale_observed":true}' WHERE internal_id='123';
+            UPDATE SyncOrders SET payload='{"source_context":{"presale_observed":true}}' WHERE internal_id='456';
             PRAGMA user_version=5;
         """)
         migrate_sync_schema(conn, ":memory:")
         assert conn.execute("SELECT internal_id,cancellation_request_id,cancellation_evidence FROM SyncOrders ORDER BY internal_id").fetchall() == [
             ("123", "legacy", "RECOVERED_UNKNOWN"), ("456", None, None)]
+        assert conn.execute("SELECT presale_observed,farmax_episode,dispatch_state FROM SyncOrders").fetchall() == [
+            (1, None, None), (1, None, None)]
 
 
 def test_pre_upgrade_request_retries_server_legacy_receipt(tmp_path, farmax_stack, remote_state):
