@@ -240,7 +240,7 @@ def test_review_widget_changes_only_case_history(rejected, qtbot, monkeypatch):
     with engine.connect() as db:
         before = db.execute(text("SELECT * FROM ENTREGAS")).fetchall()
     inbox.pending.click()
-    qtbot.waitUntil(lambda: inbox.list.count() == 1)
+    qtbot.waitUntil(lambda: inbox.list.count() == 1 and inbox.review.isEnabled())
     assert inbox.list.item(0).text().endswith(" · Velide Legado") and "Rua A, 1" in inbox.details.toPlainText()
     assert not inbox.link.isVisible()
     assert "não vincula" in inbox.details.toPlainText()
@@ -256,16 +256,6 @@ def test_review_widget_changes_only_case_history(rejected, qtbot, monkeypatch):
     with engine.connect() as db:
         assert db.execute(text("SELECT * FROM ENTREGAS")).fetchall() == before
     store.pool.waitForDone()
-
-
-@pytest.fixture
-def worker_policy():
-    import asyncio
-    from utils.fix_asyncio import apply_asyncio_fix
-    previous = asyncio.get_event_loop_policy()
-    apply_asyncio_fix()
-    yield
-    asyncio.set_event_loop_policy(previous)
 
 
 @pytest.fixture
@@ -322,6 +312,8 @@ def link_inbox(tmp_path, rejected, remote_state, qtbot, monkeypatch, worker_poli
 
 def open_picker(f, qtbot):
     from visual.components.delivery_link import DeliveryLinkDialog
+    # The scheduled inbox refresh can run between fixture setup and the test.
+    qtbot.waitUntil(lambda: f.inbox.link.isVisible() and f.inbox.link.isEnabled() and not f.inbox.busy)
     f.inbox.link.click()
     picker = f.inbox.dialog.findChild(DeliveryLinkDialog)
     qtbot.waitUntil(lambda: picker.list.count() > 0 or not picker.confirm.isVisible())

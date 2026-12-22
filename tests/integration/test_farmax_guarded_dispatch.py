@@ -715,6 +715,7 @@ def test_unchanged_legacy_departure_sleeps_until_completion(tmp_path, erp):
 
 @pytest.mark.parametrize("native", [True, False])
 @pytest.mark.parametrize("outcome", ["connect", "timeout", "malformed", "returned"])
+@pytest.mark.usefixtures("worker_policy")
 def test_qt_worker_checks_after_freeze_before_http(tmp_path, erp, qtbot, monkeypatch, remote_state,
                                                   native, outcome):
     engine, _ = erp
