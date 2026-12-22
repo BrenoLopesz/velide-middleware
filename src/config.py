@@ -119,7 +119,7 @@ class NativeApiConfig(BaseModel):
     connection_id: str
     timezone: str
     reconcile_interval_ms: int = Field(default=15000, ge=1000)
-    correction_web_url: str = "https://novo.velide.com.br"
+    correction_web_url: str = "https://velide.com.br"
 
     @field_validator("correction_web_url")
     @classmethod
