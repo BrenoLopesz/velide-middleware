@@ -178,6 +178,7 @@ class TrackingPersistenceService(QObject):
                 and not row["source_review"] and not row["last_error"]
             )
             if (dormant or row.get("historical_hold") or row["submission"] == "TERMINAL"
+                    or row.get("projection_outcome") == "ADMINISTRATIVE"
                     or row["cancellation"] == "ACKNOWLEDGED"):
                 self._archived_ids.add(key)
                 self._status_cache.pop(key, None)
@@ -229,6 +230,9 @@ class TrackingPersistenceService(QObject):
             self._status_cache[key] = DeliveryStatus.PENDING
             return
         if state.get("deleted") or state.get("deliveryStatus") in ("CANCELLED", "COMPLETED"):
+            self.stop_tracking(key)
+        elif state.get("deliveryStatus") == "INDETERMINATE":
+            # Only a later Velide revision can resolve an administrative outcome.
             self.stop_tracking(key)
         else:
             self._archived_ids.discard(key)
