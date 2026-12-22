@@ -105,11 +105,15 @@ def test_f3_stale_execution_and_changed_same_revision_are_not_applied(journal, r
     assert journal.next_effect() is None  # Repetition cannot authorize the conflict.
 
 
-def test_f7_reinstall_matches_existing_final_fields_without_departure_update(farmax_stack, journal, remote_state, qtbot):
+@pytest.mark.parametrize("items_returned", [True, False])
+def test_f7_reinstall_checks_existing_return_without_rewriting_it(
+        farmax_stack, journal, remote_state, qtbot, items_returned):
     repo, engine = farmax_stack
     context = repo.fetch_deliveries_by_id((123,), pending_only=False)[0].source_context
     with engine.begin() as conn:
         conn.execute(text("UPDATE ENTREGAS SET STATUS='V',HORA_CHEGADA='13:00:00'"))
+        if items_returned:
+            conn.execute(text("UPDATE VENDAS SET STATUS='V'"))
         conn.execute(text("UPDATE VENDEDORES SET STATUS='I' WHERE CD_VENDEDOR=5"))
     state = remote_state(source={"customerName":"Fixture","sourceContext":context},
                          request={"rawAddress":"Rua A, 1","createdAtIntent":"2026-11-11T14:00:00Z"})
@@ -118,16 +122,27 @@ def test_f7_reinstall_matches_existing_final_fields_without_departure_update(far
         db.add_mapping("courier","5")
     service = SyncJournalService(journal.path,journal.scope)
     updater = FarmaxDeliveryUpdater(repo, MagicMock(), service)
-    matched = []
+    matched, preserved = [], []
     updater.update_success.connect(lambda *args: matched.append(args))
+    updater.projection_changed.connect(preserved.append)
     updater.start()
     try:
-        qtbot.waitUntil(lambda: matched == [("123","DONE")])
+        qtbot.waitUntil(lambda: bool(matched or preserved))
         assert journal.next_effect() is None
-        assert journal.restore()[0]["submission"] == "TERMINAL"
+        row = journal.get_order("123")
+        if items_returned:
+            assert matched == [("123", "DONE")] and not preserved
+            assert row["submission"] == "TERMINAL" and row["projection_outcome"] == "MATCHED"
+        else:
+            # A matching header alone cannot authorize S -> V on reinstall.
+            assert preserved == ["123"] and not matched
+            assert row["submission"] == "IMPORTED" and row["projection_outcome"] == "RETURN_PRESERVED"
         with engine.connect() as conn:
             assert conn.execute(text("SELECT COUNT(*) FROM DELIVERYLOG")).scalar() == 0
-            assert conn.execute(text("SELECT HORAFINAL,CHEQUE FROM VENDAS WHERE ID_PRODUTO=101")).fetchone() == ("11:05:00","retained")
+            assert conn.execute(text("SELECT STATUS,CD_ENTREGADOR,HORA_SAIDA,HORA_CHEGADA FROM ENTREGAS")).fetchone() == (
+                "V", 5, "12:00:00", "13:00:00")
+            assert conn.execute(text("SELECT STATUS,HORAFINAL,CHEQUE FROM VENDAS")).fetchall() == [
+                ("V" if items_returned else "S", "11:05:00", "retained")] * 2
     finally:
         updater.stop()
         QThreadPool.globalInstance().waitForDone()
