@@ -221,6 +221,13 @@ class TrackingPersistenceService(QObject):
         if not state.get("found") or not state.get("deliveryId"):
             return
         self._id_map[key] = state["deliveryId"]
+        # The route can finish while the sale is still open. Keep sampling
+        # its items so the first confirmed checkout can wake the deferred write.
+        if (state.get("_projection_blocker") == "CHECKOUT_PENDING"
+                and state.get("deliveryStatus") == "COMPLETED" and not state.get("deleted")):
+            self._archived_ids.discard(key)
+            self._status_cache[key] = DeliveryStatus.PENDING
+            return
         if state.get("deleted") or state.get("deliveryStatus") in ("CANCELLED", "COMPLETED"):
             self.stop_tracking(key)
         else:
