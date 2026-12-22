@@ -34,6 +34,7 @@ class VelideWebsocketsSignals(QObject):
     """
     action_received = pyqtSignal(object)
     refresh_requested = pyqtSignal()
+    job_changed = pyqtSignal(str)
     error_occurred = pyqtSignal(str)
     connection_closed = pyqtSignal(str)
     connection_state_changed = pyqtSignal(ConnectionState)
@@ -277,7 +278,13 @@ class VelideWebsocketsWorker(QRunnable):
                 if self.api_config.native:
                     if self.journal:
                         self.journal.accept_change_page(data["integrationOrderChanges"])
-                    self.signals.refresh_requested.emit()
+                        self.signals.refresh_requested.emit()
+                    else:
+                        job = (data.get("integrationJobStatusUpdated") or {}).get("jobId")
+                        if isinstance(job, str) and job:
+                            self.signals.job_changed.emit(job)
+                        else:
+                            self.signals.refresh_requested.emit()
                     continue
                 
                 # Safe data extraction

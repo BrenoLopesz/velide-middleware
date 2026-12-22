@@ -126,9 +126,13 @@ class RecoveryStore:
                 raise RecoveryBlocked("SQLite file belongs to another integration scope")
 
     @contextmanager
-    def transaction(self):
+    def connection(self):
         with SQLiteManager(self.path) as manager:
-            db = manager._get_conn()
+            yield manager._get_conn()
+
+    @contextmanager
+    def transaction(self):
+        with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
@@ -367,6 +371,17 @@ class RecoveryStore:
             if row is None:
                 raise RecoveryBlocked("Unproven execution baseline: " + delivery_id)
             return row[0]
+
+    def recovery_mappings(self):
+        """Read every archived mapping and its independent proof in one snapshot."""
+        with self.transaction() as db:
+            rows = db.execute("""SELECT m.external_delivery_id,m.internal_delivery_id,e.cursor,e.proof
+                FROM DeliveryMapping m LEFT JOIN IntegrationExecution e
+                ON e.delivery_id=m.external_delivery_id ORDER BY m.rowid""").fetchall()
+        for delivery_id, _, _, proof in rows:
+            if not proof:
+                raise RecoveryBlocked("Unproven execution baseline: " + delivery_id)
+        return rows
 
     def head(self):
         with self.transaction() as db:
@@ -620,6 +635,30 @@ class JointRecovery:
             seen.add(next_cursor)
             cursor = next_cursor
 
+    async def histories(self, rows, installation, frontier):
+        batch_size = getattr(self.source, "batch_size", 1)
+        for start in range(0, len(rows), batch_size):
+            batch = rows[start:start + batch_size]
+            first_pages = {}
+            if hasattr(self.source, "history_batch"):
+                cursors = {key: after for key, _, after, _ in batch}
+                first_pages = await self.source.history_batch(cursors, frontier, self.limit)
+                if first_pages.keys() != cursors.keys():
+                    raise RecoveryBlocked("Incomplete execution batch")
+
+            for delivery_id, internal_id, cursor, _ in batch:
+                async def execution_fetch(after, cut):
+                    if delivery_id in first_pages:
+                        return first_pages.pop(delivery_id)
+                    return await self.source.history_entity_events(
+                        delivery_id, after, cut, self.limit
+                    )
+
+                events, end, state = await self.pages(execution_fetch, cursor, installation, frontier)
+                if not state or state.get("deliveryId") != delivery_id:
+                    raise RecoveryBlocked("Missing authoritative identity at H")
+                yield delivery_id, internal_id, cursor, events, end, state
+
     async def run(self):
         installation, admin_cursor, old_frontier = self.store.head()
         first = await self.source.reconciliation_changes(admin_cursor, None, self.limit)
@@ -642,21 +681,14 @@ class JointRecovery:
         admin_events, admin_end, _ = await self.pages(
             admin_fetch, admin_cursor, current_installation, frontier
         )
-        mappings = self.store.mappings()  # Includes EVERY archived mapping.
-        for delivery_id, internal_id in mappings:
-            cursor = self.store.execution_cursor(delivery_id)
-
-            async def execution_fetch(after, cut):
-                return await self.source.history_entity_events(
-                    delivery_id, after, cut, self.limit
-                )
-
-            events, execution_end, state = await self.pages(
-                execution_fetch, cursor, current_installation, frontier
-            )
-            if not state or state.get("deliveryId") != delivery_id:
-                raise RecoveryBlocked("Missing authoritative identity at H")
-            with self.store.transaction() as db:
+        rows = self.store.recovery_mappings()
+        mappings = [(delivery, internal) for delivery, internal, _, _ in rows]
+        # Reuse one open database, never a transaction across an HTTP await.
+        # SQLiteManager rolls back the current delivery if a write fails.
+        with self.store.connection() as db:
+            async for delivery_id, internal_id, cursor, events, execution_end, state in self.histories(
+                    rows, current_installation, frontier):
+                db.execute("BEGIN IMMEDIATE")
                 self.store.bind_installation(db, current_installation)
                 for event in events:
                     if event["deliveryId"] != delivery_id:
@@ -667,10 +699,15 @@ class JointRecovery:
                     for effect in event["effects"]:
                         self.store.save_effect(db, current_installation, internal_id, event, effect)
                 self.store.apply_projection(db, current_installation, frontier, state)
-                db.execute(
-                    "UPDATE IntegrationExecution SET cursor=? WHERE delivery_id=?",
-                    (execution_end, delivery_id),
+                saved = db.execute(
+                    """UPDATE IntegrationExecution SET cursor=? WHERE delivery_id=? AND cursor IS ?
+                    AND EXISTS(SELECT 1 FROM DeliveryMapping
+                        WHERE external_delivery_id=? AND internal_delivery_id=?)""",
+                    (execution_end, delivery_id, cursor, delivery_id, internal_id),
                 )
+                if saved.rowcount != 1:
+                    raise RecoveryBlocked("Execution checkpoint or mapping changed during recovery")
+                db.commit()
         # Admin cursor never claims conventional coverage. Each delivery has its own
         # execution checkpoint committed with events, consolidated state and outbox.
         with self.store.transaction() as db:

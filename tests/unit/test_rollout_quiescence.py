@@ -545,6 +545,8 @@ def test_native_pagination_replays_crashed_page_and_gates_dispatch(runtime_facto
     # A restarted recovery service must reread the durable cursor, replay the
     # committed first 100 identities, and only open intake after the final page.
     rec.stop_service()
+    assert rec._cooldown.remaining_ms() > 0
+    rec._cooldown.until = 0  # Simulate restart after the failure cooldown.
     rec.start_service()
     qtbot.waitUntil(lambda: bool(mutations), timeout=3000)
     assert pages == ["", "", "0099"]

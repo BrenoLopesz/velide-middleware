@@ -54,7 +54,7 @@ class RecoveryWorker(QRunnable):
                 for internal_id, error in failures:
                     self.signals.import_failed.emit(internal_identity(internal_id), error)
                 source = IntegrationHistory(
-                    client, self.store.scope[0], baselines=self.store.baselines()
+                    client, self.store.scope[0], baselines=self.store.baselines(), ready=ready
                 )
                 return await JointRecovery(self.store, source).run()
         finally:

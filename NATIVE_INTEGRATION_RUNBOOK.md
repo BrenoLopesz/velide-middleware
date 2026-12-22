@@ -17,6 +17,34 @@ must be deployed first.
 The restoration section below records the earlier baseline. Its preserve-native-
 return rule continues for legacy transport, but is superseded for native Farmax.
 
+## Incremental native reconciliation
+
+After bootstrap, the dispatcher identifies the local order that changed. CDS
+job notifications are resolved through the scoped journal. The first hint opens
+a 100 ms window for duplicates; hints received during a pass share a follow-up.
+Unknown jobs cannot introduce an order. Farmax continues to persist change pages
+and to require durable feed and inventory recovery before opening intake.
+
+Each ordinary poll reads active orders and at most 100 linked terminal or
+acknowledged identities. The historical sweep records its upper bound and last
+key in the resolved `native-audit` entry in `SyncSource`. New additions above
+the bound wait for the next sweep. A failed page is revisited; a page containing
+only transferred identities advances locally. An audit never acknowledges a
+change-feed notification. The two cursor domains are independent.
+
+At the default 15 s interval, 1,000 stable linked terminal identities take ten
+polls (about 150 s per sweep) without failures or backlog. A correction observed
+only by the audit can take a full sweep. Native read failures delay retries by
+one interval plus up to 25% jitter. Notifications and reconnects retain this
+deadline within the running process. SQLite schema 11 adds partial indexes for
+the active set, history and jobs. Older readers with a schema 10 ceiling refuse
+the upgraded file; retain the pre-upgrade backup.
+
+For an offline comparison, run `python -B tests/bench_reconciliation.py` or pass
+a checkout path to exercise another revision with the same fixtures. The script
+reports calls, returned rows, JSON request/response bytes and local SQLite
+timings per pass. It uses temporary databases and a mock HTTP transport.
+
 ## Follow-up: reversible intake profiles
 
 The updated automatic consumer retains legacy and native connection profiles,

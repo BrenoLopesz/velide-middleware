@@ -57,7 +57,12 @@ def test_failure_backoff_is_not_bypassed_by_notification_burst(feed):
     for _ in range(100):
         service.trigger()
     assert errors == ["offline"] and len(workers) == 1
-    assert service.followup.interval() == 60000
+    assert 60000 < service.followup.interval() <= 75000
+    service.stop()
+    gateway = service.gateway
+    gateway.generation += 1
+    service.start()
+    assert service.followup.isActive() and len(workers) == 1
 
 
 def test_gateway_change_fences_queued_result(feed, qtbot):

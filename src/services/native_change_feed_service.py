@@ -1,8 +1,9 @@
 """Replay and bounded source recovery; WebSockets only accelerate this worker."""
 import asyncio
 
-from PyQt5.QtCore import QObject, QRunnable, QThreadPool, QTimer, pyqtSignal
+from PyQt5.QtCore import QObject, QRunnable, QThreadPool, QTimer, Qt, pyqtSignal
 from api.velide_gateway import freeze_gateway
+from services.reconciliation_cooldown import ReconciliationCooldown
 
 
 class FeedSignals(QObject):
@@ -77,7 +78,9 @@ class NativeChangeFeedService(QObject):
         self.timer.timeout.connect(self.trigger)
         self.followup = QTimer(self)
         self.followup.setSingleShot(True)
+        self.followup.setTimerType(Qt.PreciseTimer)
         self.followup.timeout.connect(self.trigger)
+        self._cooldown = ReconciliationCooldown()
 
     def start(self):
         if self.running:
@@ -100,6 +103,10 @@ class NativeChangeFeedService(QObject):
             return
         self.pending = True
         if self.busy or self.followup.isActive() or not self.gateway.is_ready():
+            return
+        remaining = self._cooldown.remaining_ms()
+        if remaining:
+            self.followup.start(remaining)
             return
         self.pending = False
         self.busy = True
@@ -125,11 +132,11 @@ class NativeChangeFeedService(QObject):
             self.followup.start(100)
             return
         elif error:
+            # Arm before emitting: synchronous listeners can request a refresh.
+            self.pending = True
+            self.followup.start(self._cooldown.fail(self.timer.interval()))
             self.freshness.emit(False)
             self.reconciler.sync_error.emit(error)
-            # Notification bursts must not cause a retry storm during an outage.
-            if self.running and ticket == (self.generation, self.gateway.generation):
-                self.followup.start(self.timer.interval())
             return
         elif result:
             for states, rows in result["publications"]:
