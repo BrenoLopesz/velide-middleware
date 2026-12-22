@@ -5,6 +5,7 @@ from PyQt5.QtCore import QRunnable, QObject, pyqtSignal
 
 from connectors.farmax.errors import FarmaxWaitingError, FarmaxMappingMissing
 from connectors.farmax.farmax_repository import FarmaxRepository
+from utils.sync_timing import timing, trace_scope
 
 
 # None means the caller reports the failure with more context (e.g. restoring
@@ -98,6 +99,7 @@ class FarmaxWorker(QRunnable):
 
         # Store the task to be executed
         self.method_name = method_name
+        self.trace = None
         self.args = args
         self.kwargs = kwargs
 
@@ -113,7 +115,17 @@ class FarmaxWorker(QRunnable):
             method_to_call = getattr(self.repository, self.method_name)
 
             # 2. Execute the task with the provided arguments
-            result = method_to_call(*self.args, **self.kwargs)
+            if self.trace:
+                with trace_scope(self.trace):
+                    started = timing("farmax.start", self.queued)
+                    try:
+                        result = method_to_call(*self.args, **self.kwargs)
+                    except Exception:
+                        timing("farmax.error", started)
+                        raise
+                    timing("farmax.end", started, rows=len(result))
+            else:
+                result = method_to_call(*self.args, **self.kwargs)
 
             # 3. Emit the success signal with the result
             self.signals.success.emit(result)

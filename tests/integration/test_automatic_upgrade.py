@@ -1,5 +1,6 @@
 """Upgrade regressions using original-style mappings, real files and real SQLite."""
 from datetime import datetime
+from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
@@ -47,7 +48,7 @@ def installed(tmp_path, target="Farmax", mappings=True):
     config = resources / "config.yml"
     config.write_text("# Existing installation; keep exactly on ordinary updates\n" + yaml.safe_dump(document), encoding="utf-8")
     database = resources / "velide.db"
-    with sqlite3.connect(str(database)) as conn:
+    with closing(sqlite3.connect(str(database))) as conn, conn:
         conn.execute("""CREATE TABLE DeliveryMapping (
             external_delivery_id TEXT PRIMARY KEY NOT NULL, internal_delivery_id TEXT UNIQUE NOT NULL,
             status TEXT NOT NULL, deliveryman_id TEXT, create_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,

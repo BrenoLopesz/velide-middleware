@@ -41,7 +41,7 @@ class FarmaxDeliveryUpdater(QObject):
             deliverymen_retriever.mapping_finished.connect(self._mapping_saved)
 
     def _mapping_saved(self):
-        if not self._rollout_paused:
+        if self._journal and not self._rollout_paused:
             self._journal.submit("wake_mapped_effects", success=lambda _: self._pump(), failure=self._storage_error)
 
     def apply_effect(self, effect):
@@ -73,13 +73,14 @@ class FarmaxDeliveryUpdater(QObject):
             if RecoveryStore.mapped_delivery(conn, internal) != (effect["deliveryId"],):
                 raise RecoveryBlocked("Recovery delivery mapping changed")
             row = conn.execute(
-                "SELECT payload,source_context,external_id,cancellation,source_review FROM SyncOrders "
+                "SELECT payload,source_context,external_id,cancellation,source_review,farmax_episode FROM SyncOrders "
                 "WHERE scope=(SELECT scope FROM SyncScope WHERE id=1) AND internal_id=?", (internal,)
             ).fetchone()
             if row:
                 if row[2] != effect["deliveryId"] or row[3] != "NONE" or row[4]:
                     raise RecoveryBlocked("Recovery sale requires review")
-                return json.loads(row[1]) if row[1] else json.loads(row[0] or "{}").get("source_context")
+                expected = json.loads(row[1]) if row[1] else json.loads(row[0] or "{}").get("source_context")
+                return dict(expected, farmax_episode=row[5]) if expected and row[5] else expected
             # Reviewed legacy mappings predate SyncOrders. Pin the first eligible
             # snapshot even when the completion must wait for cashier checkout.
             conn.execute("INSERT OR IGNORE INTO IntegrationFarmaxSource VALUES(?,?)",
@@ -97,7 +98,8 @@ class FarmaxDeliveryUpdater(QObject):
         self._generation += 1
         self._running = True
         self._timer.start()
-        self._pump()
+        # A mapping commit can survive a crash just before mapping_finished.
+        self._mapping_saved()
 
     def stop(self):
         self._generation += 1
@@ -175,7 +177,7 @@ class FarmaxDeliveryUpdater(QObject):
             self._busy = False
             if not accepted or ticket != self._generation or not self._running:
                 return
-            if error and error_kind in (FarmaxWaitingError.kind, "MAPPING_MISSING", "CHECKOUT_PENDING"):
+            if error and error_kind in (FarmaxWaitingError.kind, "MAPPING_MISSING", "CHECKOUT_PENDING", "RETURN_RECORDED"):
                 self.projection_changed.emit(effect["internal_id"])
                 if effect.get("last_error") != error:
                     self._logger.info("Pedido %s: %s", effect["internal_id"], error,

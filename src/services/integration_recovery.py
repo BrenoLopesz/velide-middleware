@@ -212,6 +212,8 @@ class RecoveryStore:
                 "SELECT variables,response FROM IntegrationImportIntent WHERE internal_id=?",
                 (internal_id,),
             ).fetchone()
+            expected = dict(request, merchantId=self.scope[0],
+                            idempotencyKey="import:" + digest(self.scope + [internal_id]))
             if row:
                 frozen, response = json.loads(row[0]), json.loads(row[1]) if row[1] else None
                 if response:
@@ -226,27 +228,32 @@ class RecoveryStore:
                     return frozen, response
                 if frozen.get("protocol") != "import-delivery-v1":
                     raise RecoveryBlocked("Legacy import requires evidence-based upgrade")
+                if journal_claim and getattr(self, "farmax_dispatch", None):
+                    # An older scoped intent can resume only as the same command.
+                    # It may already have reached the server before this handoff.
+                    if frozen["input"] != expected:
+                        raise RecoveryBlocked("A different Farmax import requires reconciliation")
             else:
                 if mapping:
                     raise RecoveryBlocked("Existing mapping forbids another import")
-                frozen = dict(protocol="import-delivery-v1", input=dict(
-                    request, merchantId=self.scope[0],
-                    idempotencyKey="import:" + digest(self.scope + [internal_id]),
-                ))
+                frozen = dict(protocol="import-delivery-v1", input=expected)
                 db.execute("INSERT INTO IntegrationImportIntent VALUES(?,?,NULL)",
                            (internal_id, canonical(frozen)))
                 db.execute("INSERT INTO IntegrationImportJob VALUES(?,NULL,'UNSENT',NULL)",
                            (internal_id,))
             if journal_claim:
-                db.execute("UPDATE SyncOrders SET request=? WHERE scope=? AND internal_id=?",
-                           (canonical(frozen), scope, internal_identity(internal_id)))
+                db.execute("""UPDATE SyncOrders SET request=?,
+                    dispatch_state=CASE WHEN dispatch_state='RESERVED' THEN ? ELSE dispatch_state END
+                    WHERE scope=? AND internal_id=?""",
+                           (canonical(frozen), "REPLAY" if row else "STAGED", scope, internal_identity(internal_id)))
             return frozen, None
 
     @staticmethod
     def _finish_journal_import(db, internal_id, external_id=None, error=None):
         # Only advance the intake row that handed this exact command to recovery.
         db.execute("""
-            UPDATE SyncOrders SET submission=?, external_id=?, last_error=?, retry_at=0
+            UPDATE SyncOrders SET submission=?, external_id=?, last_error=?, retry_at=0,
+                dispatch_state=CASE WHEN dispatch_state IS NOT NULL THEN 'CONFIRMED' END,dispatch_reason=NULL
             WHERE scope=(SELECT scope FROM SyncScope WHERE id=1) AND internal_id=?
             AND submission='ACCEPTED' AND external_id IS NULL
             AND request=(SELECT variables FROM IntegrationImportIntent WHERE internal_id=?)
@@ -277,6 +284,12 @@ class RecoveryStore:
                 "WHERE internal_id=? AND status <> 'COMPLETED'",
                 (job_id, internal_id),
             )
+            if getattr(self, "farmax_dispatch", None):
+                db.execute("""UPDATE SyncOrders SET dispatch_state='CONFIRMED', job_id=?
+                    WHERE scope=(SELECT scope FROM SyncScope WHERE id=1) AND internal_id=?
+                    AND submission='ACCEPTED' AND dispatch_state='TRANSMITTING'
+                    AND request=(SELECT variables FROM IntegrationImportIntent WHERE internal_id=?)""",
+                    (job_id, internal_identity(internal_id), internal_id))
 
     def update_import_job(self, internal_id, status, error=None):
         if status not in ("PENDING", "PROCESSING", "FAILED"):

@@ -17,6 +17,18 @@ def _mismatch(result, field):
     return dict(result, mismatch=field, reason=f"Farmax: divergência de {_FIELDS[field]}. {action}")
 
 
+def ambiguous_positions(evidence, expected):
+    """An unresolved item cannot be identified by product at a new ORDEM."""
+    if not evidence.get("unknown_items") or not expected:
+        return False
+    retained = {tuple(key) for key in expected.get("item_keys", [])}
+    current = {tuple(key) for key in evidence["source_context"].get("item_keys", [])}
+    missing = retained - current
+    new_products = {product for product, _ in current - retained}
+    return any(item["status"] == "UNKNOWN" and tuple(item["key"][-2:]) in missing
+               and item["key"][-2] in new_products for item in evidence["ledger"])
+
+
 def _whole_presale(snapshot, status, concluded):
     items = snapshot.get("items") or []
     ledger = snapshot.get("ledger") or []

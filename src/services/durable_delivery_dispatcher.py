@@ -8,6 +8,7 @@ from models.velide_delivery_models import Order
 from models.delivery_table_model import sync_row_status
 from workers.native_api_worker import NativeApiWorker
 from workers.legacy_sync_worker import LegacySyncWorker
+from utils.sync_timing import timing
 
 
 class DurableDeliveryDispatcher(QObject):
@@ -178,6 +179,8 @@ class DurableDeliveryDispatcher(QObject):
         source_file = getattr(order, "_cds_source_file", None)
         if source_file is not None:
             args += (source_file,)
+        elif order.farmax_episode:
+            args += (None, order.farmax_episode)
         self.journal.submit("accept", *args, success=lambda _: self._pump(),
                             failure=lambda error: self.task_failed.emit(internal_id, error))
 
@@ -290,7 +293,7 @@ class DurableDeliveryDispatcher(QObject):
                     # old no-journal caller opted out of idempotency.
                     request["idempotencyKey"] = row["internal_id"]
                 self.journal.submit("freeze_request", row["internal_id"], request,
-                    success=lambda frozen: self._send(dict(frozen, operation="ADD"), ticket, gateway),
+                    success=lambda frozen: self._send(dict(frozen, operation="ADD", attempts=row["attempts"]), ticket, gateway),
                     failure=lambda error: self._storage_error(error, ticket))
             except Exception as error:
                 self._failed(row, ticket, {"message": str(error), "retryable": False})
@@ -303,13 +306,28 @@ class DurableDeliveryDispatcher(QObject):
             return
         internal = row["internal_id"]
         self.mutation_changed.emit()
-        preflight = lambda: self._current(ticket) and self._recovery_ready and self.journal.journal.dispatch_is_current(internal, row["attempts"], row["operation"])
+        def ready():
+            return self._current(ticket) and self._recovery_ready and gateway.is_ready() and not self._rollout_paused
+
+        def preflight():
+            journal = self.journal.journal
+            try:
+                if row["operation"] == "ADD" and journal.farmax_dispatch:
+                    return journal.farmax_dispatch.preflight(row, ready)
+                return ready() and journal.dispatch_is_current(internal, row["attempts"], row["operation"])
+            except Exception:
+                # A failed journal commit is neither a business decision nor
+                # a retryable HTTP failure. Stop this profile in the Qt callback.
+                row["preflight_failed"] = True
+                raise
         if not self.native:
             self._send_legacy(row, ticket, gateway, preflight)
             return
         args = (json.loads(row["request"]),) if row["operation"] == "ADD" else (internal, row["cancellation_request_id"])
         worker = NativeApiWorker(gateway, "submit_import" if row["operation"] == "ADD" else "cancel_order",
                                   *args, preflight=preflight)
+        if self.journal.journal.diagnostics:
+            worker.trace_row = row
         if row["operation"] == "ADD":
             worker.signals.result.connect(lambda result: self.journal.submit("accepted_job", internal, result["jobId"], row["attempts"],
                 success=lambda accepted: self._completed(ticket, accepted, self.import_accepted, internal, result["jobId"]), failure=self._storage_error))
@@ -345,6 +363,8 @@ class DurableDeliveryDispatcher(QObject):
                 if not argument:
                     raise ValueError("O cancelamento ainda precisa recuperar a identificação da entrega no Velide.")
             worker = LegacySyncWorker(gateway, row["operation"], argument, preflight=preflight)
+            if self.journal.journal.diagnostics:
+                worker.trace_row = row
         except (ValueError, TypeError) as error:
             self._failed(row, ticket, {"message": str(error), "retryable": False}, gateway.config)
             return
@@ -360,12 +380,20 @@ class DurableDeliveryDispatcher(QObject):
         QThreadPool.globalInstance().start(worker)
 
     def _completed(self, ticket, accepted, signal, *args):
+        if self.journal.journal.diagnostics:
+            timing("dispatch.commit", profile=self.journal.journal.profile, sale=args[0], accepted=bool(accepted))
         if accepted and self._current(ticket):
             self.mutation_changed.emit()
             signal.emit(*args)
         self._release(ticket)
 
     def _failed(self, row, ticket, error, config=None):
+        if self.journal.journal.diagnostics:
+            timing("dispatch.failure_callback", profile=self.journal.journal.profile,
+                   sale=row["internal_id"], attempt=row["attempts"])
+        if row.get("preflight_failed"):
+            self._storage_error(error["message"], ticket)
+            return
         if error.get("code") == "CANCELLATION_SUPERSEDED" and row["operation"] == "DELETE":
             self._native_cancel_result(row, ticket, error)
             return
@@ -379,6 +407,18 @@ class DurableDeliveryDispatcher(QObject):
                                 failure=lambda message: self._storage_error(message, ticket))
             return
         if error.get("code") == "LOCAL_PRECONDITION":
+            if row["operation"] == "ADD" and self.journal.journal.farmax_dispatch:
+                def refresh(current):
+                    if current and self._current(ticket) and current["dispatch_reason"]:
+                        from models.delivery_table_model import projection_details
+                        order = Order.model_validate(json.loads(current["payload"]))
+                        order.ui_status_hint = sync_row_status(current)
+                        order.sync_details = projection_details(current)
+                        self.order_restored.emit(order, current["external_id"])
+                    self._release(ticket)
+                self.journal.submit("get_order", row["internal_id"], success=refresh,
+                                    failure=lambda message: self._storage_error(message, ticket))
+                return
             self._release(ticket)
             return  # The journal already has the newer cancellation/source state.
         method = "failed" if error["retryable"] else "needs_review"
@@ -394,8 +434,13 @@ class DurableDeliveryDispatcher(QObject):
             args += (error["code"],)
         if error["retryable"]:
             config = config or self.gateway.config
+            # Only this reservation is known not to have reached HTTP. A
+            # connect failure on a replay cannot rule out an earlier import.
+            code = error.get("code")
+            if error.get("not_sent") and row.get("dispatch_state") == "RESERVED" and not row.get("dispatch_started_at"):
+                code = "NOT_SENT"
             args += (max(1, config.add_delivery_max_retries), config.add_delivery_initial_delay,
-                     config.add_delivery_backoff_factor, error.get("code"))
+                     config.add_delivery_backoff_factor, code)
         self.journal.submit(method, *args, success=committed, failure=lambda message: self._storage_error(message, ticket))
 
     def _release(self, ticket):

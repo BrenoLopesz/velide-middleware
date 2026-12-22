@@ -12,6 +12,17 @@ from api.sqlite_manager import SQLiteManager
 
 
 @pytest.fixture
+def worker_policy():
+    """Match application startup before running asyncio in the Qt worker pool."""
+    import asyncio
+    from utils.fix_asyncio import apply_asyncio_fix
+    previous = asyncio.get_event_loop_policy()
+    apply_asyncio_fix()
+    yield
+    asyncio.set_event_loop_policy(previous)
+
+
+@pytest.fixture
 def persistence_stack(tmp_path, qtbot):
     """
     Sets up the full stack: TPS -> SQLiteService -> Real Temp DB File.

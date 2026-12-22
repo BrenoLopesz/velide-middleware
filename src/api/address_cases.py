@@ -125,10 +125,17 @@ def active_sale(row, repository):
     """Both correction paths must still refer to the original active Farmax sale."""
     from connectors.farmax.farmax_mapper import FarmaxMapper
     internal = row["internal_id"]
-    deliveries = repository.fetch_deliveries_by_id((int(internal),), pending_only=True)
-    if len(deliveries) != 1:
-        raise ValueError("Não foi possível confirmar a venda ativa no Farmax.")
-    order = FarmaxMapper.to_order(deliveries[0])
+    if row.get("farmax_episode"):
+        delivery, status = repository.dispatch_snapshot(internal)
+        if status != "S":
+            raise ValueError("O histórico da entrega mudou. Confira a venda no Farmax.")
+        repository.compare_episode(row["farmax_episode"], delivery.episode)
+    else:
+        deliveries = repository.fetch_deliveries_by_id((int(internal),), pending_only=True)
+        if len(deliveries) != 1:
+            raise ValueError("Não foi possível confirmar a venda ativa no Farmax.")
+        delivery = deliveries[0]
+    order = FarmaxMapper.to_order(delivery)
     original = json.loads(row["original_payload"])
     before = original.get("source_context") or {}
     after = order.source_context or {}
@@ -174,6 +181,7 @@ def queue_correction(journal, conn, internal, version, payload):
     if progress:
         progress["source_context"] = payload["source_context"]
     conn.execute("""UPDATE SyncOrders SET submission='QUEUED',retry_at=0,add_attempts=0,last_error=NULL,
+        dispatch_state='CORRECTION',dispatch_reason=NULL,
         source_context=?,farmax_progress=? WHERE scope=? AND internal_id=?""",
         (json.dumps(payload["source_context"]), json.dumps(progress) if progress else None, journal.scope, internal))
     event(conn, row, "REREAD", frozen)

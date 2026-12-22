@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 import httpx
+from utils.sync_timing import http_options
 import pytz
 from httpx import TimeoutException
 
@@ -470,6 +471,7 @@ class Velide:
         response = await self._client.post(
             self._api_config.velide_server,
             json=payload.model_dump(mode="json", by_alias=True),
+            **http_options(self),
         )
 
         if response.status_code != 200:

@@ -211,6 +211,7 @@ def create_strategy(
         farmax_repository = FarmaxRepository(
             engine, journal=tracking_persistence_service.journal.journal,
             log_available=capabilities["log_available"],
+            capture_verified=capabilities["capture_matches_retained"],
         )
         return FarmaxStrategy(
             farmax_config=app_config.farmax,

@@ -126,6 +126,21 @@ def test_inspection_never_invents_an_old_decision(tmp_path, minute, owner, expec
     assert expected in window["orientacao"] and window["venda_excluida_por_data"] is None
 
 
+def test_inspect_reports_late_history_without_exposing_destination(tmp_path):
+    config, database, _, _ = installed(tmp_path, mappings=False)
+    settings = upgrade_installation(config, tmp_path).settings
+    _, profiles = prepare_profile_state(settings, tmp_path)
+    profile = profiles["legacy"]
+    identity = configured_source_identity(profile)
+    journal = SyncJournal(str(database), configured_scope(profile), identity)
+    journal.remember_history("123", "V")
+    report = _journal(profile, "123", identity, None, None)
+    assert not report["pedido"] and report["origem"]["resolvido"]
+    decision, = report["ultimas_decisoes"]
+    assert decision["decisao"] == "HISTORY" and decision["observada_utc"]
+    assert "PRIVATE" not in str(report)
+
+
 def test_window_uses_the_earlier_day_and_requires_an_unambiguous_clock():
     delivery = dict(filial=1, data=date(2026, 11, 12))
     item = dict(filial=1, data_caixa=date(2026, 11, 11), hora=time(11))

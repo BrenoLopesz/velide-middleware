@@ -18,6 +18,7 @@ from services.reconciliation_service import ReconciliationService
 from services.strategies.connectable_strategy import ERPFeature, IConnectableStrategy
 from services.tracking_persistence_service import TrackingPersistenceService
 from api.sqlite_manager import DeliveryStatus
+from api.farmax_dispatch import FarmaxDispatch
 from services.velide_websockets_service import VelideWebsocketsService
 from utils.log_messages import log_operation, log_sync_error
 
@@ -68,6 +69,12 @@ class FarmaxStrategy(IConnectableStrategy):
 
         # 3. Updater: Handles WRITING updates to Farmax
         store = self._persistence.recovery_store
+        if self._persistence.journal:
+            journal = self._persistence.journal.journal
+            journal.diagnostics = farmax_config.dispatch_diagnostics
+            journal.farmax_dispatch = FarmaxDispatch(journal, farmax_repository)
+            if store:
+                store.farmax_dispatch = journal.farmax_dispatch
         self._updater = FarmaxDeliveryUpdater(
             repository=self._repository,
             deliverymen_retriever=self._deliverymen_retriever,
@@ -249,6 +256,8 @@ class FarmaxStrategy(IConnectableStrategy):
                 self.order_restored.emit(order, result["external_id"])
             elif result.get("request_cancel"):
                 self.cancellation_committed.emit(internal_id, result)
+            elif result.get("refresh_dispatch"):
+                self._refresh_projection(internal_id)
         self._persistence.journal.submit("record_farmax_progress", internal_id, progress,
             success=committed, failure=lambda error: log_sync_error(self._logger, error, internal_id))
 

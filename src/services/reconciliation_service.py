@@ -47,7 +47,8 @@ class RecoveryWorker(QRunnable):
             if client is None or self.generation != getattr(self.gateway, "generation", None):
                 raise RecoveryBlocked("Authentication required")
             async with client:
-                completed, failures = await ImportDelivery(client, self.store).resume_pending()
+                ready = lambda: self.generation == getattr(self.gateway, "generation", None) and self.gateway.is_ready()
+                completed, failures = await ImportDelivery(client, self.store, ready).resume_pending()
                 for internal_id, delivery_id in completed:
                     self.signals.import_completed.emit(internal_identity(internal_id), delivery_id)
                 for internal_id, error in failures:

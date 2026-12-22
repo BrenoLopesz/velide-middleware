@@ -46,6 +46,7 @@ class FarmaxSale(BaseModel):
 
 class FarmaxDelivery(BaseModel):
     source_context: Optional[dict] = None
+    episode: Optional[str] = Field(None, exclude=True)
     # We use aliases to map the database's uppercase names
     # to clean, Pythonic lowercase names.
     sale_id: float = Field(..., alias="cd_venda")

@@ -175,6 +175,8 @@ def test_legacy_address_rejection_waits_for_explicit_retry_across_restart(stack,
 def test_farmax_dashboard_omits_rejected_addresses_and_keeps_monitoring(
         tmp_path, qtbot, monkeypatch, farmax_stack, details_first):
     from sqlalchemy import text
+    from config import FarmaxConfig
+    from connectors.farmax.farmax_repository import FarmaxRepository
     from connectors.farmax.cancellation import cancellation_progress
     from connectors.farmax.farmax_mapper import FarmaxMapper
     from presenters.dashboard_presenter import DashboardPresenter
@@ -204,6 +206,7 @@ def test_farmax_dashboard_omits_rejected_addresses_and_keeps_monitoring(
     repo, engine = farmax_stack
     details, = repo.fetch_deliveries_by_id((123,), pending_only=False)
     original = DurableDeliveryDispatcher(gateway, ImmediateJournal(path, scope))
+    original.journal.journal.bind_farmax_branch("1")
     original.start()
     original.queue_add("123", FarmaxMapper.to_order(details))
     pool.run_next()
@@ -223,7 +226,10 @@ def test_farmax_dashboard_omits_rejected_addresses_and_keeps_monitoring(
     tracking._cleanup_service.stop_routine()
     assert set(tracking.get_active_monitored_ids()) == {123, 124, 127}
     assert not tracking.reserve_id("123.0")
-    strategy = FarmaxStrategy(MagicMock(), repo, tracking, MagicMock(), MagicMock(), MagicMock())
+    farmax = FarmaxConfig(host="fixture", file="test", user="user", password="test")
+    store.journal.source_timezone = farmax.timezone
+    repo = FarmaxRepository(engine, store.journal)
+    strategy = FarmaxStrategy(farmax, repo, tracking, MagicMock(), MagicMock(), MagicMock())
     service = DeliveriesService(gateway, config, TargetSystem.FARMAX, DeliveryRepository(), store)
     service.set_strategy(strategy)
     monkeypatch.setattr("visual.fonts.fonts", {"regular_small": QFont()})
@@ -256,9 +262,18 @@ def test_farmax_dashboard_omits_rejected_addresses_and_keeps_monitoring(
 
         # Reject a live order while another is queued behind it. Removing a row
         # must not redirect subsequent updates or context-menu actions.
+        with engine.begin() as conn:
+            for key in (125, 126):
+                conn.execute(text("""INSERT INTO ENTREGAS(CD_VENDA,CD_FILIAL,CD_CLIENTE,NOME,BAIRRO,DATA,
+                    STATUS) VALUES(:key,1,10,'Fixture','Centro','2025-11-11','S')"""), {"key": key})
+                conn.execute(text("""INSERT INTO VENDAS(CD_VENDA,CD_FILIAL,CD_CLIENTE,ID_PRODUTO,ORDEM,DATA_CAIXA,
+                    HORA,TEMPENDERECO,TEMPREFERENCIA,STATUS,CONCLUIDO,ENTREGA,TIPO_VENDA)
+                    VALUES(:key,1,10,101,1,'2025-11-11','11:00:00','Rua A, 1','Near square','S','S','S','V')"""),
+                    {"key": key})
         for key in ("125", "126"):
             assert tracking.reserve_id(key)
-            strategy.order_normalized.emit(source().model_copy(update={"internal_id": key}))
+            live, = repo.fetch_deliveries_by_id((int(key),))
+            strategy.order_normalized.emit(FarmaxMapper.to_order(live))
         assert visible()["125"] == "Enviando..."
         retries = []
         view.retry_requested.connect(retries.append)

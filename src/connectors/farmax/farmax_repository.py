@@ -4,6 +4,7 @@ Delivery writes are atomic and deliberately exclude cashier transfer/settlement.
 Matching fields acknowledges this projection, not the entire native ERP workflow.
 """
 import logging
+from time import monotonic
 import uuid
 from collections import defaultdict
 from datetime import date, datetime, time
@@ -16,10 +17,12 @@ from sqlalchemy import text
 
 from connectors.farmax.intake_window import intake_timestamp
 from connectors.farmax.identity import normalize_farmax_id
-from connectors.farmax.errors import FarmaxDeliveryMissing, FarmaxEvidenceError, FarmaxWaitingError, FarmaxMappingMissing, FarmaxCheckoutPending
+from connectors.farmax.errors import (FarmaxDeliveryMissing, FarmaxEvidenceError, FarmaxWaitingError,
+                                      FarmaxMappingMissing, FarmaxCheckoutPending, FarmaxReturnRecorded)
 from connectors.farmax.sale_status import ACTIVE, PRESALE_TYPES, item_status
 from models.farmax_models import DeliveryLog, FarmaxDelivery, FarmaxDeliveryman, FarmaxSale
 from services.integration_recovery import RecoveryBlocked, RecoveryDeferred, digest, recorded_time
+from utils.sync_timing import timing
 
 
 def _record(row):
@@ -41,10 +44,11 @@ class FarmaxRepository:
     DELIVERY_FIELDS = "CD_VENDA,CD_FILIAL,CD_CLIENTE,NOME,BAIRRO,DATA,STATUS,CD_ENTREGADOR,HORA_SAIDA,HORA_CHEGADA"
     SALE_FIELDS = "CD_VENDA,CD_FILIAL,CD_CLIENTE,ID_PRODUTO,ORDEM,CD_PRODUTO,DATA_CAIXA,HORA,TEMPENDERECO,TEMPREFERENCIA,STATUS,CONCLUIDO,ENTREGA,TIPO_VENDA,TROCA,PRECO_TOTAL"
 
-    def __init__(self, engine, journal=None, log_available=True):
+    def __init__(self, engine, journal=None, log_available=True, *, capture_verified=True):
         self.logger = logging.getLogger(__name__)
         self._engine, self._journal = engine, journal
         self.log_available = log_available
+        self.capture_verified = capture_verified
         self._expected_branch = None
 
     def apply_integration_effect(self, effect, driver_id=None, *, source_check=None):
@@ -85,6 +89,7 @@ class FarmaxRepository:
                 expected = source_check(context) if source_check else effect.get("source_context")
                 if not expected or not expected.get("item_keys"):
                     raise RecoveryBlocked("Missing scoped VENDAS identity")
+                self._check_episode(conn, sale, expected)
                 self._check_source_context(sale, context, expected)
                 if effect["type"] == "START_ROUTE":
                     self._project(conn, sale, snapshot, "IN_ROUTE", driver_id, physical_time, None, True)
@@ -321,6 +326,7 @@ class FarmaxRepository:
             raise FarmaxEvidenceError("Completion precedes departure")
         with self._engine.begin() as conn:
             snapshot = self._snapshot(conn, sale_id, lock=apply)
+            self._check_episode(conn, sale_id, payload)
             if authority_check is not None and not authority_check():
                 raise FarmaxWaitingError("A situação da rota mudou. Aguardando os dados atuais do Velide.")
             context = snapshot[2]
@@ -365,6 +371,7 @@ class FarmaxRepository:
         generation = payload["generation"]
         with self._engine.begin() as conn:
             delivery, sales, context = self._snapshot(conn, sale_id, lock=apply)
+            self._check_episode(conn, sale_id, payload)
             if authority_check is not None and not authority_check():
                 raise FarmaxWaitingError("A situação da rota mudou. Aguardando os dados atuais do Velide.")
             self._check_source_context(sale_id, context, payload.get("source_context"), payload.get("legacy_adopted"))
@@ -516,7 +523,7 @@ class FarmaxRepository:
         finish = operation == "DONE" or (status == "V" and completed is not None)
         active = self._ordinary_sale(sales, completing=finish, presale_observed=presale_observed)
         if status == "V" and not finish:
-            raise FarmaxWaitingError("Retorno registrado no Farmax. Aguardando a confirmação da entrega pelo Velide.")
+            raise FarmaxReturnRecorded("Retorno registrado no Farmax. Aguardando a confirmação da entrega pelo Velide.")
         target = "V" if finish else "R"
         arrival = delivery["hora_chegada"]
         # Velide establishes courier/departure for an open S/R delivery, even
@@ -581,9 +588,13 @@ class FarmaxRepository:
             # branch in SQL would hide collisions that must remain inconclusive.
             def grouped(query):
                 groups = defaultdict(list)
+                started = monotonic()
                 for row in conn.execute(text(query + predicate), params):
                     item = _record(row)
                     groups[int(normalize_farmax_id(item["cd_venda"]))].append(item)
+                if self._journal and self._journal.diagnostics:
+                    timing("farmax.select", started, table=query.split()[-1], profile=self._journal.profile,
+                           rows=sum(map(len, groups.values())), sales=len(batch), first=batch[0])
                 return groups
 
             sales = grouped("SELECT " + self.SALE_FIELDS + " FROM VENDAS")
@@ -634,9 +645,50 @@ class FarmaxRepository:
                         result.append(FarmaxSale(cd_venda=sale_id, status=None, evidence_complete=False))
             return result
 
-    def _detail_groups(self, conn, ids, branch, include_address):
+    def _check_episode(self, conn, sale_id, payload):
+        expected = payload.get("farmax_episode")
+        if expected:
+            self.compare_episode(expected, self._episodes(conn, [sale_id]).get(sale_id))
+
+    @staticmethod
+    def compare_episode(expected, observed):
+        # Existing installations may have no retained INSERT. Deletion or
+        # multiple creations are positive evidence, not a missing optional log.
+        if "CONFLICT" in (expected, observed) or (expected and observed and expected != observed):
+            raise FarmaxEvidenceError("O histórico de criação da entrega mudou. Confira a venda no Farmax.")
+
+    def check_dispatch_identity(self, internal, delivery, expected, episode):
+        self.compare_episode(episode, delivery.episode)
+        self._check_source_context(internal, delivery.source_context, expected)
+
+    def _episodes(self, conn, sale_ids):
+        """All numbered creation/removal evidence, independent of cursor and commit order."""
+        if not self.log_available or not self.capture_verified:
+            return {}
+        placeholders, params = self._build_in_clause_params(sale_ids)
+        groups = defaultdict(list)
+        query = text("SELECT CD_VENDA,ID,ACTION,LOGDATE FROM DELIVERYLOG WHERE CD_VENDA IN ("
+                     + placeholders + ") AND ACTION IN ('INSERT','DELETE')")
+        for sale, key, action, stamp in conn.execute(query, params):
+            groups[sale].append((key, action, stamp))
+        anchors = {}
+        for sale, events in groups.items():
+            if len(events) == 1 and events[0][1] == "INSERT":
+                key, _, stamp = events[0]
+                try:
+                    log = DeliveryLog(id=key, cd_venda=sale, action="INSERT", logdate=stamp)
+                    if log.id > 0:
+                        anchors[sale] = f"{log.id}:{log.log_date.isoformat()}"
+                except ValidationError:
+                    continue
+            else:
+                anchors[sale] = "CONFLICT"
+        return anchors
+
+    def _detail_groups(self, conn, ids, branch, include_address, *, qualify=False):
         """Contacts belong to the local branch. Keep multiple matches for review."""
         for batch in self._sale_batches(conn, ids, include_address):
+            episodes = self._episodes(conn, [key for key, _, _ in batch]) if qualify else {}
             customers = {headers[0]["cd_cliente"] for _, _, headers in batch
                          if len(headers) == 1 and headers[0]["cd_filial"] == int(branch)
                          and headers[0]["cd_cliente"] is not None}
@@ -649,7 +701,51 @@ class FarmaxRepository:
                 for customer, phone in conn.execute(query, params):
                     contacts[customer].append(phone)
             for key, sales, headers in batch:
-                yield key, sales, headers, contacts
+                yield key, sales, headers, contacts, episodes.get(key)
+
+    @staticmethod
+    def _details(sales, delivery, phones, context, episode):
+        if any(item_status(row["status"], row["concluido"], row["tipo_venda"]) in PRESALE_TYPES
+               for row in sales):
+            context["presale_observed"] = True
+        contacts = phones[delivery["cd_cliente"]]
+        if len(contacts) > 1:
+            raise FarmaxEvidenceError("Ambiguous composite customer identity")
+        address = (delivery.get("endereco") or "").strip() or (context["address"] or "").strip()
+        if not address:
+            raise FarmaxEvidenceError("Missing delivery address")
+        data = dict(delivery, tempendereco=address, tempreferencia=context["reference"], hora=context["sale_time"],
+                    fone=contacts[0] if contacts else None, source_context=context, episode=episode)
+        return FarmaxDelivery.model_validate(data)
+
+    def _start_snapshot(self, conn):
+        # fdb defaults to READ COMMITTED. The header, all item rows and the
+        # creation/removal evidence must describe one database snapshot.
+        if self._engine.dialect.name.startswith("firebird"):
+            import fdb
+            conn.connection.driver_connection.begin(tpb=bytes([
+                fdb.isc_tpb_version3, fdb.isc_tpb_read, fdb.isc_tpb_nowait, fdb.isc_tpb_concurrency]))
+        elif self._engine.dialect.name == "sqlite":
+            conn.exec_driver_sql("BEGIN")
+
+    def dispatch_snapshot(self, internal):
+        """One fresh full-sale read. No Firebird connection escapes to the transport."""
+        with self._engine.connect() as conn:
+            self._start_snapshot(conn)
+            branch, street = self._detail_source(conn)
+            group, = self._detail_groups(conn, (int(internal),), branch, street, qualify=True)
+            _, sales, headers, phones, episode = group
+            delivery = self._delivery_row(headers, branch)
+            context = self._sale_context(sales, branch, delivery)
+            details = self._details(sales, delivery, phones, context, episode)
+            status = delivery["status"]
+            if status in ("R", "V"):
+                return details, status
+            if status != "S" or delivery["hora_saida"] is not None or delivery["hora_chegada"] is not None:
+                raise FarmaxEvidenceError("Situação, saída ou retorno incompatível com uma entrega pendente.")
+            # Use the same item rules as intake, including valid open pre-sales.
+            self._ordinary_sale(sales)
+            return details, status
 
     def fetch_deliveries_by_id(self, cd_vendas, pending_only=True):
         if not cd_vendas:
@@ -657,8 +753,12 @@ class FarmaxRepository:
         valid = []
         since = self._journal.farmax_since if pending_only and self._journal else None
         with self._engine.connect() as conn:
+            qualify = bool(pending_only and self._journal and self._journal.farmax_dispatch)
+            if qualify:
+                self._start_snapshot(conn)
             branch, include_address = self._detail_source(conn)
-            for sale_id, sales, headers, phones in self._detail_groups(conn, cd_vendas, branch, include_address):
+            for sale_id, sales, headers, phones, episode in self._detail_groups(
+                    conn, cd_vendas, branch, include_address, qualify=qualify):
                 try:
                     delivery = self._delivery_row(headers, branch)
                     context = self._sale_context(sales, branch, delivery)
@@ -670,27 +770,13 @@ class FarmaxRepository:
                         if since and timestamp < since:
                             self._journal.exclude_before_intake("farmax:" + normalize_farmax_id(sale_id), timestamp)
                             continue
+                        if self._journal and delivery["status"] in ("R", "V"):
+                            self._journal.remember_history(str(sale_id), delivery["status"])
+                            continue
                         if delivery["status"] != "S":
                             raise FarmaxEvidenceError("Source delivery is no longer pending")
                         self._ordinary_sale(sales)
-                    if any(item_status(row["status"], row["concluido"], row["tipo_venda"]) in PRESALE_TYPES
-                           for row in sales):
-                        context["presale_observed"] = True
-                    details = {(row["tempendereco"], row["tempreferencia"], str(row["hora"])) for row in sales}
-                    if len(details) != 1:
-                        raise FarmaxEvidenceError("Conflicting item address/reference/time values")
-                    contacts = phones[delivery["cd_cliente"]]
-                    if len(contacts) > 1:
-                        raise FarmaxEvidenceError("Ambiguous composite customer identity")
-                    sale_address, reference, hour = next(iter(details))
-                    # The editable destination is not the sale fingerprint:
-                    # TEMPENDERECO must still correlate after physical removal.
-                    address = (delivery.get("endereco") or "").strip() or (sale_address or "").strip()
-                    if not address:
-                        raise FarmaxEvidenceError("Missing delivery address")
-                    data = dict(delivery, tempendereco=address, tempreferencia=reference, hora=hour,
-                                fone=contacts[0] if contacts else None, source_context=context)
-                    valid.append(FarmaxDelivery.model_validate(data))
+                    valid.append(self._details(sales, delivery, phones, context, episode))
                 except (ValueError, TypeError) as error:
                     if isinstance(error, ValidationError):
                         # A pydantic exception can include the complete input row.

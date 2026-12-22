@@ -173,10 +173,18 @@ def test_cancel_before_first_corrected_send_never_recovers_the_refusal(rejected)
 def test_v8_hidden_rejection_is_backfilled_once_without_replay(rejected):
     journal, _, _ = rejected
     with sqlite3.connect(journal.path) as db:
-        db.executescript("""
+        # Rebuild the pre-v10 shape without ALTER ... DROP COLUMN (SQLite 3.28).
+        columns = [row[1] for row in db.execute("PRAGMA table_info(SyncOrders)")]
+        retained = ",".join(columns[:columns.index("farmax_episode")])
+        db.executescript(f"""
+            DROP TABLE SyncFarmaxDecisions;
             DROP TRIGGER address_case_linked;
             DROP TABLE SyncAddressEvents;
             DROP TABLE SyncAddressCases;
+            CREATE TABLE OldOrders AS SELECT {retained} FROM SyncOrders;
+            DROP TABLE SyncOrders;
+            ALTER TABLE OldOrders RENAME TO SyncOrders;
+            CREATE UNIQUE INDEX original_orders ON SyncOrders(scope,internal_id);
             PRAGMA user_version=8;
         """)
     assert journal.address_history()[0]["case_state"] == "PENDING"
@@ -232,7 +240,7 @@ def test_review_widget_changes_only_case_history(rejected, qtbot, monkeypatch):
     with engine.connect() as db:
         before = db.execute(text("SELECT * FROM ENTREGAS")).fetchall()
     inbox.pending.click()
-    qtbot.waitUntil(lambda: inbox.list.count() == 1)
+    qtbot.waitUntil(lambda: inbox.list.count() == 1 and inbox.review.isEnabled())
     assert inbox.list.item(0).text().endswith(" · Velide Legado") and "Rua A, 1" in inbox.details.toPlainText()
     assert not inbox.link.isVisible()
     assert "não vincula" in inbox.details.toPlainText()
@@ -248,16 +256,6 @@ def test_review_widget_changes_only_case_history(rejected, qtbot, monkeypatch):
     with engine.connect() as db:
         assert db.execute(text("SELECT * FROM ENTREGAS")).fetchall() == before
     store.pool.waitForDone()
-
-
-@pytest.fixture
-def worker_policy():
-    import asyncio
-    from utils.fix_asyncio import apply_asyncio_fix
-    previous = asyncio.get_event_loop_policy()
-    apply_asyncio_fix()
-    yield
-    asyncio.set_event_loop_policy(previous)
 
 
 @pytest.fixture
@@ -314,6 +312,8 @@ def link_inbox(tmp_path, rejected, remote_state, qtbot, monkeypatch, worker_poli
 
 def open_picker(f, qtbot):
     from visual.components.delivery_link import DeliveryLinkDialog
+    # The scheduled inbox refresh can run between fixture setup and the test.
+    qtbot.waitUntil(lambda: f.inbox.link.isVisible() and f.inbox.link.isEnabled() and not f.inbox.busy)
     f.inbox.link.click()
     picker = f.inbox.dialog.findChild(DeliveryLinkDialog)
     qtbot.waitUntil(lambda: picker.list.count() > 0 or not picker.confirm.isVisible())

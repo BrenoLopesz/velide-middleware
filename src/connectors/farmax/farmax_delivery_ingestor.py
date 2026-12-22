@@ -15,6 +15,7 @@ from connectors.farmax.identity import normalize_farmax_id
 from models.farmax_models import FarmaxDelivery, DeliveryLog
 from models.velide_delivery_models import Order
 from services.tracking_persistence_service import TrackingPersistenceService
+from utils.sync_timing import timing
 
 
 @dataclass
@@ -142,6 +143,9 @@ class FarmaxDeliveryIngestor(QObject):
 
     def stop(self) -> None:
         """Stops polling and pending retries."""
+        if self._is_running and self._journal and self._journal.journal.diagnostics:
+            timing("poll.stop", cycle=self._cycle, profile=self._journal.journal.profile,
+                   interrupted=self._is_processing_cycle)
         self._logger.info(
             "Parando o ingestor de entregas Farmax...",
             extra={"user_message": "Interrompendo a busca de pedidos no Farmax…",
@@ -178,12 +182,14 @@ class FarmaxDeliveryIngestor(QObject):
 
         self._is_processing_cycle = True
         self._cycle += 1
+        if self._journal and self._journal.journal.diagnostics:
+            self._started = timing("poll.start", cycle=self._cycle, profile=self._journal.journal.profile)
 
         # Start emergency watchdog (2 minutes timeout)
         self._watchdog_timer.start(120000)
 
         if self._journal:
-            self._journal.submit("source_state", success=self._guard(self._on_source_state),
+            self._journal.submit("source_state", cycle=self._cycle, success=self._guard(self._on_source_state),
                                  failure=self._guard(self._on_poll_error))
         else:
             self._poll_logs()
@@ -200,7 +206,7 @@ class FarmaxDeliveryIngestor(QObject):
             worker = FarmaxWorker(self._repository, "fetch_pending_ids", after_id=self._scan_cursor)
             worker.signals.success.connect(self._guard(self._on_pending_scan))
             worker.signals.error.connect(self._guard(self._on_poll_error))
-            self._thread_pool.start(worker)
+            self._start_read(worker)
         else:
             self._poll_logs()
 
@@ -213,7 +219,7 @@ class FarmaxDeliveryIngestor(QObject):
             self._pending_sale_ids.extend(int(payload["sale_id"]) for _, payload in inserted)
             self._poll_logs()
 
-        self._journal.submit("observe_source", observations, None, True, success=self._guard(recorded),
+        self._journal.submit("observe_source", observations, None, True, ids, cycle=self._cycle, success=self._guard(recorded),
                              failure=self._guard(self._on_poll_error))
 
     def _known_source_id(self, sale_id):
@@ -224,6 +230,12 @@ class FarmaxDeliveryIngestor(QObject):
             owner = ownership.registry.owner(normalize_farmax_id(sale_id))
             return owner is not None and owner != ownership.name
         return False
+
+    def _start_read(self, worker):
+        if self._journal and self._journal.journal.diagnostics:
+            worker.trace = dict(cycle=self._cycle, profile=self._journal.journal.profile, op=worker.method_name)
+            worker.queued = timing("farmax.queue", **worker.trace)
+        self._thread_pool.start(worker)
 
     def _poll_logs(self):
         if not self._is_running:
@@ -255,7 +267,7 @@ class FarmaxDeliveryIngestor(QObject):
 
         # Check if thread pool is valid (Optional safety)
         if self._thread_pool:
-            self._thread_pool.start(worker)
+            self._start_read(worker)
         else:
             self._logger.critical(
                 "ThreadPool não inicializado!",
@@ -285,8 +297,7 @@ class FarmaxDeliveryIngestor(QObject):
                 self._fetch_details_payload(tuple(self._pending_sale_ids))
                 return
             # Nothing happened, wait for next cycle
-            self._is_processing_cycle = False  # Release
-            self._watchdog_timer.stop()
+            self._finish_cycle()
             return
 
         # 1. Identify relevant IDs (INSERT + Not Tracked)
@@ -302,7 +313,7 @@ class FarmaxDeliveryIngestor(QObject):
             observations = [("farmax:" + normalize_farmax_id(sale_id),
                              {"sale_id": normalize_farmax_id(sale_id)})
                             for sale_id in ids_to_fetch]
-            self._journal.submit("observe_source", observations, max(log.id for log in logs), True,
+            self._journal.submit("observe_source", observations, max(log.id for log in logs), True, cycle=self._cycle,
                                  success=self._guard(self._source_recorded),
                                  failure=self._guard(self._on_poll_error))
             return
@@ -356,7 +367,7 @@ class FarmaxDeliveryIngestor(QObject):
         )
 
         if self._thread_pool:
-            self._thread_pool.start(worker)
+            self._start_read(worker)
 
     def _on_details_retrieved(self, deliveries: List[FarmaxDelivery]) -> None:
         """
@@ -500,7 +511,7 @@ class FarmaxDeliveryIngestor(QObject):
             if self._is_running and row["submission"] != "TERMINAL" and row["cancellation"] != "ACKNOWLEDGED":
                 if self._persistence.reserve_id(order.internal_id):
                     self.orders_received.emit([order])
-            self._journal.submit("resolve_source", "farmax:" + order.internal_id,
+            self._journal.submit("resolve_source", "farmax:" + order.internal_id, cycle=self._cycle,
                                  success=self._guard(lambda _: finished()), failure=self._guard(failed))
 
         def failed(error):
@@ -511,10 +522,12 @@ class FarmaxDeliveryIngestor(QObject):
             order.internal_id = normalize_farmax_id(order.internal_id)
             payload = order.model_dump(mode="json", by_alias=True)
             payload["internal_id"] = order.internal_id
-            self._journal.submit("accept", order.internal_id, payload,
+            self._journal.submit("accept", order.internal_id, payload, None, order.farmax_episode, cycle=self._cycle,
                                  success=self._guard(lambda row, order=order: accepted(order, row)), failure=self._guard(failed))
 
     def _finish_cycle(self):
+        if self._journal and self._journal.journal.diagnostics and hasattr(self, "_started"):
+            timing("poll.end", self._started, cycle=self._cycle, profile=self._journal.journal.profile)
         self._is_processing_cycle = False
         self._watchdog_timer.stop()
         self._retry_count = 0
@@ -543,6 +556,8 @@ class FarmaxDeliveryIngestor(QObject):
     def _emergency_release_lock(self) -> None:
         """Emergency watchdog to release stuck processing lock."""
         if self._is_processing_cycle:
+            if self._journal and self._journal.journal.diagnostics and hasattr(self, "_started"):
+                timing("poll.watchdog", self._started, cycle=self._cycle, profile=self._journal.journal.profile)
             self._logger.warning(
                 "O Farmax não concluiu a consulta em dois minutos. A sincronização será retomada.",
                 extra={"user_message": "A busca de novos pedidos no Farmax demorou mais de dois minutos. "

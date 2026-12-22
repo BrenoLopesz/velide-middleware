@@ -7,10 +7,12 @@ from PyQt5.QtCore import QObject, QRunnable, pyqtSignal
 from pydantic import ValidationError
 
 from api.velide_gateway import freeze_gateway
+from config import TargetSystem
 from models.velide_delivery_models import (
     GraphQLRequestError, GraphQLResponseError, GraphQLParseError, LegacyAddressRejected,
 )
 from utils.log_messages import humanize_error
+from utils.sync_timing import trace_http, timing
 
 
 class LegacySignals(QObject):
@@ -30,11 +32,17 @@ class LegacySyncWorker(QRunnable):
         self.gateway = freeze_gateway(gateway)
         self.operation, self.argument, self.preflight = operation, argument, preflight
         self.signals = LegacySignals()
+        self.trace_row = None
 
     def run(self):
         try:
-            self.signals.result.emit(asyncio.run(self._run()))
+            result = asyncio.run(self._run())
+            if self.trace_row:
+                timing("legacy.result", sale=self.trace_row["internal_id"], attempt=self.trace_row["attempts"])
+            self.signals.result.emit(result)
         except Exception as error:
+            if self.trace_row:
+                timing("legacy.error", sale=self.trace_row["internal_id"], attempt=self.trace_row["attempts"])
             if isinstance(error, LegacySyncError):
                 code, retryable = error.code, error.retryable
             elif isinstance(error, GraphQLRequestError):
@@ -44,6 +52,11 @@ class LegacySyncWorker(QRunnable):
                 code, retryable = "INVALID_ADDRESS", False
             elif isinstance(error, GraphQLResponseError) and error.errors:
                 code, retryable = "GRAPHQL_ERROR", True
+            elif (self.operation == "ADD" and getattr(self.gateway, "target", None) == TargetSystem.FARMAX
+                  and isinstance(error, (httpx.ReadTimeout, httpx.ReadError, httpx.WriteError,
+                                         httpx.WriteTimeout, httpx.RemoteProtocolError,
+                                         GraphQLParseError, GraphQLResponseError))):
+                code, retryable = "UNCERTAIN_RESPONSE", True
             elif isinstance(error, (httpx.RequestError, GraphQLParseError, GraphQLResponseError)):
                 code, retryable = "TRANSPORT_ERROR", True
             else:
@@ -51,7 +64,10 @@ class LegacySyncWorker(QRunnable):
             if code not in ("LOCAL_PRECONDITION", "INVALID_ADDRESS", "CANCEL_NOT_CONFIRMED"):
                 logging.getLogger(__name__).exception("Legacy %s failed: %s", self.operation, error,
                     extra={"user_message": humanize_error(error)})
-            self.signals.failed.emit({"message": str(error), "code": code, "retryable": retryable})
+            failure = {"message": str(error), "code": code, "retryable": retryable}
+            if self.operation == "ADD" and isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+                failure["not_sent"] = True
+            self.signals.failed.emit(failure)
 
     async def _run(self):
         client = self.gateway.get_client()
@@ -60,9 +76,10 @@ class LegacySyncWorker(QRunnable):
         async with client:
             if not self.gateway.is_ready() or (self.preflight is not None and not self.preflight()):
                 raise LegacySyncError("A situação do pedido mudou antes do envio.", "LOCAL_PRECONDITION", False)
+            if self.trace_row:
+                trace_http(client, self.trace_row)
             if self.operation == "ADD":
-                # No retry-reconciliation heuristics: recover ambiguous responses
-                # only by replaying the same deployed idempotencyKey and request.
+                # Exactly one HTTP attempt. Recovery belongs to the journal.
                 response = await client.add_delivery(self.argument, retry=False)
                 if not response or not response.id:
                     raise LegacySyncError("API returned success but no ID found.", "INVALID_RESPONSE", True)
