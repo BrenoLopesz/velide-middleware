@@ -133,7 +133,7 @@ def test_inspect_reports_late_history_without_exposing_destination(tmp_path):
     profile = profiles["legacy"]
     identity = configured_source_identity(profile)
     journal = SyncJournal(str(database), configured_scope(profile), identity)
-    journal.remember_history("123", "V", {"address": "PRIVATE"})
+    journal.remember_history("123", "V")
     report = _journal(profile, "123", identity, None, None)
     assert not report["pedido"] and report["origem"]["resolvido"]
     decision, = report["ultimas_decisoes"]

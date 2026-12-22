@@ -126,9 +126,10 @@ def active_sale(row, repository):
     from connectors.farmax.farmax_mapper import FarmaxMapper
     internal = row["internal_id"]
     if row.get("farmax_episode"):
-        delivery, status, _ = repository.dispatch_snapshot(internal)
-        if status != "S" or delivery.episode != row["farmax_episode"]:
+        delivery, status = repository.dispatch_snapshot(internal)
+        if status != "S":
             raise ValueError("O histórico da entrega mudou. Confira a venda no Farmax.")
+        repository.compare_episode(row["farmax_episode"], delivery.episode)
     else:
         deliveries = repository.fetch_deliveries_by_id((int(internal),), pending_only=True)
         if len(deliveries) != 1:

@@ -42,7 +42,6 @@ class FarmaxSale(BaseModel):
     # Only the full repository snapshot can establish this. Never infer it
     # from delivery_exists, including when reading pre-upgrade snapshots.
     pending_delivery: Optional[bool] = None
-    delivery_status: Optional[str] = None
 
 
 class FarmaxDelivery(BaseModel):

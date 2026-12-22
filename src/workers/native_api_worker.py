@@ -1,4 +1,5 @@
 import asyncio
+import httpx
 from PyQt5.QtCore import QObject, QRunnable, pyqtSignal
 from api.native_velide import NativeApiError
 from api.velide_gateway import freeze_gateway
@@ -24,7 +25,10 @@ class NativeApiWorker(QRunnable):
         except NativeApiError as error:
             self.signals.failed.emit({"message": str(error), "code": error.code, "retryable": error.retryable})
         except Exception as error:
-            self.signals.failed.emit({"message": str(error), "code": "TRANSPORT_ERROR", "retryable": True})
+            failure = {"message": str(error), "code": "TRANSPORT_ERROR", "retryable": True}
+            if self.operation == "submit_import" and isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+                failure["not_sent"] = True
+            self.signals.failed.emit(failure)
 
     async def _run(self):
         client = self.gateway.get_client()

@@ -217,11 +217,9 @@ def sync_row_status(row) -> DeliveryRowStatus:
             dispatch = row.get("dispatch_state")
             if dispatch == "RECONCILE":
                 return DeliveryRowStatus.UNCONFIRMED
-            if dispatch in ("HISTORY", "OBSERVED"):
+            if dispatch == "HISTORY":
                 return DeliveryRowStatus.WITHDRAWN
-            if dispatch == "WAIT_CHECKOUT":
-                return DeliveryRowStatus.CHECKOUT
-            if dispatch in ("WAIT_CLOCK", "WAIT_READ"):
+            if dispatch == "WAIT_READ" or (row.get("dispatch_reason") and row.get("submission") in ("QUEUED", "ACCEPTED")):
                 return DeliveryRowStatus.RETRY
         submission = row.get("submission")
         remote = json.loads(row.get("remote_state") or "{}")

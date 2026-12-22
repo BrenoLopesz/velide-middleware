@@ -7,6 +7,7 @@ from PyQt5.QtCore import QObject, QRunnable, pyqtSignal
 from pydantic import ValidationError
 
 from api.velide_gateway import freeze_gateway
+from config import TargetSystem
 from models.velide_delivery_models import (
     GraphQLRequestError, GraphQLResponseError, GraphQLParseError, LegacyAddressRejected,
 )
@@ -51,6 +52,11 @@ class LegacySyncWorker(QRunnable):
                 code, retryable = "INVALID_ADDRESS", False
             elif isinstance(error, GraphQLResponseError) and error.errors:
                 code, retryable = "GRAPHQL_ERROR", True
+            elif (self.operation == "ADD" and getattr(self.gateway, "target", None) == TargetSystem.FARMAX
+                  and isinstance(error, (httpx.ReadTimeout, httpx.ReadError, httpx.WriteError,
+                                         httpx.WriteTimeout, httpx.RemoteProtocolError,
+                                         GraphQLParseError, GraphQLResponseError))):
+                code, retryable = "UNCERTAIN_RESPONSE", True
             elif isinstance(error, (httpx.RequestError, GraphQLParseError, GraphQLResponseError)):
                 code, retryable = "TRANSPORT_ERROR", True
             else:
@@ -58,7 +64,10 @@ class LegacySyncWorker(QRunnable):
             if code not in ("LOCAL_PRECONDITION", "INVALID_ADDRESS", "CANCEL_NOT_CONFIRMED"):
                 logging.getLogger(__name__).exception("Legacy %s failed: %s", self.operation, error,
                     extra={"user_message": humanize_error(error)})
-            self.signals.failed.emit({"message": str(error), "code": code, "retryable": retryable})
+            failure = {"message": str(error), "code": code, "retryable": retryable}
+            if self.operation == "ADD" and isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+                failure["not_sent"] = True
+            self.signals.failed.emit(failure)
 
     async def _run(self):
         client = self.gateway.get_client()

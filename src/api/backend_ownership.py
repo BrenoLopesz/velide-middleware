@@ -25,7 +25,7 @@ class BackendOwnership:
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             expected = {"Installation", "Profiles", "Owners"}
             if version == 2:
-                expected.update(("ReceiptConflicts", "FarmaxHistory"))
+                expected.add("ReceiptConflicts")
             if tables - expected or version and tables != expected:
                 raise OwnershipError("O arquivo informado não é um registro de propriedade de conexões.")
             conn.execute("CREATE TABLE IF NOT EXISTS Installation(id INTEGER PRIMARY KEY CHECK(id=1),source TEXT NOT NULL,active TEXT,identity TEXT NOT NULL)")
@@ -49,8 +49,6 @@ class BackendOwnership:
                     observed_payload TEXT NOT NULL, episode TEXT,
                     observed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
                     PRIMARY KEY(internal_id,revision))""")
-                conn.execute("""CREATE TABLE FarmaxHistory(internal_id TEXT PRIMARY KEY,
-                    status TEXT NOT NULL, observed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
                 receipts = conn.execute("""SELECT internal_id,payload FROM Owners o JOIN Profiles p ON o.profile=p.name
                     WHERE p.scope LIKE '%|Farmax%' AND o.payload IS NOT NULL""")
                 conn.executemany("UPDATE Owners SET presale_observed=1 WHERE internal_id=?",
@@ -152,7 +150,8 @@ class BackendOwnership:
                 conn.execute("""UPDATE Owners SET payload=?,source_file=?,episode=?,recorded=0,revision=revision+1
                     WHERE internal_id=?""", (encoded, source_file, episode, internal))
             else:
-                changes = receipt_changes(json.loads(original), json.loads(encoded), internal, anchor, episode)
+                changes = receipt_changes(json.loads(original), json.loads(encoded), internal, anchor, episode,
+                                          farmax=farmax)
                 if changes:
                     conn.execute("UPDATE Owners SET conflict=?,recorded=0,revision=revision+1 WHERE internal_id=?",
                                  ("Os dados originais do pedido foram alterados. Confira a origem antes de reenviar.", internal))
@@ -163,14 +162,6 @@ class BackendOwnership:
                 conn.execute("""UPDATE Owners SET presale_observed=1,recorded=0,revision=revision+1
                     WHERE internal_id=? AND presale_observed=0""", (internal,))
             return self._receipt(conn, internal)
-
-    def remember_history(self, internal, status):
-        with self._db() as conn:
-            conn.execute("INSERT OR IGNORE INTO FarmaxHistory(internal_id,status) VALUES(?,?)", (internal, status))
-
-    def historical(self, internal):
-        with self._db() as conn:
-            return bool(conn.execute("SELECT 1 FROM FarmaxHistory WHERE internal_id=?", (internal,)).fetchone())
 
     def owner(self, internal):
         with self._db() as conn:

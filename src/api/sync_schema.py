@@ -134,7 +134,6 @@ def migrate_sync_schema(conn, path):
                 decision TEXT NOT NULL, evidence TEXT NOT NULL,
                 observed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')))""")
             conn.execute("CREATE INDEX farmax_decisions ON SyncFarmaxDecisions(scope,internal_id,sequence)")
-            conn.execute("ALTER TABLE SyncEffects ADD COLUMN suspended TEXT")
         if version != SCHEMA_VERSION:
             conn.execute("PRAGMA user_version={}".format(SCHEMA_VERSION))
         conn.commit()

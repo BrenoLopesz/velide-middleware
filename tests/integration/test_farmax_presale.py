@@ -429,9 +429,7 @@ def test_existing_return_waits_quietly_then_accepts_velide_completion(tmp_path, 
         with SQLiteManager(journal.path) as db:
             db._get_conn().execute("UPDATE SyncEffects SET retry_at=0")
         updater._pump()
-        qtbot.waitUntil(lambda: not updater._busy and not service._callbacks)
-        assert attempts() == 1  # Only a changed remote target may wake this departure.
-        assert journal.get_order("123")["projection_blocker"] == "RETURN_RECORDED"
+        qtbot.waitUntil(lambda: attempts() == 2 and not updater._busy)
         assert not errors and not successes
         assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
         assert caplog.text.count("Aguardando a confirmação da entrega pelo Velide") == 1

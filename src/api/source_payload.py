@@ -57,12 +57,12 @@ def _qualified(value, internal):
             and isinstance(context.get("presale_observed", False), bool))
 
 
-def receipt_changes(before, after, internal, episode=None, observed_episode=None):
-    """Compare canonical receipts. Only qualified Farmax reads supply an episode."""
+def receipt_changes(before, after, internal, episode=None, observed_episode=None, *, farmax=False):
+    """A missing optional log is not evidence of a different sale."""
     left, right = dict(before), dict(after)
     changes = []
-    if episode or observed_episode:
-        if episode != observed_episode:
+    if farmax:
+        if "CONFLICT" in (episode, observed_episode) or (episode and observed_episode and episode != observed_episode):
             changes.append("episode")
         elif _qualified(left, internal) and _qualified(right, internal):
             for value in (left, right):

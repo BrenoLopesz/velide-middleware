@@ -2,7 +2,7 @@ from enum import Enum
 from copy import deepcopy
 import os
 from pathlib import Path
-from typing import Dict, Literal, Optional, Type, TypeVar
+from typing import Dict, Optional, Type, TypeVar
 from pydantic import BaseModel, Field, field_validator, model_validator
 import yaml
 
@@ -105,10 +105,7 @@ class ReconciliationConfig(BaseModel):
         return self
 
 class FarmaxConfig(BaseModel):
-    dispatch_mode: Literal["observe", "enforce"] = "enforce"
     dispatch_diagnostics: bool = False
-    allow_presale_dispatch: bool = False
-    future_wait_seconds: int = Field(default=0, ge=0, le=3600)
     checkout_warning_minutes: int = Field(default=30, ge=1, le=10080)
     host: str = Field(..., description="Address that host the Firebird.")
     file: str = Field(..., description="Firebird database file.")

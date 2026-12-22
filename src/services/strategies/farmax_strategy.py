@@ -72,7 +72,7 @@ class FarmaxStrategy(IConnectableStrategy):
         if self._persistence.journal:
             journal = self._persistence.journal.journal
             journal.diagnostics = farmax_config.dispatch_diagnostics
-            journal.farmax_dispatch = FarmaxDispatch(journal, farmax_repository, farmax_config)
+            journal.farmax_dispatch = FarmaxDispatch(journal, farmax_repository)
             if store:
                 store.farmax_dispatch = journal.farmax_dispatch
         self._updater = FarmaxDeliveryUpdater(

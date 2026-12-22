@@ -167,16 +167,9 @@ def test_delivery_presale_reaches_native_api_once_before_checkout_and_can_be_rem
         firebird, tmp_path, monkeypatch, qtbot, worker_event_loop_policy, retain_delivery):  # noqa: F811
     repo, engine = firebird
     with engine.begin() as conn:
-        conn.execute(text("ALTER TABLE ENTREGAS ADD ENDERECO VARCHAR(200)"))
-        conn.execute(text("ALTER TABLE ENTREGAS ADD REFERENCIA VARCHAR(100)"))
-        conn.execute(text("ALTER TABLE VENDAS ADD TEMPBAIRRO VARCHAR(100)"))
-    with engine.begin() as conn:
         conn.execute(text("DELETE FROM CAIXA"))
-        conn.execute(text("UPDATE VENDAS SET STATUS='E',CONCLUIDO='N',TIPO_VENDA='V',HORAFINAL=NULL,TEMPBAIRRO='Centro'"))
-        conn.execute(text("""UPDATE ENTREGAS SET STATUS='S',CD_ENTREGADOR=NULL,HORA_SAIDA=NULL,
-            ENDERECO='Rua A, 1',REFERENCIA='Near square'"""))
-        # The fixture header predates its triggers.
-        conn.execute(text("INSERT INTO DELIVERYLOG(CD_VENDA,ACTION) VALUES(123,'INSERT')"))
+        conn.execute(text("UPDATE VENDAS SET STATUS='E',CONCLUIDO='N',TIPO_VENDA='V',HORAFINAL=NULL"))
+        conn.execute(text("UPDATE ENTREGAS SET STATUS='S',CD_ENTREGADOR=NULL,HORA_SAIDA=NULL"))
     server, imports = NativeHttp(), []
 
     def handle(request):
@@ -202,7 +195,6 @@ def test_delivery_presale_reaches_native_api_once_before_checkout_and_can_be_rem
 
     monkeypatch.setattr(httpx, "AsyncClient", http)
     session = Session(qtbot, engine, tmp_path / "native.db", server)
-    session.journal.farmax_dispatch.config.allow_presale_dispatch = True
     poller = FarmaxDeliveryIngestor(session.repo, session.persistence)
     poller.error_occurred.connect(session.errors.append)
 

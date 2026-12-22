@@ -576,7 +576,7 @@ class FarmaxRepository:
                 raise FarmaxEvidenceError("Persisted sale-item projection does not match completion")
         return "COMPLETED_FIELDS_MATCH" if finish else "DEPARTURE_FIELDS_MATCH"
 
-    def _sale_batches(self, conn, sale_ids, include_address=False, destination=False):
+    def _sale_batches(self, conn, sale_ids, include_address=False):
         """Read complete sale groups in request order, including missing IDs."""
         ids = list(dict.fromkeys(int(normalize_farmax_id(value)) for value in sale_ids))
         for start in range(0, len(ids), 100):
@@ -597,11 +597,8 @@ class FarmaxRepository:
                            rows=sum(map(len, groups.values())), sales=len(batch), first=batch[0])
                 return groups
 
-            items = self.SALE_FIELDS + (",TEMPBAIRRO" if destination else "")
-            sales = grouped("SELECT " + items + " FROM VENDAS")
+            sales = grouped("SELECT " + self.SALE_FIELDS + " FROM VENDAS")
             fields = self.DELIVERY_FIELDS + (",ENDERECO" if include_address else "")
-            if destination:
-                fields += ",REFERENCIA"
             deliveries = grouped("SELECT " + fields + " FROM ENTREGAS")
             yield [(key, sales[key], deliveries[key]) for key in batch]
 
@@ -639,7 +636,6 @@ class FarmaxRepository:
                 for row in items or [{"cd_venda": sale_id, "status": None, "item_present": False}]:
                     try:
                         result.append(FarmaxSale.model_validate(dict(row, delivery_exists=bool(delivery_rows),
-                            delivery_status=delivery_rows[0]["status"] if complete and delivery_rows else None,
                             delivery_deleted=deleted, pending_delivery=pending and row.get("entrega") == "S",
                             evidence_complete=complete, removal_evidence=logs,
                             source_context=context, snapshot_item_count=len(items))))
@@ -651,8 +647,19 @@ class FarmaxRepository:
 
     def _check_episode(self, conn, sale_id, payload):
         expected = payload.get("farmax_episode")
-        if expected and self._episodes(conn, [sale_id]).get(sale_id) != expected:
+        if expected:
+            self.compare_episode(expected, self._episodes(conn, [sale_id]).get(sale_id))
+
+    @staticmethod
+    def compare_episode(expected, observed):
+        # Existing installations may have no retained INSERT. Deletion or
+        # multiple creations are positive evidence, not a missing optional log.
+        if "CONFLICT" in (expected, observed) or (expected and observed and expected != observed):
             raise FarmaxEvidenceError("O histórico de criação da entrega mudou. Confira a venda no Farmax.")
+
+    def check_dispatch_identity(self, internal, delivery, expected, episode):
+        self.compare_episode(episode, delivery.episode)
+        self._check_source_context(internal, delivery.source_context, expected)
 
     def _episodes(self, conn, sale_ids):
         """All numbered creation/removal evidence, independent of cursor and commit order."""
@@ -674,11 +681,13 @@ class FarmaxRepository:
                         anchors[sale] = f"{log.id}:{log.log_date.isoformat()}"
                 except ValidationError:
                     continue
+            else:
+                anchors[sale] = "CONFLICT"
         return anchors
 
-    def _detail_groups(self, conn, ids, branch, include_address, *, qualify=False, destination=False):
+    def _detail_groups(self, conn, ids, branch, include_address, *, qualify=False):
         """Contacts belong to the local branch. Keep multiple matches for review."""
-        for batch in self._sale_batches(conn, ids, include_address, destination):
+        for batch in self._sale_batches(conn, ids, include_address):
             episodes = self._episodes(conn, [key for key, _, _ in batch]) if qualify else {}
             customers = {headers[0]["cd_cliente"] for _, _, headers in batch
                          if len(headers) == 1 and headers[0]["cd_filial"] == int(branch)
@@ -724,36 +733,19 @@ class FarmaxRepository:
         with self._engine.connect() as conn:
             self._start_snapshot(conn)
             branch, street = self._detail_source(conn)
-            if self._engine.dialect.name == "sqlite":
-                metadata = """SELECT name FROM pragma_table_info('ENTREGAS') WHERE upper(name)='REFERENCIA'
-                    UNION ALL SELECT name FROM pragma_table_info('VENDAS') WHERE upper(name)='TEMPBAIRRO'"""
-            else:
-                metadata = """SELECT RDB$FIELD_NAME FROM RDB$RELATION_FIELDS
-                    WHERE (RDB$RELATION_NAME='ENTREGAS' AND RDB$FIELD_NAME='REFERENCIA')
-                    OR (RDB$RELATION_NAME='VENDAS' AND RDB$FIELD_NAME='TEMPBAIRRO')"""
-            if not street or len(conn.execute(text(metadata)).all()) != 2:
-                raise FarmaxEvidenceError("Não foi possível comparar o destino da entrega com os itens no Farmax.")
-            group, = self._detail_groups(conn, (int(internal),), branch, True, qualify=True, destination=True)
+            group, = self._detail_groups(conn, (int(internal),), branch, street, qualify=True)
             _, sales, headers, phones, episode = group
             delivery = self._delivery_row(headers, branch)
             context = self._sale_context(sales, branch, delivery)
-            def destination(value):
-                return (value or "").replace("\r\n", "\n").replace("\r", "\n")
-            for name in ("endereco", "bairro", "referencia"):
-                if any(destination(row["temp" + name]) != destination(delivery[name]) for row in sales):
-                    raise FarmaxEvidenceError("Destino divergente entre a entrega e os itens: " + name + ".")
             details = self._details(sales, delivery, phones, context, episode)
             status = delivery["status"]
             if status in ("R", "V"):
-                return details, status, False
+                return details, status
             if status != "S" or delivery["hora_saida"] is not None or delivery["hora_chegada"] is not None:
                 raise FarmaxEvidenceError("Situação, saída ou retorno incompatível com uma entrega pendente.")
-            active = self._ordinary_sale(sales)
-            if (any(row["status"] in ("I", "V") for row in sales)
-                    or any(row["entrega"] != "S" or row["concluido"] not in ("S", "N")
-                           or not row["tipo_venda"] for row in active)):
-                raise FarmaxEvidenceError("Confira a situação e a finalização dos itens no Farmax.")
-            return details, status, any(row["concluido"] == "N" for row in active)
+            # Use the same item rules as intake, including valid open pre-sales.
+            self._ordinary_sale(sales)
+            return details, status
 
     def fetch_deliveries_by_id(self, cd_vendas, pending_only=True):
         if not cd_vendas:
@@ -779,7 +771,7 @@ class FarmaxRepository:
                             self._journal.exclude_before_intake("farmax:" + normalize_farmax_id(sale_id), timestamp)
                             continue
                         if self._journal and delivery["status"] in ("R", "V"):
-                            self._journal.remember_history(str(sale_id), delivery["status"], context)
+                            self._journal.remember_history(str(sale_id), delivery["status"])
                             continue
                         if delivery["status"] != "S":
                             raise FarmaxEvidenceError("Source delivery is no longer pending")

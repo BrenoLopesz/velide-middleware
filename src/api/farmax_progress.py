@@ -18,14 +18,15 @@ def _mismatch(result, field):
 
 
 def ambiguous_positions(evidence, expected):
-    """Never pair a disappeared non-cancelled key with another position by product."""
-    if not evidence["accepted"] or not evidence.get("unknown_items") or not expected:
+    """An unresolved item cannot be identified by product at a new ORDEM."""
+    if not evidence.get("unknown_items") or not expected:
         return False
-    current = {tuple(key) for key in evidence.get("item_keys", [])}
     retained = {tuple(key) for key in expected.get("item_keys", [])}
-    products = {key[:-1] for key in current if key[-2:] not in retained}
-    return any(item["status"] == "UNKNOWN" and tuple(item["key"]) not in current
-               and tuple(item["key"][:-1]) in products for item in evidence["ledger"])
+    current = {tuple(key) for key in evidence["source_context"].get("item_keys", [])}
+    missing = retained - current
+    new_products = {product for product, _ in current - retained}
+    return any(item["status"] == "UNKNOWN" and tuple(item["key"][-2:]) in missing
+               and item["key"][-2] in new_products for item in evidence["ledger"])
 
 
 def _whole_presale(snapshot, status, concluded):

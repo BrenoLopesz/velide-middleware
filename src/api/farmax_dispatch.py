@@ -4,22 +4,16 @@ import logging
 import time
 from datetime import datetime, timezone
 
-from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from api import address_cases
-from api.source_payload import comparable_payload, receipt_changes
 from connectors.farmax.errors import FarmaxEvidenceError
-from connectors.farmax.farmax_mapper import FarmaxMapper
 from connectors.farmax.identity import normalize_farmax_id
 from utils.sync_timing import timing, trace_scope
 
 
 RECONCILE = "Envio anterior sem confirmação. Confira o histórico na conexão de origem. Não reenvie."
 HISTORY = "Saída ou retorno já registrado no Farmax. Sem novo envio."
-WAITING = ("WAIT_CHECKOUT", "WAIT_CLOCK", "WAIT_READ")
-UNSENT = (*WAITING, "RESERVED", "STAGED", "OBSERVED", "HISTORY", "REVIEW")
-MAX_READ_AGE_SECONDS = 5
 
 
 def decision(conn, scope, internal, state, **details):
@@ -33,37 +27,42 @@ def decision(conn, scope, internal, state, **details):
 def never_sent(row):
     if row["external_id"] or row["job_id"]:
         return False
-    if row["dispatch_state"] in UNSENT:
-        return True
+    if row["dispatch_state"] in ("RESERVED", "STAGED", "WAIT_READ", "HISTORY", "NOT_SENT"):
+        return not row["dispatch_started_at"]
     return (not row["dispatch_state"] and row["submission"] == "QUEUED"
             and not row["attempts"] and not row["add_attempts"] and not row["request"])
 
 
 def recovery_matches(row, state):
-    """A scoped number alone must not attach a different sale after a lost reply."""
+    """Reject contradictory identities, not optional or normalized remote fields."""
     if row["external_id"] or row["job_id"] or not row["payload"]:
-        return True  # Existing mappings/jobs have their own lifecycle, including address replacement.
-    if not row["farmax_episode"] or row["source_review"]:
+        return True
+    source = state.get("source") or {}
+    if not isinstance(source, dict):
         return False
-    source, request = state.get("source"), state.get("request")
-    if not isinstance(source, dict) or not isinstance(request, dict):
+    if (source.get("connectionId") not in (None, row["scope"].split("|")[-1])
+            or source.get("externalOrderId") not in (None, row["internal_id"])):
         return False
-    original = json.loads(row["payload"])
-    frozen = json.loads(row["request"] or "{}").get("input", {})
-    if (any(request.get(key) != frozen[key] for key in ("rawReference", "rawNeighbourhood", "rawComplemento")
-            if key in frozen) or any(source.get(key) != frozen["integration"][key]
-            for key in ("customerName", "customerContact") if key in frozen.get("integration", {}))):
+    local = json.loads(row["payload"]).get("source_context") or {}
+    remote = source.get("sourceContext") or {}
+    if not isinstance(local, dict) or not isinstance(remote, dict):
         return False
+
+    def identity(context, key):
+        value = context[key]
+        if key == "item_keys":
+            return sorted((normalize_farmax_id(product), normalize_farmax_id(position))
+                          for product, position in value)
+        if key in ("branch_id", "sale_id", "customer_id"):
+            return normalize_farmax_id(value)
+        return value
+
+    fields = ("branch_id", "sale_id", "customer_id", "sale_date", "delivery_date", "item_keys")
     try:
-        timestamp = datetime.fromisoformat(request["createdAtIntent"].replace("Z", "+00:00"))
-        created = datetime.fromisoformat(original["createdAt"].replace("Z", "+00:00"))
-    except (KeyError, AttributeError, ValueError):
+        return all(identity(remote, key) == identity(local, key) for key in fields
+                   if local.get(key) is not None and remote.get(key) is not None)
+    except (TypeError, ValueError):
         return False
-    return (source.get("connectionId") == row["scope"].split("|")[-1]
-            and source.get("externalOrderId") == row["internal_id"]
-            and source.get("sourceContext") == original.get("source_context")
-            and request.get("rawAddress") == original.get("address")
-            and created == timestamp and timestamp.tzinfo is not None)
 
 
 def park(conn, row, state, reason, **details):
@@ -77,13 +76,12 @@ def park(conn, row, state, reason, **details):
 
 
 class FarmaxDispatch:
-    def __init__(self, journal, repository, config):
+    def __init__(self, journal, repository):
         self.journal = journal
         self.repository = repository
-        self.config = config
 
     def reserve(self, conn, row):
-        """An old reservation/frozen request has no reliable 'not sent' proof."""
+        """A reservation alone is resumable; retain possible prior transmission separately."""
         if row["cancellation"] != "NONE":
             park(conn, row, "RECONCILE", RECONCILE)
             return False
@@ -92,60 +90,39 @@ class FarmaxDispatch:
                 THEN 'ACCEPTED' ELSE 'IMPORTED' END WHERE scope=? AND internal_id=?""",
                 (row["scope"], row["internal_id"]))
             return False
-        if (row["dispatch_state"] not in (None, "CORRECTION", *WAITING)
-                or not (never_sent(row) or row["dispatch_state"] == "CORRECTION")):
+        # A legacy crash during HTTP is different from a reservation interrupted
+        # before HTTP or a retry explicitly scheduled by the transport.
+        if (self.journal.profile == "legacy" and row["submission"] == "SUBMITTING"
+                and row["request"] and row["dispatch_state"] in (None, "TRANSMITTING")):
             park(conn, row, "RECONCILE", RECONCILE)
             return False
-        if self.historical(conn, row["internal_id"]):
-            park(conn, row, "HISTORY", HISTORY)
-            return False
-        conn.execute("""UPDATE SyncOrders SET dispatch_state='RESERVED',dispatch_reason=NULL,
+        # Older frozen retries have no timestamp. Keep their uncertain status
+        # across another reservation, without inventing a transmission time.
+        replay = row["request"] and not never_sent(row) and row["dispatch_state"] != "CORRECTION"
+        state = "REPLAY" if replay else "RESERVED"
+        conn.execute("""UPDATE SyncOrders SET dispatch_state=?,dispatch_reason=NULL,
             submission='SUBMITTING',attempts=attempts+1 WHERE scope=? AND internal_id=?""",
-            (row["scope"], row["internal_id"]))
-        row.update(dispatch_state="RESERVED", attempts=row["attempts"] + 1, submission="SUBMITTING")
-        decision(conn, row["scope"], row["internal_id"], "RESERVED", attempt=row["attempts"])
+            (state, row["scope"], row["internal_id"]))
+        row.update(dispatch_state=state, attempts=row["attempts"] + 1, submission="SUBMITTING")
         return True
-
-    def historical(self, conn, internal):
-        ownership = self.journal.ownership
-        return bool((ownership and ownership.registry.historical(internal)) or conn.execute(
-            "SELECT 1 FROM SyncFarmaxDecisions WHERE scope=? AND internal_id=? AND decision='HISTORY' LIMIT 1",
-            (self.journal.scope, internal)).fetchone())
 
     def evaluate(self, row):
         internal = row["internal_id"]
-        if not row["farmax_episode"]:
-            return "REVIEW", "Criação da entrega não comprovada no histórico do Farmax.", {}
         try:
-            source, status, unfinished = self.repository.dispatch_snapshot(internal)
-            order = FarmaxMapper.to_order(source)
-            observed = order.model_dump(mode="json", by_alias=True)
-            observed["internal_id"] = normalize_farmax_id(order.internal_id)
-            zone = self.journal.source_timezone
-            before = comparable_payload(json.loads(row["payload"]), zone)
-            after = comparable_payload(observed, zone)
-            changes = receipt_changes(before, after, internal, row["farmax_episode"], source.episode)
+            source, status = self.repository.dispatch_snapshot(internal)
+            original = json.loads(row["payload"])
+            expected = original.get("source_context")
+            self.repository.check_dispatch_identity(internal, source, expected, row["farmax_episode"])
+            if status in ("R", "V"):
+                return "HISTORY", HISTORY, {"status": status}
+            if source.address.strip() != original["address"].strip():
+                return "WAIT_READ", "O destino mudou após a captura. Confira a entrega no Farmax.", {}
         except FarmaxEvidenceError as error:
-            return "REVIEW", str(error), {}
-        except (ValidationError, KeyError, TypeError, ValueError):
-            return "REVIEW", "Dados incompletos ou inválidos na releitura do Farmax.", {}
+            return "WAIT_READ", str(error), {}
+        except (KeyError, TypeError, ValueError):
+            return "WAIT_READ", "Dados incompletos na releitura. Aguardando nova consulta ao Farmax.", {}
         except SQLAlchemyError:
             return "WAIT_READ", "Não foi possível reler o Farmax. Aguardando nova consulta.", {}
-        if changes:
-            return "REVIEW", "A venda mudou no Farmax. Confira os dados antes de continuar.", {
-                "changes": changes, "observed_payload": after, "episode": source.episode}
-        if status in ("R", "V"):
-            return "HISTORY", HISTORY, {"status": status}
-        if status != "S":
-            return "REVIEW", "Situação da entrega não confirmada no Farmax.", {}
-        if unfinished and not self.config.allow_presale_dispatch:
-            return "WAIT_CHECKOUT", "Aguardando a finalização da venda no caixa antes do envio.", {}
-        created = datetime.fromisoformat(before["createdAt"]).timestamp()
-        ahead = created - time.time()
-        if ahead > self.config.future_wait_seconds:
-            return "REVIEW", "Horário futuro fora do limite. Confira o relógio e a data da venda.", {"ahead": ahead}
-        if ahead > 0:
-            return "WAIT_CLOCK", "Aguardando o horário de criação informado pelo Farmax.", {"until": created}
         return "ELIGIBLE", None, {}
 
     def preflight(self, row, ready, *, staged=False):
@@ -167,28 +144,24 @@ class FarmaxDispatch:
             current = address_cases.for_dispatch(conn, rows[0])
             if (current["attempts"] != row["attempts"] or current["cancellation"] != "NONE"
                     or current["submission"] != ("ACCEPTED" if staged else "SUBMITTING")
-                    or current["dispatch_state"] != ("STAGED" if staged else "RESERVED")
+                    or current["dispatch_state"] != row["dispatch_state"]
+                    or (not staged and current["dispatch_state"] not in ("RESERVED", "REPLAY"))
                     or current["source_review"] or current["external_id"] or current["job_id"]
                     or current["payload"] != row["payload"] or current["request"] != row["request"]
                     or current["farmax_episode"] != row["farmax_episode"]
                     or not journal._executable(internal) or not ready()):
                 return False
-            if self.historical(conn, internal):
-                state, reason, facts = "HISTORY", HISTORY, {}
-            elif db.get_delivery_by_internal_id(internal) or conn.execute(
-                    "SELECT 1 FROM SyncDirtyOrders WHERE scope=? AND internal_id=?", (journal.scope, internal)).fetchone():
+            if db.get_delivery_by_internal_id(internal) or (state == "HISTORY" and not never_sent(current)):
                 state, reason, facts = "RECONCILE", RECONCILE, {}
-            elif state == "ELIGIBLE" and time.monotonic() - started > MAX_READ_AGE_SECONDS:
-                state, reason = "WAIT_READ", "Leitura desatualizada. Aguardando nova consulta ao Farmax."
-            if self.config.dispatch_mode == "observe":
-                park(conn, row, "OBSERVED", "Modo de observação. Sem envio ao Velide.",
-                     proposed=state, proposed_reason=reason, **facts)
-            elif state in WAITING:
-                retry = facts.get("until", time.time() + min(900, 30 * 2 ** min(row["attempts"] - 1, 5)))
+            elif conn.execute("SELECT 1 FROM SyncDirtyOrders WHERE scope=? AND internal_id=?",
+                              (journal.scope, internal)).fetchone():
+                state, reason = "WAIT_READ", "Aguardando a consulta do pedido no Velide."
+            if state == "WAIT_READ":
+                retry = time.time() + min(900, 30 * 2 ** min(max(0, row["attempts"] - 1), 5))
+                waiting = current["dispatch_state"] if staged or current["dispatch_state"] == "REPLAY" else state
                 conn.execute("""UPDATE SyncOrders SET submission=?,dispatch_state=?,dispatch_reason=?,retry_at=?
                     WHERE scope=? AND internal_id=?""", ("ACCEPTED" if staged else "QUEUED",
-                    "STAGED" if staged else state, reason, retry, journal.scope, internal))
-                decision(conn, journal.scope, internal, state, attempt=row["attempts"], **facts)
+                    waiting, reason, retry, journal.scope, internal))
             elif state != "ELIGIBLE":
                 park(conn, row, state, reason, **facts)
             else:
@@ -199,23 +172,21 @@ class FarmaxDispatch:
                     (datetime.now(timezone.utc).isoformat(), journal.scope, internal))
                 decision(conn, journal.scope, internal, "TRANSMITTING", attempt=row["attempts"])
                 authorized = True
-        # A stalled FULL commit or an invalidated session must not turn a
-        # stale snapshot into permission. Its intent remains uncertain.
-        return authorized and ready() and time.monotonic() - started <= MAX_READ_AGE_SECONDS
+        if not authorized or ready():
+            return authorized
+        # Session changed while committing, before the caller could use the
+        # permission. Undo only this reservation, never a concurrent result.
+        with journal._db() as db:
+            db._get_conn().execute("""UPDATE SyncOrders SET dispatch_state=?,dispatch_started_at=?,
+                add_attempts=MAX(0,add_attempts-1) WHERE scope=? AND internal_id=? AND attempts=?
+                AND dispatch_state='TRANSMITTING' AND external_id IS NULL AND job_id IS NULL""",
+                (row["dispatch_state"], row["dispatch_started_at"], journal.scope, internal, row["attempts"]))
+        return False
 
     def staged_preflight(self, internal, frozen, ready):
         """The optional scoped history worker owns the POST after the durable handoff."""
         row = self.journal.get_order(internal)
-        if not row or json.loads(row["request"] or "{}") != frozen or row["retry_at"] > time.time():
-            return False
-        if row["dispatch_state"] != "STAGED":
-            if row["submission"] == "ACCEPTED" and not row["external_id"] and not row["job_id"]:
-                with self.journal._db() as db:
-                    conn = db._get_conn()
-                    current = self.journal._rows(conn, """SELECT * FROM SyncOrders WHERE scope=? AND internal_id=?
-                        AND submission='ACCEPTED' AND external_id IS NULL AND job_id IS NULL
-                        AND dispatch_state IS ? AND request=?""", (internal, row["dispatch_state"], row["request"]))
-                    if current:
-                        park(conn, current[0], "RECONCILE", RECONCILE)
+        if (not row or row["submission"] != "ACCEPTED" or row["cancellation"] != "NONE"
+                or json.loads(row["request"] or "{}") != frozen or row["retry_at"] > time.time()):
             return False
         return self.preflight(row, ready, staged=True)

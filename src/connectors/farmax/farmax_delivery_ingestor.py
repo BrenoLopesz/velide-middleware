@@ -219,7 +219,7 @@ class FarmaxDeliveryIngestor(QObject):
             self._pending_sale_ids.extend(int(payload["sale_id"]) for _, payload in inserted)
             self._poll_logs()
 
-        self._journal.submit("observe_source", observations, None, True, cycle=self._cycle, success=self._guard(recorded),
+        self._journal.submit("observe_source", observations, None, True, ids, cycle=self._cycle, success=self._guard(recorded),
                              failure=self._guard(self._on_poll_error))
 
     def _known_source_id(self, sale_id):

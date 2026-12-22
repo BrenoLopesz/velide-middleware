@@ -212,12 +212,10 @@ class RecoveryStore:
                 "SELECT variables,response FROM IntegrationImportIntent WHERE internal_id=?",
                 (internal_id,),
             ).fetchone()
+            expected = dict(request, merchantId=self.scope[0],
+                            idempotencyKey="import:" + digest(self.scope + [internal_id]))
             if row:
                 frozen, response = json.loads(row[0]), json.loads(row[1]) if row[1] else None
-                if journal_claim and getattr(self, "farmax_dispatch", None):
-                    # The only valid handoff creates both receipts atomically.
-                    # An older intent may have reached the server before upgrade.
-                    raise RecoveryBlocked("An existing Farmax import requires reconciliation")
                 if response:
                     if journal_claim:
                         raise RecoveryBlocked("Journal claim conflicts with an existing import receipt")
@@ -230,22 +228,24 @@ class RecoveryStore:
                     return frozen, response
                 if frozen.get("protocol") != "import-delivery-v1":
                     raise RecoveryBlocked("Legacy import requires evidence-based upgrade")
+                if journal_claim and getattr(self, "farmax_dispatch", None):
+                    # An older scoped intent can resume only as the same command.
+                    # It may already have reached the server before this handoff.
+                    if frozen["input"] != expected:
+                        raise RecoveryBlocked("A different Farmax import requires reconciliation")
             else:
                 if mapping:
                     raise RecoveryBlocked("Existing mapping forbids another import")
-                frozen = dict(protocol="import-delivery-v1", input=dict(
-                    request, merchantId=self.scope[0],
-                    idempotencyKey="import:" + digest(self.scope + [internal_id]),
-                ))
+                frozen = dict(protocol="import-delivery-v1", input=expected)
                 db.execute("INSERT INTO IntegrationImportIntent VALUES(?,?,NULL)",
                            (internal_id, canonical(frozen)))
                 db.execute("INSERT INTO IntegrationImportJob VALUES(?,NULL,'UNSENT',NULL)",
                            (internal_id,))
             if journal_claim:
                 db.execute("""UPDATE SyncOrders SET request=?,
-                    dispatch_state=CASE WHEN dispatch_state='RESERVED' THEN 'STAGED' ELSE dispatch_state END
+                    dispatch_state=CASE WHEN dispatch_state='RESERVED' THEN ? ELSE dispatch_state END
                     WHERE scope=? AND internal_id=?""",
-                           (canonical(frozen), scope, internal_identity(internal_id)))
+                           (canonical(frozen), "REPLAY" if row else "STAGED", scope, internal_identity(internal_id)))
             return frozen, None
 
     @staticmethod

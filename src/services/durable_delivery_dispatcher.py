@@ -434,8 +434,13 @@ class DurableDeliveryDispatcher(QObject):
             args += (error["code"],)
         if error["retryable"]:
             config = config or self.gateway.config
+            # Only this reservation is known not to have reached HTTP. A
+            # connect failure on a replay cannot rule out an earlier import.
+            code = error.get("code")
+            if error.get("not_sent") and row.get("dispatch_state") == "RESERVED" and not row.get("dispatch_started_at"):
+                code = "NOT_SENT"
             args += (max(1, config.add_delivery_max_retries), config.add_delivery_initial_delay,
-                     config.add_delivery_backoff_factor, error.get("code"))
+                     config.add_delivery_backoff_factor, code)
         self.journal.submit(method, *args, success=committed, failure=lambda message: self._storage_error(message, ticket))
 
     def _release(self, ticket):

@@ -263,19 +263,13 @@ def test_farmax_dashboard_omits_rejected_addresses_and_keeps_monitoring(
         # Reject a live order while another is queued behind it. Removing a row
         # must not redirect subsequent updates or context-menu actions.
         with engine.begin() as conn:
-            conn.execute(text("ALTER TABLE ENTREGAS ADD ENDERECO TEXT"))
-            conn.execute(text("ALTER TABLE ENTREGAS ADD REFERENCIA TEXT"))
-            conn.execute(text("ALTER TABLE VENDAS ADD TEMPBAIRRO TEXT"))
             for key in (125, 126):
                 conn.execute(text("""INSERT INTO ENTREGAS(CD_VENDA,CD_FILIAL,CD_CLIENTE,NOME,BAIRRO,DATA,
-                    STATUS,ENDERECO,REFERENCIA) VALUES(:key,1,10,'Fixture','Centro','2025-11-11','S',
-                    'Rua A, 1','Near square')"""), {"key": key})
+                    STATUS) VALUES(:key,1,10,'Fixture','Centro','2025-11-11','S')"""), {"key": key})
                 conn.execute(text("""INSERT INTO VENDAS(CD_VENDA,CD_FILIAL,CD_CLIENTE,ID_PRODUTO,ORDEM,DATA_CAIXA,
-                    HORA,TEMPENDERECO,TEMPREFERENCIA,TEMPBAIRRO,STATUS,CONCLUIDO,ENTREGA,TIPO_VENDA)
-                    VALUES(:key,1,10,101,1,'2025-11-11','11:00:00','Rua A, 1','Near square','Centro','S','S','S','V')"""),
+                    HORA,TEMPENDERECO,TEMPREFERENCIA,STATUS,CONCLUIDO,ENTREGA,TIPO_VENDA)
+                    VALUES(:key,1,10,101,1,'2025-11-11','11:00:00','Rua A, 1','Near square','S','S','S','V')"""),
                     {"key": key})
-                conn.execute(text("INSERT INTO DELIVERYLOG VALUES(:key,:key,'INSERT','2025-11-11 11:00:00')"),
-                             {"key": key})
         for key in ("125", "126"):
             assert tracking.reserve_id(key)
             live, = repo.fetch_deliveries_by_id((int(key),))

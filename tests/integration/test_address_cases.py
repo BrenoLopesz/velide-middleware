@@ -173,17 +173,18 @@ def test_cancel_before_first_corrected_send_never_recovers_the_refusal(rejected)
 def test_v8_hidden_rejection_is_backfilled_once_without_replay(rejected):
     journal, _, _ = rejected
     with sqlite3.connect(journal.path) as db:
-        db.executescript("""
+        # Rebuild the pre-v10 shape without ALTER ... DROP COLUMN (SQLite 3.28).
+        columns = [row[1] for row in db.execute("PRAGMA table_info(SyncOrders)")]
+        retained = ",".join(columns[:columns.index("farmax_episode")])
+        db.executescript(f"""
             DROP TABLE SyncFarmaxDecisions;
-            ALTER TABLE SyncOrders DROP COLUMN farmax_episode;
-            ALTER TABLE SyncOrders DROP COLUMN presale_observed;
-            ALTER TABLE SyncOrders DROP COLUMN dispatch_state;
-            ALTER TABLE SyncOrders DROP COLUMN dispatch_reason;
-            ALTER TABLE SyncOrders DROP COLUMN dispatch_started_at;
-            ALTER TABLE SyncEffects DROP COLUMN suspended;
             DROP TRIGGER address_case_linked;
             DROP TABLE SyncAddressEvents;
             DROP TABLE SyncAddressCases;
+            CREATE TABLE OldOrders AS SELECT {retained} FROM SyncOrders;
+            DROP TABLE SyncOrders;
+            ALTER TABLE OldOrders RENAME TO SyncOrders;
+            CREATE UNIQUE INDEX original_orders ON SyncOrders(scope,internal_id);
             PRAGMA user_version=8;
         """)
     assert journal.address_history()[0]["case_state"] == "PENDING"

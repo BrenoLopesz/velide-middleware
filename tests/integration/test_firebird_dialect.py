@@ -65,19 +65,19 @@ def test_dispatch_reads_one_committed_episode_then_rechecks_from_another_connect
         conn.execute(text("UPDATE ENTREGAS SET STATUS='S',HORA_SAIDA=NULL,ENDERECO='Rua A, 1',REFERENCIA='Near square'"))
         conn.execute(text("UPDATE VENDAS SET TEMPBAIRRO='Centro',STATUS='E',CONCLUIDO='N'"))
         conn.execute(text("INSERT INTO DELIVERYLOG(CD_VENDA,ACTION) VALUES(123,'INSERT')"))
-    original, state, unfinished = repo.dispatch_snapshot("123")
-    assert original.episode and state == "S" and unfinished
+    original, state = repo.dispatch_snapshot("123")
+    assert original.episode and state == "S" and original.source_context["presale_observed"]
     with engine.connect() as writer:
         writer.execute(text("UPDATE ENTREGAS SET STATUS='R',HORA_SAIDA='12:00:00'"))
         assert repo.dispatch_snapshot("123")[1] == "S"
         writer.rollback()
         writer.execute(text("UPDATE VENDAS SET STATUS='S'"))
         writer.commit()
-        assert repo.dispatch_snapshot("123")[1:] == ("S", True)
+        assert repo.dispatch_snapshot("123")[1] == "S"
         writer.execute(text("UPDATE VENDAS SET CONCLUIDO='S'"))
         writer.commit()
-        closed, state, unfinished = repo.dispatch_snapshot("123")
-        assert closed.episode == original.episode and state == "S" and not unfinished
+        closed, state = repo.dispatch_snapshot("123")
+        assert closed.episode == original.episode and state == "S" and "presale_observed" not in closed.source_context
         writer.execute(text("UPDATE ENTREGAS SET STATUS='R',HORA_SAIDA='12:00:00'"))
         writer.commit()
         assert repo.dispatch_snapshot("123")[1] == "R"
@@ -88,7 +88,9 @@ def test_dispatch_reads_one_committed_episode_then_rechecks_from_another_connect
         writer.execute(text("""INSERT INTO ENTREGAS(CD_VENDA,CD_FILIAL,CD_CLIENTE,NOME,DATA,STATUS,ENDERECO,BAIRRO,REFERENCIA)
             VALUES(123,1,10,'Fixture','2026-11-11','S','Rua A, 1','Centro','Near square')"""))
         writer.commit()
-        assert not repo.dispatch_snapshot("123")[0].episode
+        recreated, _ = repo.dispatch_snapshot("123")
+        with pytest.raises(ValueError, match="histórico"):
+            repo.check_dispatch_identity("123", recreated, original.source_context, original.episode)
 
 
 def test_observation_fires_no_delivery_or_sale_triggers(firebird):
