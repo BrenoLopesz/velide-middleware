@@ -162,6 +162,9 @@ def test_firebird_dispatch_restart_confirms_receipt_without_current_courier(fire
     with store.transaction() as db:
         store.save_effect(db, "installation", "1", source_event, dispatch)
     engine = firebird._engine
+    # Fail the actual business commit, after installation of the item ledger.
+    from connectors.farmax.projection_ledger import ProjectionLedger
+    ProjectionLedger(engine).ensure()
     real_commit = engine.dialect.do_commit
 
     def lost_reply(connection):
@@ -193,6 +196,87 @@ def test_firebird_rollback_removes_receipt_and_business_writes(firebird):
         assert db.execute(text("SELECT COUNT(*) FROM VELIDE_EFFECT_RECEIPTS")).scalar() == 0
         assert db.execute(text("SELECT COUNT(*) FROM TEST_WRITES")).scalar() == 0
         assert db.execute(text("SELECT STATUS FROM ENTREGAS")).scalar() == "R"
+
+
+def test_corrections_after_ack_use_original_times_and_preserve_commercial_fields(tmp_path, firebird):
+    import asyncio
+    from api.sqlite_manager import SQLiteManager, DeliveryStatus
+    from connectors.farmax.farmax_delivery_updater import FarmaxDeliveryUpdater
+    from services.integration_recovery import JointRecovery, RecoveryStore
+
+    path = str(tmp_path / "correct.db")
+    store = RecoveryStore(path, "merchant", "Farmax", "1")
+    with SQLiteManager(path) as db:
+        db.add_delivery_mapping("delivery", "1", DeliveryStatus.ADDED)
+        db.add_mapping("courier", "42")
+    store.establish_execution_checkpoint("delivery", None, "fixture:no-prior-effects")
+    engine = firebird._engine
+    with engine.begin() as db:
+        db.execute(text("UPDATE ENTREGAS SET STATUS='S',CD_ENTREGADOR=NULL,HORA_SAIDA=NULL"))
+        db.execute(text("DELETE FROM TEST_WRITES"))
+    start = "2026-11-11T12:00:00-03:00"
+    end = "2026-11-11T13:00:00-03:00"
+
+    class Snapshot:
+        def __init__(self, number, status, direction=None, event=None):
+            self.head = str(number)
+            self.state = dict(deliveryId="delivery", status=status, outcomeReconciliationId=None,
+                              fulfilledByCourierId=None, execution=None)
+            if status != "PENDING":
+                finished = status == "COMPLETED"
+                self.state["execution"] = dict(
+                    executionId="start", routeId="route", courierId="courier",
+                    action="ROUTE_COMPLETED" if finished else "ROUTE_STARTED",
+                    eventId="end" if finished else "start", archiveSequence="4" if finished else "1",
+                    startedAt=start, occurredAt=end if finished else start)
+            if direction:
+                self.state["logisticsCorrection"] = dict(
+                    sequence=self.head, direction=direction, status=status, current=True,
+                    routeId=None if direction == "REOPEN" else "route")
+            self.events = []
+            if event:
+                facts = self.state["execution"]
+                change = dict(type=event, occurredAt=facts["occurredAt"], courierId="courier")
+                if status == "COMPLETED":
+                    change["startedAt"] = start
+                self.events.append(dict(eventId=facts["eventId"], deliveryId="delivery", sourceKind="ROUTE",
+                                        origin="CONVENTIONAL", routeId="route", executionId="start",
+                                        publication=self.head, archiveSequence=self.head, effectOrder=number,
+                                        effects=[change]))
+
+        async def reconciliation_changes(self, *args):
+            return dict(archiveInstallationId="install", snapshotSequence=self.head, coverageComplete=True,
+                        exhausted=True, nextCursor=self.head, items=[])
+
+        async def history_entity_events(self, delivery, cursor, frontier, limit):
+            return dict(await self.reconciliation_changes(), state=self.state,
+                        items=[] if cursor == self.head else self.events)
+
+    def recover(snapshot, expected, count):
+        for _ in range(2):
+            restarted = RecoveryStore(path, "merchant", "Farmax", "1")
+            asyncio.run(JointRecovery(restarted, snapshot).run())
+            restarted.dispatch(FarmaxDeliveryUpdater(firebird, None, path))
+            assert not restarted.pending()
+            with engine.connect() as db:
+                assert db.execute(text("SELECT STATUS,CD_ENTREGADOR,HORA_SAIDA,HORA_CHEGADA FROM ENTREGAS")).one() == expected
+                assert db.execute(text("SELECT COUNT(*) FROM VELIDE_EFFECT_RECEIPTS")).scalar() == count
+                assert db.execute(text("SELECT STATUS,CHEQUE,CONCLUIDO,PRECO_TOTAL FROM VENDAS ORDER BY ORDEM")).all() == [
+                    ("V" if expected[0] == "V" else "S", "retained", "S", price) for price in (10, 20)]
+
+    transit, pending = ("R", 42, time(12), None), ("S", None, None, None)
+    done = ("V", 42, time(12), time(13))
+    recover(Snapshot(1, "IN_TRANSIT", event="START_ROUTE"), transit, 1)
+    with engine.begin() as db:
+        db.execute(text("UPDATE ENTREGAS SET STATUS='V',HORA_CHEGADA='12:55:00',CD_ENTREGADOR=5"))
+    recover(Snapshot(2, "PENDING", "UNDO"), pending, 2)
+    recover(Snapshot(3, "IN_TRANSIT", "REDO"), transit, 3)
+    recover(Snapshot(4, "COMPLETED", event="COMPLETE_DELIVERY"), done, 4)
+    recover(Snapshot(5, "IN_TRANSIT", "UNDO"), transit, 5)
+    recover(Snapshot(6, "COMPLETED", "REDO"), done, 6)
+    recover(Snapshot(7, "PENDING", "REOPEN"), pending, 7)
+    with engine.connect() as db:
+        assert db.execute(text("SELECT COUNT(*) FROM TEST_WRITES")).scalar() == 8
 
 
 @pytest.mark.parametrize("status", ["E", "P"])
