@@ -24,6 +24,10 @@ class MappingUnavailable(RecoveryBlocked):
     """Missing evidence specific to one delivery, independent of shared coverage."""
 
 
+class CorrectionReviewRequired(MappingUnavailable):
+    """An older consumer advanced past a correction without recording its disposition."""
+
+
 class RecoveryDeferred(RecoveryBlocked):
     """No ERP transaction was committed. Retry this sale on a later pass."""
 
@@ -40,7 +44,7 @@ def digest(value):
     return hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()
 
 
-def internal_identity(value):
+def internal_identity(value) -> str:
     try:
         number = Decimal(str(value))
         if number.is_finite() and number == number.to_integral_value():
@@ -431,7 +435,7 @@ class RecoveryStore:
             raise RecoveryBlocked("Immutable event identity changed")
         db.execute("INSERT OR IGNORE INTO IntegrationEvent VALUES(?,?,?,?,?)", identity + (data,))
 
-    def correct_execution(self, db, installation, frontier, state, internal_id, baseline=None):
+    def correct_execution(self, db, installation, frontier, state, internal_id, baseline=None, review=None):
         """Fence obsolete work and queue the recorded target in the cursor transaction.
 
         A correction has its own immutable identity. The original event may
@@ -439,9 +443,15 @@ class RecoveryStore:
         reached the ERP. Keep all three cases distinct from a new trip.
         """
         correction = state.get("logisticsCorrection")
-        if not correction:
-            return
         delivery_id = state["deliveryId"]
+        if review is not None and (not correction or review["sequence"] != correction["sequence"]
+                                   or not correction["current"]):
+            raise RecoveryBlocked("Reviewed correction is no longer current")
+        if not correction:
+            if db.execute("SELECT 1 FROM IntegrationEffectWait w JOIN IntegrationEffect e USING(effect_key) "
+                          "WHERE e.delivery_id=? AND w.kind='CORRECTION_REVIEW'", (delivery_id,)).fetchone():
+                raise CorrectionReviewRequired("Missing previously detected delivery correction: " + delivery_id)
+            return
         cut = correction.get("sequence")
         direction = correction.get("direction")
         route = correction.get("routeId")
@@ -458,8 +468,7 @@ class RecoveryStore:
         if baseline is None:
             row = db.execute("SELECT frontier FROM IntegrationBaseline WHERE delivery_id=?", (delivery_id,)).fetchone()
             baseline = row[0] if row else None
-        if baseline is not None and sequence(cut) <= sequence(baseline):
-            return
+        advanced = False
         if previous and sequence(previous[0]) >= sequence(cut):
             known = json.loads(previous[1]).get("logisticsCorrection")
             if known and known.get("sequence") == cut:
@@ -470,10 +479,15 @@ class RecoveryStore:
                 return
             # A pre-upgrade checkpoint may have swallowed the correction.
             # Never replay a historical command over later ERP edits blindly.
-            if not known and correction["current"]:
-                raise RecoveryBlocked("Review pre-upgrade delivery correction at " + cut + ": " + delivery_id)
+            advanced = not known and correction["current"]
+            if advanced and review is None:
+                raise CorrectionReviewRequired("Review pre-upgrade delivery correction at " + cut + ": " + delivery_id)
+        if review is not None and not advanced:
+            raise RecoveryBlocked("Review requires a pre-upgrade delivery checkpoint")
+        if baseline is not None and sequence(cut) <= sequence(baseline) and not advanced:
+            return
 
-        sent = baseline is not None
+        sent = baseline is not None or advanced
         older = db.execute(
             "SELECT e.effect_key,e.frontier,e.state,e.payload FROM IntegrationEffect e "
             "WHERE e.delivery_id=? AND NOT EXISTS "
@@ -491,7 +505,10 @@ class RecoveryStore:
             sent |= disposition in ("confirmed", "inflight")
             if disposition != "confirmed":
                 db.execute("INSERT INTO IntegrationSuperseded VALUES(?,?)", (key, canonical(correction)))
-        if not correction["current"] or state.get("deletedAt"):
+                db.execute("DELETE FROM IntegrationEffectWait WHERE effect_key=?", (key,))
+        db.execute("DELETE FROM IntegrationEffectWait WHERE kind='CORRECTION_REVIEW' AND "
+                   "effect_key IN (SELECT effect_key FROM IntegrationEffect WHERE delivery_id=?)", (delivery_id,))
+        if not correction["current"] or state.get("deletedAt") or (review and review["disposition"] == "PRESERVE"):
             return
         if state.get("outcomeReconciliationId") or target != state["status"]:
             raise RecoveryBlocked("Correction conflicts with the authoritative delivery state")
@@ -629,6 +646,11 @@ class RecoveryStore:
         """
         with (self.transaction() if connection is None else nullcontext(connection)) as db:
             pending = self.pending(db)
+            # A partial reversal has a committed receipt. Show the limitation
+            # after restart, without scheduling any more writes for that action.
+            pending.extend(json.loads(body) for body, in db.execute(
+                "SELECT e.payload FROM IntegrationEffectWait w JOIN IntegrationEffect e USING(effect_key) "
+                "WHERE w.kind='PARTIAL' AND e.state='confirmed'"))
             waits = {key: dict(kind=kind, reason=reason, since=since, state=state)
                      for key, kind, reason, since, state in db.execute(
                          "SELECT w.effect_key,w.kind,w.reason,w.since,e.state "
@@ -655,7 +677,7 @@ class RecoveryStore:
         rows = db.execute(
             "SELECT e.effect_key,e.frontier,e.ordinal,e.payload,e.state,l.disposition "
             "FROM IntegrationEffect e LEFT JOIN IntegrationLegacyEffectEvidence l "
-            "ON l.effect_key=e.effect_key"
+            "ON l.effect_key=e.effect_key WHERE e.effect_key NOT IN (SELECT effect_key FROM IntegrationSuperseded)"
         ).fetchall()
         records, latest_sent, positions, installations = [], {}, {}, {}
         for key, frontier, ordinal, payload, state, disposition in rows:
@@ -686,30 +708,38 @@ class RecoveryStore:
             return
         with self.transaction() as db:
             verification_only = self.unsafe_effect_writes(db)
+            held = {key for key, in db.execute(
+                "SELECT effect_key FROM IntegrationEffectWait WHERE kind='CORRECTION_REVIEW'")}
         deferred = set()
         blocked = None
         for effect in pending:
             target = internal_identity(effect["internalId"])
             if target in deferred:
                 continue  # do not let a later execution overtake a waiting sale
+            if effect["effectKey"] in held:
+                blocked = blocked or CorrectionReviewRequired("Review pre-upgrade delivery correction: " + target)
+                deferred.add(target)
+                continue
             with self.transaction() as db:
                 legacy = db.execute(
                     "SELECT disposition FROM IntegrationLegacyEffectEvidence WHERE effect_key=?",
                     (effect["effectKey"],),
                 ).fetchone()
-            if effect["effectKey"] in verification_only:
-                # A matching old receipt confirms coverage without replaying the
-                # destructive UPDATE. No receipt leaves the obligation pending.
-                if connector.verify_effect(effect) is not True:
-                    raise RecoveryBlocked(
-                        "Unsafe ERP effect order: " + effect["effectKey"]
-                        + " requires a matching receipt or reviewed legacy evidence"
-                    )
-            elif legacy and legacy[0] == "UNCERTAIN":
-                # A legacy writer may have committed without our transactional ledger.
-                # Absence of a new receipt does not authorize repeating that old write.
-                if connector.verify_effect(effect) is not True:
-                    raise RecoveryBlocked("Uncertain legacy ERP effect needs verified evidence")
+            outcome = None
+            if effect["effectKey"] in verification_only or (legacy and legacy[0] == "UNCERTAIN"):
+                # A missing old receipt cannot authorize a second write.
+                try:
+                    if connector.verify_effect(effect) is not True:
+                        if legacy and legacy[0] == "UNCERTAIN":
+                            raise RecoveryBlocked("Uncertain legacy ERP effect needs verified evidence")
+                        raise RecoveryBlocked(
+                            "Unsafe ERP effect order: " + effect["effectKey"]
+                            + " requires a matching receipt or reviewed legacy evidence"
+                        )
+                except RecoveryBlocked as error:
+                    blocked = blocked or error
+                    deferred.add(target)
+                    continue
             else:
                 with self.transaction() as db:
                     db.execute(
@@ -717,7 +747,7 @@ class RecoveryStore:
                         "WHERE effect_key=? AND state<>'confirmed'", (effect["effectKey"],)
                     )
                 try:
-                    connector.apply_effect(effect)
+                    outcome = connector.apply_effect(effect)
                 except RecoveryDeferred as error:
                     deferred.add(target)
                     with self.transaction() as db:
@@ -739,7 +769,14 @@ class RecoveryStore:
                     "UPDATE IntegrationEffect SET state='confirmed' WHERE effect_key=?",
                     (effect["effectKey"],),
                 )
-                db.execute("DELETE FROM IntegrationEffectWait WHERE effect_key=?", (effect["effectKey"],))
+                db.execute("DELETE FROM IntegrationEffectWait WHERE effect_key=? OR "
+                           "(kind='PARTIAL' AND effect_key IN (SELECT effect_key FROM IntegrationEffect "
+                           "WHERE delivery_id=?))", (effect["effectKey"], effect["deliveryId"]))
+                if outcome == "PARTIAL":
+                    db.execute("INSERT INTO IntegrationEffectWait VALUES(?,?,?,?)", (
+                        effect["effectKey"], "PARTIAL",
+                        "Entrega atualizada. Itens sem comprovação de alteração pelo Velide foram preservados.",
+                        time.time()))
         if blocked:
             raise blocked
 
@@ -854,6 +891,7 @@ class JointRecovery:
             raise RecoveryBlocked("Invalid administrative feed")
         rows = self.store.recovery_mappings()
         mappings = [(delivery, internal) for delivery, internal, _, _ in rows]
+        reviews = []
         # Reuse one open database, never a transaction across an HTTP await.
         # SQLiteManager rolls back the current delivery if a write fails.
         with self.store.connection() as db:
@@ -869,7 +907,23 @@ class JointRecovery:
                         raise RecoveryBlocked("Administrative commercial effect rejected")
                     for effect in event["effects"]:
                         self.store.save_effect(db, current_installation, internal_id, event, effect)
-                self.store.correct_execution(db, current_installation, frontier, state, internal_id)
+                try:
+                    self.store.correct_execution(db, current_installation, frontier, state, internal_id)
+                except CorrectionReviewRequired as error:
+                    # RecoveryWorker dispatches previously committed work even
+                    # after a failed read. Fence this sale durably before that
+                    # retry, without claiming any new event or cursor coverage.
+                    db.rollback()
+                    db.execute("BEGIN IMMEDIATE")
+                    db.execute(
+                        "INSERT INTO IntegrationEffectWait SELECT effect_key,'CORRECTION_REVIEW',?,? "
+                        "FROM IntegrationEffect WHERE delivery_id=? AND state<>'confirmed' "
+                        "AND effect_key NOT IN (SELECT effect_key FROM IntegrationSuperseded) "
+                        "ON CONFLICT(effect_key) DO UPDATE SET kind=excluded.kind,reason=excluded.reason",
+                        (str(error), time.time(), delivery_id))
+                    db.commit()
+                    reviews.append(str(error))
+                    continue
                 self.store.apply_projection(db, current_installation, frontier, state)
                 saved = db.execute(
                     """UPDATE IntegrationExecution SET cursor=? WHERE delivery_id=? AND cursor IS ?
@@ -880,6 +934,8 @@ class JointRecovery:
                 if saved.rowcount != 1:
                     raise RecoveryBlocked("Execution checkpoint or mapping changed during recovery")
                 db.commit()
+        if reviews:
+            raise CorrectionReviewRequired("; ".join(reviews))
         # Admin cursor never claims conventional coverage. Each delivery has its own
         # execution checkpoint committed with events, consolidated state and outbox.
         with self.store.transaction() as db:

@@ -151,6 +151,9 @@ def map_db_status_to_ui(db_status: DeliveryStatus) -> DeliveryRowStatus:
 
 def scoped_effect_status(sale, remote, effect, warning_minutes):
     """Show the Velide outcome alongside the first outstanding ERP operation."""
+    if effect.get("kind") in ("CORRECTION_REVIEW", "PARTIAL"):
+        status = (DeliveryRowStatus.PARTIAL if effect["kind"] == "PARTIAL" else DeliveryRowStatus.REVIEW)
+        return status, f"Pedido {sale} · Velide: {remote.value}. Farmax: {effect['reason']}"
     operation = {"COMPLETE_DELIVERY": "retorno", "START_ROUTE": "saída"}.get(
         effect["operation"], "atualização")
     if effect["occurred_at"]:
@@ -301,7 +304,7 @@ def sync_row_status(row) -> DeliveryRowStatus:
     evidence = delivery_evidence(remote)
     if evidence.error:
         return DeliveryRowStatus.REVIEW
-    if evidence.administrative:
+    if evidence.administrative and evidence.status is not None:
         return map_db_status_to_ui(evidence.status)
     if row.get("projection_blocker") == "MAPPING_MISSING":
         return DeliveryRowStatus.LINK_COURIER

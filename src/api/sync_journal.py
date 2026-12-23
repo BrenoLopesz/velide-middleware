@@ -5,7 +5,7 @@ import logging
 import os
 import uuid
 from datetime import datetime
-from typing import NamedTuple, Optional
+from typing import Dict, NamedTuple, Optional
 from hashlib import sha256
 from threading import RLock, Lock
 from contextlib import contextmanager, nullcontext
@@ -21,7 +21,7 @@ from utils.sync_timing import timing
 from connectors.farmax.errors import FarmaxEvidenceError, FarmaxMappingMissing
 
 
-_journal_locks = {}
+_journal_locks: Dict[str, RLock] = {}
 _journal_locks_guard = Lock()
 
 
@@ -1143,16 +1143,17 @@ class SyncJournal:
             prior = json.loads(existing[3]) if existing else {}
             effect["initial_projection"] = (not existing or (
                 existing[1] != "ACKNOWLEDGED" and prior.get("initial_projection", True)))
-            if (previous_state.get("found") and not previous_state.get("deleted")
+            if (previous_state.get("found")
                     and state.get("deliveryId") and previous_state.get("deliveryId") == state["deliveryId"]
-                    and previous_facts["deliveryStatus"] in ("PENDING", "IN_TRANSIT", "COMPLETED", "INDETERMINATE")
+                    and (previous_state.get("deleted") or previous_facts["deliveryStatus"] in (
+                        "PENDING", "IN_TRANSIT", "COMPLETED", "INDETERMINATE", "CANCELLED"))
                     and not row["authority_conflict_revision"]):
                 # A retained projection can predate a whole administrative
                 # episode, or never have existed. Compare the accepted state
                 # too, including when both sides of a correction arrived offline.
                 changed = transition is not None and row["remote_revision"] is not None and (
                     int(transition) > int(row["remote_revision"]))
-                if changed or previous_facts["deliveryStatus"] != status:
+                if changed or previous_state.get("deleted") or previous_facts["deliveryStatus"] != status:
                     effect["route_action"] = True
                 elif existing:
                     self._route_action(effect, prior, existing[1])

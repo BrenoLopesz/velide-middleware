@@ -48,6 +48,9 @@ class FarmaxDeliveryUpdater(QObject):
         # Confirm an uncertain committed dispatch before consulting today's roster.
         # Its courier mapping may have been removed since the original write.
         if self.verify_effect(effect) is True:
+            outcome = self._repository.integration_projection_outcome(effect)
+            if outcome == "PARTIAL":
+                return outcome
             self.update_success.emit(effect["internalId"], effect["type"])
             return
         driver_id = None
@@ -56,9 +59,11 @@ class FarmaxDeliveryUpdater(QObject):
                 driver_id = db.get_local_id(effect["courierId"])
             if not driver_id:
                 raise RecoveryBlocked("Recorded courier has no durable Farmax mapping")
-        self._repository.apply_integration_effect(
+        outcome = self._repository.apply_integration_effect(
             effect, driver_id, source_check=lambda context: self._recovery_source(effect, context)
         )
+        if outcome == "PARTIAL":
+            return outcome
         self.update_success.emit(effect["internalId"], effect["type"])
 
     def _recovery_source(self, effect, context):

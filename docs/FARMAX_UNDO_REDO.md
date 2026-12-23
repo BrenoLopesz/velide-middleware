@@ -46,6 +46,12 @@ An intentional undo can reopen the delivery, not the commercial sale.
   status, execution ID, remote courier and departure/finish instants. A feed
   notification, merchant revision, hold, local mapping change or 60-second
   audit alone does not authorize changing an existing return.
+- The optional `logisticsRevision` identifies the latest linked delivery
+  status transition. Compare it with the previous accepted merchant history
+  revision for that delivery, even after restart. This detects offline undo
+  and redo or reopening that came back to the same visible status. On older
+  servers only observable changes can be detected. Upgrade the API first
+  and review ambiguous older snapshots before enabling automated writes.
 - A first observation preserves an existing assignment or conflicting return.
   A clean, unassigned `S` delivery can catch up directly; an open `R` departure
   that matches the courier and start can catch up to completed. Polling a

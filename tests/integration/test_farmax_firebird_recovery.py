@@ -279,6 +279,39 @@ def test_corrections_after_ack_use_original_times_and_preserve_commercial_fields
         assert db.execute(text("SELECT COUNT(*) FROM TEST_WRITES")).scalar() == 8
 
 
+def test_scoped_reopen_preserves_unowned_items_and_reports_partial_after_lost_ack(tmp_path, firebird):
+    from api.sqlite_manager import SQLiteManager, DeliveryStatus
+    from connectors.farmax.farmax_delivery_updater import FarmaxDeliveryUpdater
+    from models.delivery_table_model import DeliveryRowStatus, scoped_effect_status
+    from services.integration_recovery import RecoveryStore
+
+    path = str(tmp_path / "partial.db")
+    store = RecoveryStore(path, "merchant", "Farmax", "1")
+    with SQLiteManager(path) as db:
+        db.add_delivery_mapping("delivery", "1", DeliveryStatus.ADDED)
+    with firebird._engine.begin() as db:
+        db.execute(text("UPDATE ENTREGAS SET STATUS='V',HORA_CHEGADA='12:55:00'"))
+        db.execute(text("UPDATE VENDAS SET STATUS='V'"))
+        db.execute(text("DELETE FROM TEST_WRITES"))
+    with store.transaction() as db:
+        store.correct_execution(db, "install", "6", dict(
+            deliveryId="delivery", status="PENDING", execution=None, logisticsCorrection=dict(
+                direction="REOPEN", sequence="6", routeId=None, status="PENDING", current=True)), "1")
+    updater = FarmaxDeliveryUpdater(firebird, None, path)
+    request, = store.pending()
+    assert updater.apply_effect(request) == "PARTIAL"  # Lose the SQLite acknowledgment.
+    restarted = RecoveryStore(path, *store.scope)
+    restarted.dispatch(FarmaxDeliveryUpdater(firebird, None, path))
+    assert not restarted.pending()
+    wait = restarted.outstanding_sales()["1"]
+    assert scoped_effect_status("1", DeliveryRowStatus.ADDED, wait, 30)[0] == DeliveryRowStatus.PARTIAL
+    with firebird._engine.connect() as db:
+        assert db.execute(text("SELECT STATUS,HORA_SAIDA,HORA_CHEGADA FROM ENTREGAS")).one() == ("S", None, None)
+        assert db.execute(text("SELECT STATUS,CHEQUE FROM VENDAS")).all() == [("V", "retained")] * 2
+        assert db.execute(text("SELECT COUNT(*) FROM VELIDE_EFFECT_RECEIPTS")).scalar() == 1
+        assert db.execute(text("SELECT COUNT(*) FROM TEST_WRITES")).scalar() == 1
+
+
 @pytest.mark.parametrize("status", ["E", "P"])
 def test_checkout_wait_restarts_and_resumes_once(firebird, tmp_path, status):
     from api.sqlite_manager import SQLiteManager, DeliveryStatus

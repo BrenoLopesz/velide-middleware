@@ -121,7 +121,8 @@ def test_cds_revision_conflict_reopening_and_real_completion(stack, remote_state
         with SQLiteManager(store.journal.path) as db:
             assert db.get_delivery_by_internal_id("cds-1") == ("remote", expected)
     assert row["submission"] == "TERMINAL"
-    assert store.journal.active_orders() == [{"internal_id": "cds-1"}]
+    assert store.journal.active_orders().ids == ["cds-1"]
+    assert store.journal.active_orders(audit=False).ids == []
     assert store.journal.claim(native=True) is None
 
 

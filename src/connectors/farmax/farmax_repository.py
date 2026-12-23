@@ -14,7 +14,7 @@ from typing import List, Tuple
 
 import pytz
 from pydantic import ValidationError
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 
 from connectors.farmax.intake_window import intake_timestamp
 from connectors.farmax.identity import normalize_farmax_id
@@ -124,7 +124,8 @@ class FarmaxRepository:
                         source_scope=digest(["history", effect["installationId"], effect["deliveryId"], context["branch_id"]]),
                         farmax_episode=expected.get("farmax_episode"),
                     )
-                    self._execute_projection(sale, projection, None, True, None, connection=conn)
+                    result = self._execute_projection(sale, projection, None, True, None, connection=conn)
+                    return result["outcome"]
                 elif effect["type"] == "START_ROUTE":
                     self._project(conn, sale, snapshot, "IN_ROUTE", driver_id, occurred.time(), None, True)
                 else:
@@ -156,6 +157,17 @@ class FarmaxRepository:
     def verify_integration_effect(self, effect, driver_id=None):
         with self._engine.connect() as conn:
             return self._verified_receipt(conn, effect, driver_id)
+
+    def integration_projection_outcome(self, effect):
+        """Recover a partial item reversal after a lost local acknowledgment."""
+        if not effect.get("installationId") or effect["type"] == "COMPLETE_DELIVERY":
+            return None
+        with self._engine.connect() as conn:
+            if not inspect(conn).has_table("VELIDE_PROJECTION_APPLY"):
+                return None  # A verified pre-upgrade receipt has no projection ledger.
+            application = str(uuid.uuid5(uuid.NAMESPACE_URL, effect["effectKey"]))
+            receipt = ProjectionLedger(self._engine).get(conn, application)
+            return receipt.get("outcome") if receipt else None
 
     def _verified_receipt(self, conn, effect, driver_id=None):
         receipt = conn.execute(text(
@@ -783,7 +795,7 @@ class FarmaxRepository:
                 except (ValueError, TypeError, KeyError):
                     complete = False
                 deleted = False
-                if complete and not delivery_rows and logs:
+                if complete and context is not None and not delivery_rows and logs:
                     try:
                         latest = DeliveryLog.model_validate(logs[0])
                         sale_start = datetime.combine(_day(context["sale_date"]), _clock(context["sale_time"]))

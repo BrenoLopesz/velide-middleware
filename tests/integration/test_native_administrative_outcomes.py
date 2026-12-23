@@ -20,7 +20,7 @@ from test_restored_write_fences import seeded
     ("INDETERMINATE", DeliveryRowStatus.INDETERMINATE),
     ("COMPLETED", DeliveryRowStatus.RECONCILED_COMPLETED),
 ])
-def test_administrative_outcome_is_visible_through_both_qt_signals(composition, status, expected):
+def test_administrative_outcome_is_visible_through_both_qt_signals(composition, status, expected):  # noqa: F811
     app = composition()
     service = DeliveriesService(app.gateway, app.api_config, TargetSystem.FARMAX, DeliveryRepository(),
                                 journal=app.service)
