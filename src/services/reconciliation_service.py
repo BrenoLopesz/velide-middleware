@@ -19,6 +19,7 @@ from services.integration_recovery import (
 
 class RecoverySignals(QObject):
     done = pyqtSignal(int)
+    partial = pyqtSignal(int, int)  # verified deliveries, sales awaiting ERP acknowledgment
     error = pyqtSignal(str)
     import_completed = pyqtSignal(str, str)
     import_failed = pyqtSignal(str, str)
@@ -30,6 +31,7 @@ class RecoveryWorker(QRunnable):
         self.gateway, self.store, self.connector = gateway, store, connector
         self.generation = getattr(gateway, "generation", None)
         self.write_failed = False
+        self.pending_sales = 0
         self.signals = RecoverySignals()
 
     def run(self):
@@ -37,7 +39,10 @@ class RecoveryWorker(QRunnable):
             # Also excludes a second desktop process sharing this integration file.
             with FileLock(self.store.path + ".recovery.lock", timeout=0):
                 count = asyncio.run(self.recover())
-            self.signals.done.emit(count)
+            if self.pending_sales:
+                self.signals.partial.emit(count, self.pending_sales)
+            else:
+                self.signals.done.emit(count)
         except Exception as exc:
             self.signals.error.emit(str(exc))
 
@@ -72,11 +77,13 @@ class RecoveryWorker(QRunnable):
             raise RecoveryBlocked("No recoverable commercial connector configured")
         if self.connector is not None:
             self.store.dispatch(self.connector)
+            self.pending_sales = len(self.store.outstanding_sales())
 
 
 class ReconciliationService(QObject):
     sync_started = pyqtSignal()
     sync_finished = pyqtSignal(int)
+    sync_partial = pyqtSignal(int, int)
     sync_error = pyqtSignal(str)
     # Projection updates are presentation-only, never wired to ERP commands.
     projection_changed = pyqtSignal()
@@ -170,6 +177,7 @@ class ReconciliationService(QObject):
             return
         worker = RecoveryWorker(self._gateway, self.store, self.connector)
         worker.signals.done.connect(self._finished)
+        worker.signals.partial.connect(self._finished)
         worker.signals.error.connect(self._handle_error)
         worker.signals.import_completed.connect(self.import_completed.emit)
         worker.signals.import_failed.connect(self.import_failed.emit)
@@ -179,7 +187,7 @@ class ReconciliationService(QObject):
     def _snapshot_finished(self):
         self._busy = False
 
-    def _finished(self, count):
+    def _finished(self, count, pending_sales=0):
         self._busy = False
         # Read committed rows; no asynchronous status writes or intermediate
         # administrative states race the authoritative projection.
@@ -190,7 +198,10 @@ class ReconciliationService(QObject):
                 "user_message": "Não foi possível atualizar a lista local. Confira as entregas no Velide."})
             self.sync_error.emit(str(exc))
             return
-        self.sync_finished.emit(count)
+        if pending_sales:
+            self.sync_partial.emit(count, pending_sales)
+        else:
+            self.sync_finished.emit(count)
         if self._requested:
             self._requested = False
             self.trigger_reconciliation()

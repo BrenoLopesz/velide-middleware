@@ -7,7 +7,8 @@ import hashlib
 import json
 import logging
 import re
-from contextlib import contextmanager
+import time
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
@@ -25,6 +26,10 @@ class MappingUnavailable(RecoveryBlocked):
 
 class RecoveryDeferred(RecoveryBlocked):
     """No ERP transaction was committed. Retry this sale on a later pass."""
+
+    def __init__(self, reason, kind="WAITING_FOR_SOURCE"):
+        super().__init__(reason)
+        self.kind = kind
 
 
 def canonical(value):
@@ -99,6 +104,10 @@ class RecoveryStore:
                 );
                 CREATE TABLE IF NOT EXISTS IntegrationFarmaxSource (
                     delivery_id TEXT PRIMARY KEY, source_context TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS IntegrationEffectWait (
+                    effect_key TEXT PRIMARY KEY, kind TEXT NOT NULL,
+                    reason TEXT NOT NULL, since REAL NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS IntegrationImportIntent (
                     internal_id TEXT PRIMARY KEY, variables TEXT NOT NULL,
@@ -603,8 +612,8 @@ class RecoveryStore:
         )
         return key
 
-    def pending(self):
-        with self.transaction() as db:
+    def pending(self, connection=None):
+        with (self.transaction() if connection is None else nullcontext(connection)) as db:
             rows = db.execute(
                 "SELECT effect_key,frontier,ordinal,payload FROM IntegrationEffect "
                 "WHERE state <> 'confirmed' AND effect_key NOT IN (SELECT effect_key FROM IntegrationSuperseded)"
@@ -612,6 +621,27 @@ class RecoveryStore:
         return [json.loads(row[3]) for row in sorted(
             rows, key=lambda row: (sequence(row[1]), row[2], row[0])
         )]
+
+    def outstanding_sales(self, connection=None):
+        """First unacknowledged effect per sale in the same order as dispatch.
+
+        Wait metadata is local; never include it in the immutable receipt payload.
+        """
+        with (self.transaction() if connection is None else nullcontext(connection)) as db:
+            pending = self.pending(db)
+            waits = {key: dict(kind=kind, reason=reason, since=since, state=state)
+                     for key, kind, reason, since, state in db.execute(
+                         "SELECT w.effect_key,w.kind,w.reason,w.since,e.state "
+                         "FROM IntegrationEffectWait w JOIN IntegrationEffect e USING(effect_key)"
+                     )}
+        sales = {}
+        for effect in pending:
+            sale = internal_identity(effect["internalId"])
+            if sale not in sales:
+                sales[sale] = dict(waits.get(effect["effectKey"], {}),
+                                   operation=effect["type"], occurred_at=effect.get("occurredAt"),
+                                   delivery_id=effect["deliveryId"])
+        return sales
 
     @staticmethod
     def unsafe_effect_writes(db):
@@ -688,11 +718,16 @@ class RecoveryStore:
                     )
                 try:
                     connector.apply_effect(effect)
-                except RecoveryDeferred:
+                except RecoveryDeferred as error:
                     deferred.add(target)
                     with self.transaction() as db:
                         db.execute("UPDATE IntegrationEffect SET state='pending' "
                                    "WHERE effect_key=? AND state='inflight'", (effect["effectKey"],))
+                        db.execute(
+                            "INSERT INTO IntegrationEffectWait VALUES(?,?,?,?) "
+                            "ON CONFLICT(effect_key) DO UPDATE SET kind=excluded.kind,reason=excluded.reason",
+                            (effect["effectKey"], error.kind, str(error), time.time()),
+                        )
                     continue
                 except RecoveryBlocked as error:
                     # A source conflict on one sale must not strand other orders.
@@ -704,6 +739,7 @@ class RecoveryStore:
                     "UPDATE IntegrationEffect SET state='confirmed' WHERE effect_key=?",
                     (effect["effectKey"],),
                 )
+                db.execute("DELETE FROM IntegrationEffectWait WHERE effect_key=?", (effect["effectKey"],))
         if blocked:
             raise blocked
 

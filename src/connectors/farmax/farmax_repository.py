@@ -109,7 +109,8 @@ class FarmaxRepository:
                 if reversible:
                     kind = effect["type"]
                     if kind == "COMPLETE_DELIVERY" and any(item["concluido"] != "S" for item in active):
-                        raise RecoveryDeferred("Aguardando a finalização da venda no caixa do Farmax.")
+                        raise RecoveryDeferred("Aguardando a finalização da venda no caixa do Farmax.",
+                                               FarmaxCheckoutPending.kind)
                     if not reset and (not effect.get("courierId") or driver_id is None):
                         raise RecoveryBlocked("Missing verified courier for recorded departure")
                     projection = dict(
@@ -130,7 +131,8 @@ class FarmaxRepository:
                     # The historical feed does not prove whether S/N is an
                     # intermediate pre-sale conversion. Require cashier evidence.
                     if any(item["concluido"] != "S" for item in active):
-                        raise RecoveryDeferred("Aguardando a finalização da venda no caixa do Farmax.")
+                        raise RecoveryDeferred("Aguardando a finalização da venda no caixa do Farmax.",
+                                               FarmaxCheckoutPending.kind)
                     if effect.get("startedAt") is not None:
                         started = recorded_time(effect["startedAt"])
                         if started > occurred:
@@ -142,12 +144,12 @@ class FarmaxRepository:
                         # Older obligations carry only the physical return. Do
                         # not infer a start from an administrative timestamp.
                         if delivery["hora_saida"] is None or delivery["status"] not in ("R", "V"):
-                            raise RecoveryDeferred("Aguardando a saída confirmada no Farmax.")
+                            raise RecoveryDeferred("Aguardando a saída confirmada no Farmax.", "DEPARTURE_PENDING")
                         departure = _clock(delivery["hora_saida"])
                     courier = delivery["cd_entregador"] if driver_id is None else driver_id
                     self._project(conn, sale, snapshot, "DONE", courier, departure, occurred.time(), True)
             except FarmaxWaitingError as error:
-                raise RecoveryDeferred(str(error)) from error
+                raise RecoveryDeferred(str(error), error.kind) from error
             except (ValueError, TypeError, KeyError) as error:
                 raise RecoveryBlocked("VENDAS/ENTREGAS: " + str(error)) from error
 

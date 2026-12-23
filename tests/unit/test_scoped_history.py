@@ -42,6 +42,7 @@ class Archive:
         self.gateway = Mock()
         self.gateway.get_client.return_value = self.client
         self.failure = "Authoritative conventional execution unavailable"
+        self.removed = None
         self.calls = []
         self.admin = [entry(2, "DELIVERY_RECONCILED"), entry(3, "DELIVERY_REOPENED")]
 
@@ -65,7 +66,8 @@ class Archive:
             else:
                 data.update(deliveries=[dict(
                     deliveryId=delivery, status="COMPLETED" if delivery == "B" else "PENDING",
-                    deletedAt=None, outcomeReconciliationId=None, fulfilledByCourierId=None,
+                    deletedAt=self.removed if delivery == "A" else None,
+                    outcomeReconciliationId=None, fulfilledByCourierId=None,
                     archiveSequence="10", installationId="i", executionCoverageComplete=True,
                 ) for delivery in ids])
         else:
@@ -216,3 +218,113 @@ def test_local_evidence_gaps_do_not_commit_partial_pages_or_discard_obligations(
     assert store.execution_cursor("B") == "B-end"
     assert [effect for effect in store.pending() if effect["deliveryId"] == "A"] == [prior]
     assert len(store.pending()) == 3
+
+
+def test_scoped_dashboard_rehydrates_archived_rows_and_distinguishes_partial_sync(
+        tmp_path, qtbot, monkeypatch):
+    from types import SimpleNamespace
+
+    from PyQt5.QtCore import QThreadPool, Qt
+    from PyQt5.QtGui import QFont
+
+    from config import ReconciliationConfig, config
+    from main import build_services
+    from models.delivery_table_model import DeliveryRowStatus
+    from models.farmax_models import FarmaxDelivery
+    from presenters.dashboard_presenter import DashboardPresenter
+    from services.integration_recovery import RecoveryDeferred
+    from services.strategies.farmax_strategy import FarmaxStrategy
+    from visual.screens.dashboard_screen import DashboardScreen
+
+    store, archive, connector = mapped_store(tmp_path), Archive(), Mock()
+    archive.failure = None
+    archive.removed = "2026-10-02T12:00:00Z"
+    with store.transaction() as db:
+        db.execute("UPDATE DeliveryMapping SET status='ENTREGUE'")
+    pool = Mock()
+    pool.start.side_effect = lambda worker: worker.run()
+    monkeypatch.setattr(QThreadPool, "globalInstance", lambda: pool)
+    monkeypatch.setattr("visual.fonts.fonts", {"regular_small": QFont()})
+    now = Mock(return_value=1000.0)
+    for module in ("services.integration_recovery", "models.delivery_table_model"):
+        monkeypatch.setattr(module + ".time", SimpleNamespace(time=now))
+    checkout = RecoveryDeferred("Pré-venda aberta no caixa.", "CHECKOUT_PENDING")
+    connector.apply_effect.side_effect = [
+        None, checkout, checkout, RecoveryDeferred("Confirme a saída.", "DEPARTURE_PENDING"), None,
+    ]
+
+    def details(cd_vendas, pending_only):
+        assert not pending_only
+        return [FarmaxDelivery(cd_venda=sale, nome="Cliente", tempendereco=f"Rua {sale}",
+                               data="2026-10-01", hora="10:00:00") for sale in cd_vendas]
+
+    completed, partial, errors = [], [], []
+
+    def start():
+        services = build_services(config.model_copy(update={
+            "sqlite_path": store.path, "reconciliation": ReconciliationConfig(
+                enabled=False, merchant_id="merchant", branch_id="1",
+            ),
+        }))
+        erp = Mock()
+        erp.fetch_deliveries_by_id.side_effect = details
+        recovery, tracking = services.reconciliation, services.tracking_persistence
+        tracking.journal.journal.checkout_warning_minutes = 5
+        strategy = FarmaxStrategy(Mock(), erp, tracking, Mock(), recovery, services.deliverymen_retriever)
+        strategy._ingestor.start = Mock()
+        services.deliveries.set_strategy(strategy)
+        screen = DashboardScreen()
+        qtbot.addWidget(screen)
+        presenter = DashboardPresenter(SimpleNamespace(dashboard_screen=screen), services, Mock(), strategy)
+        presenter.inbox.timer.stop()  # No unrelated address inbox work at Qt teardown.
+        recovery._gateway.get_client = archive.gateway.get_client
+        recovery._gateway.is_ready = lambda: True
+        recovery.connector = connector
+        recovery.sync_finished.connect(completed.append)
+        recovery.sync_partial.connect(lambda read, pending: partial.append((read, pending)))
+        recovery.sync_error.connect(errors.append)
+        strategy.start_listening()
+        recovery.config.enabled = True
+        return presenter, screen, recovery
+
+    def row(sale):
+        model = screen.deliveries_table.model()
+        index = model.index(model._id_map[sale], 1)
+        return index.data(), index.data(Qt.ToolTipRole) or ""
+
+    presenter, screen, recovery = start()
+    assert screen.deliveries_table.model().rowCount() == 0
+    recovery.trigger_reconciliation()
+    assert not recovery._busy and not errors and not completed and partial == [(2, 1)]
+    assert "Velide" in screen.footer.freshness.text() and "Farmax: 1" in screen.footer.freshness.text()
+    assert screen.footer.last_read is not None
+    assert row("1")[0] == "Removida"
+    assert row("2")[0] == "Aguardando caixa"
+    assert "Velide: Entregue" in row("2")[1] and "retorno das 13:00" in row("2")[1]
+    assert "Pré-venda aberta" in row("2")[1] and "0 min" in row("2")[1]
+    assert recovery.tracking_service.get_active_monitored_ids() == []
+    assert recovery.tracking_service.get_current_status(2) == DeliveryStatus.DELIVERED
+    presenter._strategy.stop_listening()
+
+    now.return_value += 6 * 60
+    presenter, screen, recovery = start()
+    # Before any network read or retry, restore the dashboard from disk.
+    assert row("1")[0] == "Removida"
+    assert row("2")[0] == "Conferir pré-venda" and "6 min" in row("2")[1]
+    recovery.trigger_reconciliation()
+    assert partial == [(2, 1)] * 2 and not completed
+    assert "6 min" in row("2")[1]
+    # A stale import callback cannot overwrite either archived row.
+    for sale in ("1", "2"):
+        presenter._services.deliveries.delivery_update.emit(sale, DeliveryRowStatus.ADDED)
+    assert row("1")[0] == "Removida" and row("2")[0] == "Conferir pré-venda"
+    recovery.trigger_reconciliation()
+    assert partial == [(2, 1)] * 3 and not completed
+    assert row("2")[0] == "Farmax pendente" and "Confirme a saída" in row("2")[1]
+    assert "6 min" in row("2")[1] and "caixa" not in row("2")[1]
+    recovery.trigger_reconciliation()
+    assert completed == [2] and not errors
+    assert row("2") == ("Entregue", "") and row("1")[0] == "Removida"
+    assert "Lista:" in screen.footer.freshness.text() and "pend." not in screen.footer.freshness.text()
+    assert store.outstanding_sales() == {}
+    presenter._strategy.stop_listening()

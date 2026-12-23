@@ -53,6 +53,7 @@ class TrackingPersistenceService(QObject):
         # External ID (Velide UUID) (ACTIVE ONLY)
         self._status_cache: Dict[str, DeliveryStatus] = {}
         self._all_statuses: Dict[str, DeliveryStatus] = {}
+        self._outstanding_sales: Dict[str, dict] = {}
         # Snapshot for this hydration only. Even after a successful retry,
         # a late Farmax detail callback must not replace the accepted receipt.
         self._unmapped_receipts: Set[str] = set()
@@ -73,9 +74,16 @@ class TrackingPersistenceService(QObject):
             self._sqlite.request_get_all_deliveries()
             return
         # Hydrate once from a committed read before polling may admit new orders.
+        self._on_initial_data_loaded(self._committed_rows())
+
+    def _committed_rows(self):
         with SQLiteManager(self._sqlite.db_path) as db:
-            rows = db.get_all_deliveries()
-        self._on_initial_data_loaded(rows)
+            if self.recovery_store:
+                # A new completion and its outbox entry must be seen together.
+                connection = db._get_conn()
+                connection.execute("BEGIN")
+                self._outstanding_sales = self.recovery_store.outstanding_sales(connection)
+            return db.get_all_deliveries()
 
     # --- HELPER: ID NORMALIZATION ---
     def _normalize_id(self, raw_id: Any) -> str:
@@ -151,8 +159,7 @@ class TrackingPersistenceService(QObject):
             key: status for key, status in self._status_cache.items()
             if key not in self._id_map
         }
-        with SQLiteManager(self._sqlite.db_path) as db:
-            rows = db.get_all_deliveries()
+        rows = self._committed_rows()
         # Do not emit hydrated again: it starts polling/restoration on first load.
         self.blockSignals(True)
         try:
@@ -316,7 +323,14 @@ class TrackingPersistenceService(QObject):
     def history_display_ids(self) -> List[int]:
         """Archived scoped rows needing dashboard details, never active polls."""
         return [int(key) for key in self._archived_ids
-                if self._all_statuses.get(key) == DeliveryStatus.REMOVED]
+                if self._all_statuses.get(key) == DeliveryStatus.REMOVED or self.outstanding_effect(key)]
+
+    def outstanding_effect(self, internal_id: RawID) -> Optional[dict]:
+        key = self._normalize_id(internal_id)
+        effect = self._outstanding_sales.get(key)
+        if effect and effect["delivery_id"] == self._id_map.get(key):
+            return effect
+        return None
 
     def register_new_delivery(
         self, internal_id: RawID, external_id: str, status: DeliveryStatus

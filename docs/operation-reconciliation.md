@@ -251,6 +251,30 @@ partial success alone is reported as a completely synchronized consumer.
 The scheduler starts before login once the Qt event loop runs. Initial cache
 hydration still occurs on dashboard entry; shutdown cancels queued recovery runs.
 
+### Scoped dashboard and cashier waits
+
+`DeliveryMapping.status` records the Velide lifecycle. `IntegrationEffect`
+records the separate ERP acknowledgment. `IntegrationEffectWait` stores the
+reason, kind and first local wait time (Unix seconds) for each deferred effect,
+outside its immutable receipt payload. Retries can change the reason while
+preserving elapsed time. `RecoveryStore.outstanding_sales()` exposes the first
+outstanding operation per normalized sale in dispatch order.
+
+The dashboard restores these rows even when Velide has already archived them.
+**Aguardando caixa** changes to **Conferir pré-venda** at the configured
+`farmax.checkout_warning_minutes` threshold. Hover for the sale, Velide outcome,
+recorded time, wait reason and age in minutes. Other waits and uncertain writes
+show **Farmax pendente**. The wait clears with local confirmation after the
+Firebird transaction or receipt verification. A later checkout preserves the
+original return time and the cashier's own closing time.
+
+On a complete history read with outstanding sales the worker emits
+`partial(read_count, pending_sales)` and the service emits `sync_partial`.
+The footer displays the Velide read time and pending Farmax count.
+`done`/`sync_finished` require full history coverage and no outstanding effects.
+Read failures and hard write failures still emit `error`/`sync_error`; the
+dashboard reloads committed rows in each case.
+
 Administrative reconciliation, reopening, revision, or declared courier attribution
 produce no commercial effect. New conventional execution remains eligible even
 when its delivery is locally archived or its history includes reconciliation.

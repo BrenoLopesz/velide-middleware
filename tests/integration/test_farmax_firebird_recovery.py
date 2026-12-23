@@ -325,6 +325,134 @@ def test_checkout_wait_restarts_and_resumes_once(firebird, tmp_path, status):
         assert db.execute(text("SELECT COUNT(*) FROM TEST_WRITES")).scalar() == 2
 
 
+def test_scoped_worker_checkout_wait_other_sale_and_lost_return_receipt(
+        firebird, tmp_path, qtbot, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    from api.sqlite_manager import DeliveryStatus, SQLiteManager
+    from connectors.farmax.farmax_delivery_updater import FarmaxDeliveryUpdater
+    from services.integration_recovery import RecoveryStore
+    from services.reconciliation_service import RecoveryWorker
+
+    path = str(tmp_path / "worker.db")
+    store = RecoveryStore(path, "merchant", "Farmax", "1")
+    with SQLiteManager(path) as db:
+        assert db.add_delivery_mapping("first", "1.0", DeliveryStatus.IN_PROGRESS)
+        assert db.add_delivery_mapping("second", "2", DeliveryStatus.IN_PROGRESS)
+    for delivery in ("first", "second"):
+        store.establish_execution_checkpoint(delivery, "departure", "12:00 confirmed")
+    engine = firebird._engine
+    with engine.begin() as db:
+        db.execute(text("""
+            INSERT INTO ENTREGAS SELECT 2,CD_FILIAL,CD_CLIENTE,NOME,BAIRRO,DATA,STATUS,
+                CD_ENTREGADOR,HORA_SAIDA,HORA_CHEGADA,ENVIADO,ID_OPERADOR_CAIXA_ORIGINAL
+            FROM ENTREGAS WHERE CD_VENDA=1
+        """))
+        db.execute(text("""
+            INSERT INTO VENDAS SELECT 2,CD_FILIAL,CD_CLIENTE,ID_PRODUTO,ORDEM,CD_PRODUTO,ID_VENDA,
+                DATA_CAIXA,HORA,TEMPENDERECO,TEMPREFERENCIA,STATUS,CONCLUIDO,ENTREGA,TIPO_VENDA,
+                TROCA,PRECO_TOTAL,HORAFINAL,CHEQUE FROM VENDAS WHERE CD_VENDA=1
+        """))
+        db.execute(text("UPDATE VENDAS SET STATUS='E',CONCLUIDO='N',HORAFINAL=NULL WHERE CD_VENDA=1"))
+        db.execute(text("UPDATE CAIXA SET CD_VENDA=1"))
+
+    class History:
+        async def reconciliation_changes(self, *args):
+            return dict(archiveInstallationId="i", snapshotSequence="10", nextCursor="admin",
+                        exhausted=True, coverageComplete=True, items=[])
+
+        async def history_entity_events(self, delivery, cursor, frontier, limit):
+            page = await self.reconciliation_changes()
+            page.update(nextCursor="returned", state=dict(
+                deliveryId=delivery, status="COMPLETED", deletedAt=None,
+                outcomeReconciliationId=None, fulfilledByCourierId=None,
+            ))
+            if cursor == "departure":
+                sequence = "3" if delivery == "first" else "4"
+                page["items"].append(dict(
+                    eventId=delivery, sourceKind="ROUTE", deliveryId=delivery, origin="CONVENTIONAL",
+                    routeId="route", executionId="execution", archiveSequence=sequence,
+                    effectOrder=int(sequence), publication=sequence, effects=[
+                        dict(type="COMPLETE_DELIVERY", occurredAt="2026-11-11T13:00:00-03:00"),
+                    ],
+                ))
+            return page
+
+    monkeypatch.setattr("services.reconciliation_service.IntegrationHistory", lambda *a, **kw: History())
+    gateway = Mock()
+    gateway.get_client.return_value.__aenter__ = AsyncMock()
+    gateway.get_client.return_value.__aexit__ = AsyncMock(return_value=False)
+    done, partial, errors = [], [], []
+
+    def run():
+        worker = RecoveryWorker(gateway, store, FarmaxDeliveryUpdater(firebird, None, path))
+        worker.signals.done.connect(done.append)
+        worker.signals.partial.connect(lambda count, waiting: partial.append((count, waiting)))
+        worker.signals.error.connect(errors.append)
+        worker.run()
+        return worker
+
+    worker = run()
+    assert not worker.write_failed and worker.pending_sales == 1
+    assert partial == [(2, 1)] and not done and not errors
+    assert store.head() == ("i", "admin", "10")
+    assert store.execution_cursor("first") == "returned"
+    with SQLiteManager(path) as db:
+        assert db.get_delivery_by_external_id("first") == ("1.0", DeliveryStatus.DELIVERED)
+        assert db.get_active_deliveries() == []
+    original, = store.pending()
+    assert original["type"] == "COMPLETE_DELIVERY" and original["deliveryId"] == "first"
+    wait = store.outstanding_sales()["1"]
+    assert wait["kind"] == "CHECKOUT_PENDING" and "caixa" in wait["reason"]
+    assert wait["since"] > 0
+    with engine.connect() as db:
+        assert db.execute(text("SELECT STATUS,HORA_SAIDA,HORA_CHEGADA FROM ENTREGAS ORDER BY CD_VENDA")).all() == [
+            ("R", time(12), None), ("V", time(12), time(13)),
+        ]
+        assert db.execute(text("SELECT STATUS,CONCLUIDO,HORAFINAL FROM VENDAS WHERE CD_VENDA=1")).all() == [
+            ("E", "N", None),
+        ] * 2
+        assert db.execute(text("SELECT SALE_ID FROM TEST_WRITES")).all() == [(2,)]
+        assert db.execute(text("SELECT COUNT(*) FROM VELIDE_EFFECT_RECEIPTS")).scalar() == 1
+
+    store = RecoveryStore(path, "merchant", "Farmax", "1")
+    run()
+    assert partial == [(2, 1)] * 2 and not done and not errors
+    assert store.outstanding_sales() == {"1": wait}
+    assert store.pending() == [original]
+    with engine.begin() as db:
+        db.execute(text("UPDATE VENDAS SET STATUS='S',CONCLUIDO='S',HORAFINAL='14:00:00' WHERE CD_VENDA=1"))
+    real_commit = engine.dialect.do_commit
+
+    def lose_reply(connection):
+        real_commit(connection)
+        raise OSError("lost return receipt")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(engine.dialect, "do_commit", lose_reply)
+        assert run().write_failed
+    assert errors == ["lost return receipt"] and not done
+    assert store.outstanding_sales() == {"1": dict(wait, state="inflight")}
+    assert store.pending() == [original]
+    store = RecoveryStore(path, "merchant", "Farmax", "1")
+    run()
+    run()
+    assert done == [2, 2] and partial == [(2, 1)] * 2
+    assert store.outstanding_sales() == {} and not store.pending()
+    with store.transaction() as db:
+        assert not db.execute("SELECT * FROM IntegrationEffectWait").fetchall()
+    with engine.connect() as db:
+        assert db.execute(text("SELECT SALE_ID FROM TEST_WRITES ORDER BY SALE_ID")).all() == [(1,), (2,)]
+        assert db.execute(text("SELECT COUNT(*) FROM VELIDE_EFFECT_RECEIPTS")).scalar() == 2
+        assert db.execute(text(
+            "SELECT STATUS,HORA_SAIDA,HORA_CHEGADA,ID_OPERADOR_CAIXA_ORIGINAL FROM ENTREGAS WHERE CD_VENDA=1"
+        )).one() == ("V", time(12), time(13), 90)
+        assert db.execute(text(
+            "SELECT CONCLUIDO,HORAFINAL,CHEQUE FROM VENDAS WHERE CD_VENDA=1"
+        )).all() == [("S", time(14), "retained")] * 2
+        assert db.execute(text("SELECT ID_OPERADORCAIXA,VALOR FROM CAIXA WHERE CD_VENDA=1")).one() == (90, 30)
+
+
 def test_firebird_concurrent_duplicate_receipt_before_business_writes(firebird):
     barrier = Barrier(2)
 

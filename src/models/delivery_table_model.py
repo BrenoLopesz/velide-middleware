@@ -149,6 +149,28 @@ def map_db_status_to_ui(db_status: DeliveryStatus) -> DeliveryRowStatus:
     return DB_TO_UI_MAP.get(db_status, DeliveryRowStatus.UNDEFINED)
 
 
+def scoped_effect_status(sale, remote, effect, warning_minutes):
+    """Show the Velide outcome alongside the first outstanding ERP operation."""
+    operation = {"COMPLETE_DELIVERY": "retorno", "START_ROUTE": "saída"}.get(
+        effect["operation"], "atualização")
+    if effect["occurred_at"]:
+        recorded = datetime.fromisoformat(effect["occurred_at"].replace("Z", "+00:00"))
+        operation += recorded.strftime(" das %H:%M")
+    status = DeliveryRowStatus.WRITE_PENDING
+    details = f"Pedido {sale} · Velide: {remote.value}. Farmax: {operation} pendente."
+    if "since" in effect:
+        minutes = max(0, int((time.time() - effect["since"]) // 60))
+        details += f" Espera: {minutes} min."
+        if effect["state"] == "inflight":
+            details += " Aguardando verificação do recibo. Último motivo: " + effect["reason"]
+        else:
+            details += " " + effect["reason"]
+            if effect["kind"] == "CHECKOUT_PENDING":
+                status = (DeliveryRowStatus.CHECK_PRESALE if minutes >= warning_minutes
+                          else DeliveryRowStatus.CHECKOUT)
+    return status, details
+
+
 def checkout_minutes(row):
     return max(0, int((time.time() - row["projection_since"]) // 60))
 

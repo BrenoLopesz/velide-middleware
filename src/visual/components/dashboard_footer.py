@@ -72,6 +72,15 @@ class DashboardFooter(QWidget):
         self.freshness.setText("Lista: " + self.last_read.strftime("%H:%M"))
         self.freshness.setToolTip(self.last_read.strftime("Entregas atualizadas em %d/%m às %H:%M:%S."))
 
+    def read_partial(self, _count, pending_sales):
+        self.last_read = datetime.now()
+        self.freshness.setStyleSheet("color: #a34100;")
+        self.freshness.setText(self.last_read.strftime("Velide %H:%M") + f" · Farmax: {pending_sales} pend.")
+        self.freshness.setToolTip(
+            self.last_read.strftime("Velide consultado em %d/%m às %H:%M:%S.")
+            + f" Pedidos sem confirmação no Farmax: {pending_sales}. Confira o status na lista."
+        )
+
     def read_failed(self, _reason):
         when = self.last_read.strftime(" · %H:%M") if self.last_read else ""
         self.freshness.setStyleSheet("color: #a34100;")
