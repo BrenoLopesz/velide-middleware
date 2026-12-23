@@ -10,6 +10,7 @@ from models.delivery_table_model import (
     DeliveryRowStatus,
     DeliveryTableModel,
     map_db_status_to_ui,
+    scoped_effect_status,
 )
 from models.velide_delivery_models import Order
 from utils.connection_state import ConnectionState
@@ -117,6 +118,8 @@ class DashboardPresenter(QObject):
             )
             footer = self._dashboard_view.footer
             self._services.reconciliation.sync_finished.connect(footer.read_success)
+            if self._services.tracking_persistence.recovery_store:
+                self._services.reconciliation.sync_partial.connect(footer.read_partial)
             self._services.reconciliation.sync_error.connect(footer.read_failed)
             self._services.websockets.incomplete_update.connect(footer.read_failed)
             self._services.websockets.incomplete_update.connect(
@@ -197,9 +200,24 @@ class DashboardPresenter(QObject):
             order = self._services.deliveries.get_order(internal_id)
             status = tracking.get_current_status(internal_id)
             if order is not None and status is not None:
-                self._dashboard_view.deliveries_table.update_delivery(
-                    internal_id, order, map_db_status_to_ui(status)
-                )
+                self._show_committed(internal_id, order, status)
+        if hasattr(self._strategy, "restore_history_rows"):
+            missing = [sale for sale in tracking.history_display_ids()
+                       if self._services.deliveries.get_order(str(sale)) is None]
+            if missing:
+                self._strategy.restore_history_rows(missing)
+
+    def _show_committed(self, internal_id, order, committed):
+        tracking = self._services.tracking_persistence
+        status = map_db_status_to_ui(committed)
+        effect = tracking.outstanding_effect(internal_id)
+        if effect:
+            warning = tracking.journal.journal.checkout_warning_minutes if tracking.journal else 30
+            status, details = scoped_effect_status(internal_id, status, effect, warning)
+            # Keep transient dashboard text off the original order. The next
+            # verified receipt can restore its plain Velide status immediately.
+            order = order.model_copy(update={"sync_details": details})
+        self._dashboard_view.deliveries_table.update_delivery(internal_id, order, status)
 
     def _on_delivery_acknowledged(self, order_id: str, order: Order):
         # Assuming you extract a displayable address from the data
@@ -227,6 +245,17 @@ class DashboardPresenter(QObject):
             )
             return
 
+        tracking = self._services.tracking_persistence
+        if tracking.recovery_store and status in (
+            DeliveryRowStatus.ADDED, DeliveryRowStatus.IN_PROGRESS, DeliveryRowStatus.DELIVERED,
+            DeliveryRowStatus.REMOVED, DeliveryRowStatus.INDETERMINATE, DeliveryRowStatus.RECONCILED_COMPLETED,
+        ):
+            # A late intake/restoration callback describes the import, not the
+            # delivery's current lifecycle at the recovered frontier.
+            committed = tracking.get_current_status(order_id)
+            if committed is not None:
+                self._show_committed(order_id, order, committed)
+                return
         self._dashboard_view.deliveries_table.update_delivery(order_id, order, status)
 
     def _update_footer(self, state: ConnectionState):

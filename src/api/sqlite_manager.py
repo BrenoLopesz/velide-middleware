@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import logging
 from typing import Optional, List, Tuple
@@ -21,6 +22,7 @@ class DeliveryStatus(Enum):
     DELIVERED = "ENTREGUE"
     FAILED = "FALHA"
     CANCELLED = "CANCELADA"
+    REMOVED = "REMOVIDA"
     INDETERMINATE = "INDETERMINADO"
     RECONCILED_COMPLETED = "REALIZADO_RECONCILIADO"
 
@@ -197,7 +199,7 @@ class SQLiteManager:
             definition = conn.execute(
                 "SELECT sql FROM sqlite_master WHERE name = 'DeliveryMapping'"
             ).fetchone()[0]
-            if "'INDETERMINADO'" not in definition:
+            if "'REMOVIDA'" not in definition:
                 # Rebuild the old CHECK while preserving every durable identity.
                 columns = [row[1] for row in conn.execute("PRAGMA table_info(DeliveryMapping)")]
                 supported = {"external_delivery_id", "internal_delivery_id", "status",
@@ -220,6 +222,18 @@ class SQLiteManager:
                     + " FROM DeliveryMapping_old"
                 )
                 conn.execute("DROP TABLE DeliveryMapping_old")
+                # Earlier scoped recovery persisted deletedAt but projected the
+                # underlying lifecycle as active. Repair before first hydration,
+                # including offline upgrades and retries at the same frontier.
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                "AND name='IntegrationProjection'").fetchone():
+                    projections = conn.execute("SELECT delivery_id,state FROM IntegrationProjection")
+                    conn.executemany(
+                        "UPDATE DeliveryMapping SET status=? WHERE external_delivery_id=?",
+                        ((DeliveryStatus.REMOVED.value, delivery_id)
+                         for delivery_id, state in projections
+                         if json.loads(state).get("deletedAt") is not None),
+                    )
             conn.execute(create_trigger_query)
             conn.execute("RELEASE SAVEPOINT mapping_schema_upgrade")
         except sqlite3.Error:
@@ -677,6 +691,7 @@ class SQLiteManager:
             DeliveryStatus.DELIVERED.value,
             DeliveryStatus.FAILED.value,
             DeliveryStatus.CANCELLED.value,
+            DeliveryStatus.REMOVED.value,
             DeliveryStatus.MISSING.value,
             DeliveryStatus.INDETERMINATE.value,
             DeliveryStatus.RECONCILED_COMPLETED.value,

@@ -8,7 +8,8 @@ from api.sqlite_manager import SQLiteManager
 from api.sync_journal import SyncJournal
 from connectors.farmax.errors import FarmaxEvidenceError, FarmaxWaitingError
 from test_restored_write_fences import seeded
-from test_firebird_dialect import firebird  # noqa: F401 - disposable localhost fixture
+from test_firebird_dialect import benign_firebird, firebird  # noqa: F401 - disposable localhost fixtures
+from test_farmax_delivery_repairs import pending as set_pending
 
 
 ZONE = "America/Sao_Paulo"
@@ -35,6 +36,8 @@ def delivery(engine):
 ])
 def test_committed_undo_redo_converges_and_preserves_original_times(tmp_path, farmax_stack, remote_state, statuses):
     repo, engine = farmax_stack
+    if statuses[0] == "PENDING":
+        set_pending(engine)
     journal = seeded(tmp_path, repo)
     for revision, status in enumerate(statuses, 1):
         state = remote_state(status, revision=str(revision), execution=None) if status == "PENDING" else remote_state(status, revision=str(revision))
@@ -56,10 +59,9 @@ def test_committed_undo_redo_converges_and_preserves_original_times(tmp_path, fa
 def test_missing_link_survives_remote_completion_and_restart(tmp_path, farmax_stack, remote_state):
     from connectors.farmax.errors import FarmaxMappingMissing
     from models.delivery_table_model import DeliveryRowStatus, projection_details, sync_row_status
-    from test_farmax_delivery_repairs import pending
 
     repo, engine = farmax_stack
-    pending(engine)
+    set_pending(engine)
     journal = seeded(tmp_path, repo)
     with SQLiteManager(journal.path) as db:
         db._get_conn().execute("DELETE FROM DeliverymenMapping")
@@ -137,7 +139,84 @@ def test_first_snapshot_cannot_overwrite_an_existing_return(tmp_path, farmax_sta
         assert conn.execute(text("SELECT COUNT(*) FROM VELIDE_PROJECTION_APPLY")).scalar() == 0
 
 
-def test_conflicting_offline_finishes_wait_for_the_next_real_change(tmp_path, farmax_stack, remote_state):
+@pytest.mark.parametrize("status", ["PENDING", "IN_TRANSIT", "COMPLETED"])
+@pytest.mark.parametrize("local,departure", [("S", None), ("R", "11:30:00")])
+def test_bootstrap_preserves_manual_assignment(tmp_path, farmax_stack, remote_state, status, local, departure):
+    repo, engine = farmax_stack
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE ENTREGAS SET STATUS=:status,CD_ENTREGADOR=99,HORA_SAIDA=:left"),
+                     {"status": local, "left": departure})
+    journal = seeded(tmp_path, repo)
+    state = remote_state(status)
+    if status == "PENDING":
+        state["execution"] = None
+    journal.native_states([state])
+    result = apply(journal, repo)
+    assert result["outcome"] == "RETURN_PRESERVED" and "99" in result["reason"]
+    assert delivery(engine) == (local, 99, departure, None)
+    assert not journal.next_effect()
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT STATUS FROM VENDAS")).all() == [("S",)] * 2
+    # A fresh departure, completion or reopening has its own authorization.
+    if status == "PENDING":
+        journal.native_states([remote_state("IN_TRANSIT", revision="2")])
+        expected = ("R", 5, "12:00:00", None)
+    elif status == "IN_TRANSIT":
+        journal.native_states([remote_state(revision="2")])
+        expected = ("V", 5, "12:00:00", "13:00:00")
+    else:
+        journal.native_states([remote_state("PENDING", execution=None, revision="2")])
+        expected = ("S", None, None, None)
+    assert apply(journal, repo)["outcome"] == "MATCHED"
+    assert delivery(engine) == expected
+
+
+@pytest.mark.parametrize("local,courier,departure", [
+    ("S", None, None), ("S", 99, None), ("R", 99, "11:30:00"),
+])
+def test_unchanged_departure_after_restart_preserves_manual_logistics(
+        tmp_path, farmax_stack, remote_state, local, courier, departure):
+    repo, engine = farmax_stack
+    journal = seeded(tmp_path, repo)
+    journal.native_states([remote_state("IN_TRANSIT")])
+    apply(journal, repo)  # First read already matched. There was no UPDATE.
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE ENTREGAS SET STATUS=:status,CD_ENTREGADOR=:courier,HORA_SAIDA=:left"),
+                     {"status": local, "courier": courier, "left": departure})
+    journal = SyncJournal(journal.path, journal.scope, source_timezone=ZONE)
+    for revision in ("1", "2"):
+        with sqlite3.connect(journal.path) as conn:
+            conn.execute("UPDATE SyncEffects SET verified_at=0")
+        journal.native_states([remote_state("IN_TRANSIT", revision=revision)])
+        assert apply(journal, repo)["outcome"] == "RETURN_PRESERVED"
+        assert delivery(engine) == (local, courier, departure, None)
+        assert not journal.next_effect()
+    journal.native_states([remote_state(revision="3")])
+    assert apply(journal, repo)["outcome"] == "MATCHED"
+    assert delivery(engine) == ("V", 5, "12:00:00", "13:00:00")
+
+
+def test_matching_first_finish_does_not_authorize_replay_over_manual_reset(tmp_path, farmax_stack, remote_state):
+    repo, engine = farmax_stack
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE ENTREGAS SET STATUS='V',HORA_CHEGADA='13:00:00'"))
+        conn.execute(text("UPDATE VENDAS SET STATUS='V'"))
+    journal = seeded(tmp_path, repo)
+    journal.native_states([remote_state()])
+    assert apply(journal, repo)["outcome"] == "MATCHED"
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE ENTREGAS SET STATUS='S',CD_ENTREGADOR=NULL,HORA_SAIDA=NULL,HORA_CHEGADA=NULL"))
+        conn.execute(text("UPDATE VENDAS SET STATUS='S'"))
+    with sqlite3.connect(journal.path) as conn:
+        conn.execute("UPDATE SyncEffects SET verified_at=0")
+    journal.native_states([remote_state()])
+    assert apply(journal, repo)["outcome"] == "RETURN_PRESERVED"
+    assert delivery(engine) == ("S", None, None, None)
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT STATUS FROM VENDAS")).all() == [("S",)] * 2
+
+
+def test_offline_finish_wins_once_then_waits_for_the_next_real_change(tmp_path, farmax_stack, remote_state):
     repo, engine = farmax_stack
     journal = seeded(tmp_path, repo)
     journal.native_states([remote_state("IN_TRANSIT")])
@@ -147,7 +226,10 @@ def test_conflicting_offline_finishes_wait_for_the_next_real_change(tmp_path, fa
         conn.execute(text("UPDATE VENDAS SET STATUS='V'"))
     journal = SyncJournal(journal.path, journal.scope, source_timezone=ZONE)
     journal.native_states([remote_state(revision="2")])
-    assert apply(journal, repo)["outcome"] == "RETURN_PRESERVED"
+    assert apply(journal, repo)["outcome"] == "MATCHED"
+    assert delivery(engine) == ("V", 5, "12:00:00", "13:00:00")
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE ENTREGAS SET HORA_CHEGADA='13:05:00'"))
     equivalent = remote_state(revision="3")
     equivalent["execution"]["completedAt"] = "2026-11-11T13:00:00.000-03:00"
     journal.native_states([equivalent])
@@ -262,7 +344,8 @@ def test_lost_ack_cannot_replay_finish_over_later_edit(tmp_path, farmax_stack, r
     assert apply(journal, repo)["outcome"] == "RETURN_PRESERVED"
     assert delivery(engine) == ("V", 99, "12:00:00", "13:10:00")
     with engine.connect() as conn:
-        assert conn.execute(text("SELECT COUNT(*) FROM VELIDE_PROJECTION_APPLY")).scalar() == 1
+        # One receipt for the matching initial departure and one for the finish.
+        assert conn.execute(text("SELECT COUNT(*) FROM VELIDE_PROJECTION_APPLY")).scalar() == 2
 
 
 @pytest.mark.parametrize("delay", ["courier", "checkout", "restart"])
@@ -314,7 +397,7 @@ def test_pending_velide_finish_remains_authoritative_until_applied(tmp_path, far
         assert conn.execute(text("SELECT ID_OPERADORCAIXA,VALOR FROM CAIXA")).fetchall() == [(90, 30)]
 
 
-def test_firebird_manual_return_waits_across_notifications_then_updates_once(tmp_path, firebird, remote_state):
+def test_firebird_manual_return_waits_across_notifications_then_updates_once(tmp_path, firebird, remote_state):  # noqa: F811
     from datetime import time
     from test_native_change_feed import page
 
@@ -399,9 +482,9 @@ def test_feed_cursor_and_dirty_work_survive_restart_and_reject_older_read(tmp_pa
     assert journal.dirty_orders() == [] and journal.next_effect()["operation"] == "WAITING"
 
 
-def test_firebird_atomic_receipts_reverse_owned_items_and_keep_native_trigger_effects(tmp_path, firebird, remote_state):  # noqa: F811
+def test_firebird_atomic_receipts_reverse_only_owned_items(tmp_path, benign_firebird, remote_state):  # noqa: F811
     from datetime import time
-    repo, engine = firebird
+    repo, engine = benign_firebird
     journal = seeded(tmp_path, repo)
     journal.native_states([remote_state()])
     apply(journal, repo)
@@ -413,8 +496,38 @@ def test_firebird_atomic_receipts_reverse_owned_items_and_keep_native_trigger_ef
     with engine.connect() as conn:
         assert conn.execute(text("SELECT STATUS,HORA_SAIDA,HORA_CHEGADA FROM ENTREGAS")).fetchone() == ("R", time(12), None)
         assert conn.execute(text("SELECT STATUS,CHEQUE,CONCLUIDO,HORAFINAL FROM VENDAS ORDER BY ORDEM")).fetchall() == [
-            ("V", "", "S", time(11, 5)), ("S", "", "S", time(11, 5))]
+            ("V", "retained", "S", time(11, 5)), ("S", "retained", "S", time(11, 5))]
         assert conn.execute(text("SELECT COUNT(*) FROM VELIDE_PROJECTION_APPLY")).scalar() == 2
+    journal.native_states([remote_state(revision="3")])
+    assert apply(journal, repo)["outcome"] == "MATCHED"
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT STATUS,CHEQUE FROM VENDAS ORDER BY ORDEM")).all() == [("V", "retained")] * 2
+        assert conn.execute(text("SELECT * FROM CAIXA")).all() == [(123, 1, 90, 30)]
+
+
+def test_firebird_native_cheque_change_aborts_projection_and_surfaces_reason(tmp_path, firebird, remote_state):  # noqa: F811
+    repo, engine = firebird
+    journal = seeded(tmp_path, repo)
+    journal.native_states([remote_state("IN_TRANSIT")])
+    apply(journal, repo)
+    with engine.connect() as conn:
+        before = conn.execute(text("SELECT * FROM VENDAS ORDER BY ORDEM")).all()
+    journal.native_states([remote_state(revision="2")])
+    effect = journal.next_effect()
+    with pytest.raises(FarmaxEvidenceError, match=r"VENDAS\.CHEQUE") as failure:
+        apply(journal, repo)
+    assert journal.effect_result(effect["sequence"], str(failure.value), effect["generation"],
+                                 error_kind=failure.value.kind)
+    row = journal.get_order("123")
+    assert row["projection_outcome"] == "CONFLICT" and "VENDAS.CHEQUE" in row["projection_reason"]
+    assert row["submission"] != "TERMINAL" and not journal.next_effect()
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT * FROM VENDAS ORDER BY ORDEM")).all() == before
+        assert conn.execute(text("SELECT STATUS,HORA_CHEGADA,ENVIADO FROM ENTREGAS")).one() == ("R", None, "S")
+        assert conn.execute(text("SELECT * FROM CAIXA")).all() == [(123, 1, 90, 30)]
+        assert conn.execute(text("SELECT COUNT(*) FROM DELIVERYLOG")).scalar() == 0
+        assert conn.execute(text("SELECT COUNT(*) FROM VELIDE_ITEM_GUARD")).scalar() == 0
+        assert conn.execute(text("SELECT COUNT(*) FROM VELIDE_PROJECTION_APPLY")).scalar() == 1
 
 
 def test_farmax_cancellation_does_not_replay_rejected_legacy_address(tmp_path, farmax_stack):
@@ -461,6 +574,7 @@ def test_restored_delivery_waits_for_same_sources_commercial_eligibility(
         tmp_path, request, remote_state, backend):
     from connectors.farmax.cancellation import cancellation_progress
     repo, engine = request.getfixturevalue(backend)
+    set_pending(engine)
     journal = seeded(tmp_path, repo)
     journal.native_states([remote_state("PENDING", execution=None)])
     with engine.begin() as conn:
@@ -522,6 +636,7 @@ def test_source_identity_conflict_stays_latched_when_items_become_active(tmp_pat
 
 def test_hold_is_a_partial_visibility_result_and_release_reconciles(tmp_path, farmax_stack, remote_state):
     repo, engine = farmax_stack
+    set_pending(engine)
     journal = seeded(tmp_path, repo)
     journal.native_states([remote_state("PENDING", execution=None, heldAt="2026-11-11T15:00:00Z")])
     apply(journal, repo)

@@ -37,9 +37,27 @@ mappings have been visited. A crash during catch-up can repeat administrative
 pages safely. A mapping added during the run forces another H. A process/file
 lock serializes catch-up and effect dispatch, including a second desktop process.
 
+If one delivery has no reviewed checkpoint, is explicitly unavailable at H, or
+has an explicit single-delivery execution refusal, recovery reports its sale
+and Velide reference for review. It discards that read's partial pages and
+continues with other mappings at the same H. Already committed obligations
+remain eligible for receipt-backed dispatch. The worker reports an incomplete
+run and retries from the previous administrative cursor until every mapping
+has coverage. Installation or snapshot changes, missing page coverage, index
+gaps, transport errors and unrecognized refusals stop the run immediately.
+
 Existing mappings have **no implied baseline**. Use the evidence-driven upgrade
 CLI below. New imports created by this consumer start with proven no-effects-sent
 coverage. A terminal snapshot alone never establishes an ERP receipt.
+
+A non-null `deletedAt` in the scoped projection archives the mapping as
+`REMOVIDA` (dashboard: **Removida**), independently of the underlying lifecycle.
+It leaves the order out of active polling and keeps the identity, checkpoints,
+events and commercial obligations. Deletion produces no ERP command. A newer
+authoritative snapshot with explicit `deletedAt: null` can restore the same
+order to pending. A real `CANCELLED` outcome is shown as **Cancelado**.
+The mapping schema upgrade also repairs already saved deletions before the
+first offline dashboard load.
 
 ## Modern asynchronous import
 
@@ -145,7 +163,11 @@ requests share a reviewed baseline; different baselines within a group require
 separate requests. One GraphQL query uses up to ten aliases of
 `historyEntityEvents` for the first execution pages. Continuations use that
 delivery's cursor and the same snapshot. Allow these query sizes when qualifying
-the configured endpoint. A partial or rejected response fails recovery.
+the configured endpoint. A grouped `Authoritative conventional execution
+unavailable` refusal triggers individual state reads for that group at the
+same H and reviewed baseline. A delivery-specific refusal on one execution
+alias leaves the other validated aliases eligible to commit. Missing aliases,
+unknown errors and shared coverage failures still stop the run.
 
 The worker reuses a SQLite connection, with a separate transaction for each
 delivery's events, projection, effect outbox and execution cursor. It releases
@@ -173,6 +195,7 @@ Eligible `ROUTE_STARTED` / `ROUTE_COMPLETED` entries additionally require:
 {
   "conventional": {
     "executionId": "immutable-execution-identity",
+    "startedAt": "2026-10-01T13:00:00-03:00",
     "occurredAt": "2026-10-01T14:35:00-03:00",
     "courierId": "courier-uuid-required-for-dispatch"
   }
@@ -186,6 +209,74 @@ fact, never administrative/publication time. The production projection supplies
 this extension and freezes the event-time timezone even after merchant settings
 change; interoperability is covered by the isolated cross-repository runner.
 
+### Effective execution, undo and redo
+
+Pause writers before the upgrade. Deploy the compatible history API first.
+Check a disposable start → undo → redo and a reopening at one installation.
+For each step verify both the effective event page and pinned state, including
+the original `startedAt` on completions. The native reader uses the separate
+`logisticsRevision` field; its presence alone cannot qualify this profile.
+
+An undone gesture can disappear from effective history. Redo can restore an
+event behind an exhausted cursor. The optional state field `logisticsCorrection`
+identifies the latest affecting `sequence` (committed transaction frontier),
+`direction` (`UNDO`, `REDO`, `ABORT`, `REOPEN`), `routeId`, `status` and
+`current`. A correction supersedes obsolete work in the same SQLite transaction
+as the execution checkpoint. `IntegrationSuperseded` retains the old key and
+the correction without claiming an ERP acknowledgment. Only a current
+correction can enqueue the target. A subsequent genuine trip takes precedence.
+
+For a previously applied or uncertain departure, undo returns the delivery to
+waiting. A departure undone before it was sent creates no obsolete departure.
+Reopening explicitly requests waiting logistics. A corrected trip uses only
+the recorded execution identity, courier and physical clocks. The effect key
+includes the installation, scope, mapping, correction frontier and operation.
+Retries keep the same key. A later manual edit cannot authorize a repeat.
+
+### Review a checkpoint saved by an older reader
+
+1. Stop the desktop and all retries. Back up SQLite, the receipt ledger,
+   mappings, import receipts, reviewed baselines and cursor evidence. Include
+   archived deliveries. Flag windows crossing a publication digit boundary
+   (for example, 99/100), uncertain logs, and corrections at or before the
+   stored `IntegrationProjection.frontier`. Never reset the database or use
+   that frontier as proof of successful application.
+2. Compare both feeds read-only from the last independently verified boundary
+   through a fixed H. Verify the installation, archived event identities,
+   effective route at H and local obligations. Include `VELIDE_EFFECT_RECEIPTS`,
+   `VELIDE_PROJECTION_APPLY`, item versions and current delivery fields. An
+   old completion receipt may name a requested arrival that was never written.
+   Preserve original payloads, keys and hashes. Hold uncertain or missing
+   effects for reviewed repair; do not resend an entire page to the ERP.
+3. An unrecorded current correction behind a saved projection blocks that
+   delivery's checkpoint and any old pending writes (`CORRECTION_REVIEW`).
+   Use the upgrade CLI above with a new migration ID. Retain existing baseline
+   evidence. Add `correctionReview` only to the affected mapping, using the
+   **exact current correction sequence** and independent review evidence:
+
+   ```json
+   {
+     "sequence": "107",
+     "disposition": "PRESERVE",
+     "evidence": {
+       "reviewer": "reviewer-id",
+       "reviewedAt": "2026-10-01T17:00:00-03:00",
+       "reference": "reviewed-export",
+       "sha256": "<64 lowercase hexadecimal digits from the reviewed export>"
+     }
+   }
+   ```
+
+   `PRESERVE` records that no write is due, for example after a verified
+   application followed by a manual edit. `APPLY` authorizes the one proven
+   outstanding target. Neither permits an invented physical time. The CLI
+   rejects a changed correction or unreviewed evidence and records the
+   manifest in `IntegrationUpgrade`. Do not use this decision to resolve
+   unrelated missing history or unexplained payment differences.
+4. Verify the outbox and mapping on a copy, qualify the actual installation's
+   triggers, then resume. Confirm the expected receipts and repeat the
+   read to check that the same action produces no additional ERP update.
+
 ## Farmax effect recovery
 
 For Farmax, `reconciliation.branch_id` must identify the local numeric
@@ -197,18 +288,31 @@ against cashier records. Never reconstruct checkout or payment from a route time
 Only logistics fields are projected. The locked delivery, branch, customer
 and sale items must match the retained intake identity. Reviewed mappings
 predating the intake journal pin their first qualified source snapshot.
-A mapped departure may precede checkout. A return waits for the departure
-and concluded active items (including during partial conversion); it never
+A mapped departure may precede checkout. A return uses the verified `startedAt`
+and mapped courier when supplied. Historical effects without `startedAt` require
+an existing confirmed Farmax departure. A return waits for concluded active
+items (including during partial conversion); it never
 sets `CONCLUIDO` or `HORAFINAL`. The failed transaction leaves no success
 receipt. Later work on that sale waits, while other sales can proceed.
 
 Provision `docs/farmax-recovery-receipts.sql` through the deployment process.
+For scoped departures, corrections and full recorded returns the writer also
+checks or installs the [projection ledger and item version trigger](FARMAX_UNDO_REDO.md#transactional-erp-receipts-and-owned-item-restoration).
+The status reversal requires exclusive item provenance. Check permissions and
+vendor trigger compatibility before enabling writes.
 The connector inserts a stable effect key + canonical payload hash in the **same
 Firebird transaction** as ENTREGAS/VENDAS writes. On uncertain completion the
 same key is retried and its receipt verified before any new write. A mismatched
 payload, missing sale, missing driver mapping or missing receipt schema blocks.
 An existing matching receipt is verified before consulting current courier mappings:
 removal of a courier mapping after an uncertain commit does not prevent confirmation.
+Older completion receipts can contain the requested payload hash even when
+Farmax kept a different manual arrival. Verification also reads the delivery
+and compares the actual return and any supplied start. A discrepancy blocks
+confirmation and replay. Check both the recorded route and the current sale,
+including subsequent trips and manual edits. Retain the receipt, resolve
+uncertainty with reviewed evidence, and use a fresh verified action for any
+correction. Check previously confirmed obligations separately during upgrade.
 Local pending/inflight rows survive restart; confirmed effects are never resent.
 Execution effects are ordered by archive frontier and publication. The complete
 ledger, including confirmed and inflight effects, prevents an old dispatch from
@@ -220,15 +324,45 @@ partial success alone is reported as a completely synchronized consumer.
 The scheduler starts before login once the Qt event loop runs. Initial cache
 hydration still occurs on dashboard entry; shutdown cancels queued recovery runs.
 
-Administrative reconciliation, reopening, revision, or declared courier attribution
-produce no commercial effect. New conventional execution remains eligible even
-when its delivery is locally archived or its history includes reconciliation.
+### Scoped dashboard and cashier waits
+
+`DeliveryMapping.status` records the Velide lifecycle. `IntegrationEffect`
+records the separate ERP acknowledgment. `IntegrationEffectWait` stores the
+reason, kind and first local wait time (Unix seconds) for each deferred effect,
+outside its immutable receipt payload. Retries can change the reason while
+preserving elapsed time. `RecoveryStore.outstanding_sales()` exposes the first
+outstanding operation per normalized sale in dispatch order.
+
+The dashboard restores these rows even when Velide has already archived them.
+**Aguardando caixa** changes to **Conferir pré-venda** at the configured
+`farmax.checkout_warning_minutes` threshold. Hover for the sale, Velide outcome,
+recorded time, wait reason and age in minutes. Other waits and uncertain writes
+show **Farmax pendente**. The wait clears with local confirmation after the
+Firebird transaction or receipt verification. A later checkout preserves the
+original return time and the cashier's own closing time.
+
+**Farmax: parcial** means the delivery fields were updated but some returned
+items lacked exclusive integration ownership. The committed receipt records
+this limitation. The dashboard keeps it visible across restart until the next
+applied action, without retrying the reversal. **A conferir** also identifies
+older effects held for correction review.
+
+On a complete history read with outstanding sales the worker emits
+`partial(read_count, pending_sales)` and the service emits `sync_partial`.
+The footer displays the Velide read time and pending Farmax count.
+`done`/`sync_finished` require full history coverage and no outstanding effects.
+Read failures and hard write failures still emit `error`/`sync_error`; the
+dashboard reloads committed rows in each case.
+
+Administrative outcomes, revisions and credited couriers never supply physical
+times. Reopening can clear delivery logistics. New conventional execution remains
+eligible even when the identity is archived locally. No operation authorizes
+commercial cancellation, pre-sale checkout or cashier transfer.
 
 ## Verification and remaining deployment gates
 
-Middleware review suite: **244 passed** on Windows/Python 3.8.0 with locked
-dependencies, including **6 real Firebird 2.5 tests** and all existing unit/SQLite
-integration tests. Without the explicit Firebird test opt-in, those six tests skip.
+Run the Windows/Python 3.8 suite with locked dependencies and the disposable
+Firebird 2.5 test client. The Firebird cases require explicit opt-in.
 Coverage includes lost acceptance responses, job
 restart/statuses, immutable identities, timezone handling, old SQLite schemas,
 upgrade rollback/restart, restored mappings, confirmed/pending/uncertain effects
@@ -258,7 +392,7 @@ checks passed for the recovery changes and regression tests.
 The matching server/workers worktree supplies `workers/tests/interop/run.py`.
 It runs the actual Python clients against production GraphQL SDL/scalars/resolvers,
 history publication/import services and disposable PGlite migrations over a JSON
-stdio transport. **8 protocol scenarios passed**, including the normative offline
+stdio transport. Nine scenarios cover the native outcome read, the offline
 reconcile/reopen/dispatch/completion cycle and upgrade at B with catch-up to H.
 Two scenarios execute actual worker repositories against the server SQL database,
 including terminal-failure redelivery after middleware stops polling.

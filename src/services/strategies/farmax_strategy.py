@@ -53,6 +53,7 @@ class FarmaxStrategy(IConnectableStrategy):
         self._scope_verified = False
         self._source_ready = False
         self._rollout_paused = False
+        self._restoring = False
 
         # --- Initialize Sub-Services ---
 
@@ -140,11 +141,20 @@ class FarmaxStrategy(IConnectableStrategy):
 
         # Get IDs of everything currently being tracked/monitored
         tracked_ids = self._persistence.get_tracked_ids()
+        if self._persistence.recovery_store:
+            tracked_ids.extend(self._persistence.history_display_ids())
 
         if not tracked_ids:
             self._start_remote_services()
             return
+        self._restore_details(tracked_ids, startup=True)
 
+    def restore_history_rows(self, missing):
+        # An archived order can acquire a new outstanding return after startup.
+        if self._listening and not self._rollout_paused and not self._restoring:
+            self._restore_details(missing, startup=False)
+
+    def _restore_details(self, tracked_ids, *, startup):
         self._logger.debug(f"Restaurando {len(tracked_ids)} entregas para a UI...")
 
         # 2. Reuse your existing Worker logic to fetch details from Farmax
@@ -160,10 +170,16 @@ class FarmaxStrategy(IConnectableStrategy):
                 extra={"user_message": "Não foi possível carregar as entregas anteriores do Farmax."},
             )
         )
-        worker.signals.finished.connect(self._start_remote_services)
+        self._restoring = True
+        worker.signals.finished.connect(self._restoration_finished)
+        if startup:
+            worker.signals.finished.connect(self._start_remote_services)
 
         # Use the strategy's thread pool (or global)
         QThreadPool.globalInstance().start(worker)
+
+    def _restoration_finished(self):
+        self._restoring = False
 
     def _on_restoration_details_fetched(self, deliveries: List["FarmaxDelivery"]):
         """

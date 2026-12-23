@@ -37,11 +37,13 @@ class ProjectionLedger:
     def __init__(self, engine):
         self.engine = engine
 
-    def ensure(self, install=True):
+    def ensure(self, install=True, *, receipts_only=False):
         """Restartable DDL; never replace a conflicting installed object."""
         with _setup_lock:
             inspector = inspect(self.engine)
             for table, (columns, primary) in TABLES.items():
+                if receipts_only and table == "VELIDE_ITEM_GUARD":
+                    continue
                 if inspector.has_table(table):
                     actual = {column["name"].upper(): column for column in inspector.get_columns(table)}
                     if set(actual) != columns:
@@ -78,6 +80,10 @@ class ProjectionLedger:
             if install and not any(index["name"].upper() == "VELIDE_PROJECTION_ORDER" for index in inspect(self.engine).get_indexes("VELIDE_PROJECTION_APPLY")):
                 with self.engine.begin() as conn:
                     conn.execute(text("CREATE INDEX VELIDE_PROJECTION_ORDER ON VELIDE_PROJECTION_APPLY(SOURCE_SCOPE,SALE_ID)"))
+            if receipts_only:
+                # Legacy commands need replay protection, but do not restore
+                # item statuses and must not install a trigger on VENDAS.
+                return
             if self.engine.dialect.name.startswith("firebird"):
                 with self.engine.connect() as conn:
                     row = conn.execute(text("""SELECT RDB$RELATION_NAME,RDB$TRIGGER_TYPE,

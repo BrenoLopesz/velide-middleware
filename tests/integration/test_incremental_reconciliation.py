@@ -32,6 +32,8 @@ def seed(tmp_path, count=1000):
 def observations(keys, **updates):
     return [dict(dict(externalOrderId=key, found=True, revision="2",
                       deliveryId=f"d{int(key[1:])}", deliveryStatus="COMPLETED",
+                      execution=dict(id=f"r{key}", courierId="courier", status="COMPLETED",
+                                     startedAt="2026-09-01T12:00:00Z", completedAt="2026-09-01T13:00:00Z"),
                       deleted=False, cancellation="NONE"), **updates) for key in keys]
 
 
@@ -52,6 +54,7 @@ def test_history_resumes_after_restart_wraps_and_observes_undo_redo(tmp_path):
         states = observations(history)
         if i == 9:
             states[-1]["deliveryStatus"] = "IN_TRANSIT"
+            states[-1]["execution"].update(status="IN_PROGRESS", completedAt=None)
         journal.native_states(states, False, audit=plan.audit)
         journal = SyncJournal(journal.path, SCOPE)
         assert journal.active_orders(["q3"], ["j2"], False, False).ids == ["q3", "h0002"]

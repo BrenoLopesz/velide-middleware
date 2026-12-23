@@ -55,6 +55,15 @@ def firebird(tmp_path):
         connection.drop_database()
 
 
+@pytest.fixture
+def benign_firebird(firebird):
+    """Disposable status-only installation. Keep the default fixture vulnerable."""
+    _, engine = firebird
+    with engine.begin() as conn:
+        conn.execute(text("DROP TRIGGER VENDAS_BIU0"))
+    return firebird
+
+
 def test_dispatch_reads_one_committed_episode_then_rechecks_from_another_connection(firebird):
     repo, engine = firebird
     with engine.begin() as conn:
@@ -136,8 +145,8 @@ def execution(repo, operation="DONE", **changes):
     return value
 
 
-def test_real_writes_trigger_once_and_replay_without_more_dml(firebird):
-    repo, engine = firebird
+def test_real_writes_trigger_once_and_replay_without_more_dml(benign_firebird):
+    repo, engine = benign_firebird
     with engine.begin() as conn:
         conn.execute(text("UPDATE ENTREGAS SET STATUS='S',HORA_SAIDA=NULL,CD_ENTREGADOR=NULL"))
         conn.execute(text("DELETE FROM DELIVERYLOG"))
@@ -152,8 +161,10 @@ def test_real_writes_trigger_once_and_replay_without_more_dml(firebird):
         assert conn.execute(text("SELECT STATUS,HORA_SAIDA,HORA_CHEGADA,ENVIADO,ID_OPERADOR_CAIXA_ORIGINAL FROM ENTREGAS")).fetchone() == (
             "V", time(12), time(13), " ", 90)
         assert conn.execute(text("SELECT STATUS,CHEQUE,CONCLUIDO,HORAFINAL FROM VENDAS WHERE ID_PRODUTO=101")).fetchone() == (
-            "V", "", "S", time(11, 5))
+            "V", "retained", "S", time(11, 5))
         assert conn.execute(text("SELECT ID_OPERADORCAIXA,VALOR FROM CAIXA")).fetchone() == (90, 30)
+        assert conn.execute(text("SELECT COUNT(*) FROM VELIDE_PROJECTION_APPLY")).scalar() == 2
+        assert conn.execute(text("SELECT COUNT(*) FROM RDB$TRIGGERS WHERE RDB$TRIGGER_NAME='VELIDE_ITEM_VERSION'")).scalar() == 0
 
 
 def test_firebird_overnight_precision_and_partial_cancellation(firebird):
@@ -171,13 +182,37 @@ def test_firebird_overnight_precision_and_partial_cancellation(firebird):
             ("C", "S", time(11,5)), ("V", "N", time(11,5))]
 
 
-def test_firebird_completion_preserves_native_arrival(firebird):
-    repo, engine = firebird
+def test_firebird_completion_uses_actual_finish_once(benign_firebird):
+    repo, engine = benign_firebird
+    request = execution(repo, execution_id="trip")
     with engine.begin() as conn:
-        conn.execute(text("UPDATE ENTREGAS SET HORA_CHEGADA='12:50:00'"))
-    assert repo.apply_delivery_effect(123, execution(repo), "America/Sao_Paulo") == "COMPLETED_FIELDS_MATCH"
+        conn.execute(text("UPDATE ENTREGAS SET STATUS='V',CD_ENTREGADOR=99,HORA_SAIDA='11:00:00',HORA_CHEGADA='12:55:00'"))
+        conn.execute(text("UPDATE VENDAS SET STATUS='V'"))
+    assert repo.apply_delivery_effect(123, request, "America/Sao_Paulo") == "COMPLETED_FIELDS_MATCH"
+    with engine.begin() as conn:
+        assert conn.execute(text("SELECT CD_ENTREGADOR,HORA_SAIDA,HORA_CHEGADA FROM ENTREGAS")).one() == (
+            5, time(12), time(13))
+        conn.execute(text("UPDATE ENTREGAS SET HORA_CHEGADA='13:15:00'"))
+    with pytest.raises(ValueError, match="preservados"):
+        FarmaxRepository(engine).apply_delivery_effect(123, request, "America/Sao_Paulo")
     with engine.connect() as conn:
-        assert conn.execute(text("SELECT HORA_CHEGADA FROM ENTREGAS")).scalar() == time(12,50)
+        assert conn.execute(text("SELECT HORA_CHEGADA FROM ENTREGAS")).scalar() == time(13, 15)
+        assert conn.execute(text("SELECT COUNT(*) FROM DELIVERYLOG")).scalar() == 3
+
+
+def test_firebird_cheque_trigger_aborts_legacy_completion_and_receipt(firebird):
+    repo, engine = firebird
+    with engine.connect() as conn:
+        before = conn.execute(text("SELECT * FROM VENDAS ORDER BY ORDEM")).all()
+    with pytest.raises(ValueError, match=r"VENDAS\.CHEQUE") as error:
+        repo.apply_delivery_effect(123, execution(repo), "America/Sao_Paulo")
+    assert "retained" not in str(error.value)
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT * FROM VENDAS ORDER BY ORDEM")).all() == before
+        assert conn.execute(text("SELECT STATUS,HORA_CHEGADA,ENVIADO FROM ENTREGAS")).one() == ("R", None, "S")
+        assert conn.execute(text("SELECT COUNT(*) FROM DELIVERYLOG")).scalar() == 0
+        assert conn.execute(text("SELECT COUNT(*) FROM VELIDE_PROJECTION_APPLY")).scalar() == 0
+        assert conn.execute(text("SELECT * FROM CAIXA")).all() == [(123, 1, 90, 30)]
 
 
 def test_firebird_later_item_failure_rolls_back_delivery_logs_and_items(firebird):
@@ -194,8 +229,8 @@ def test_firebird_later_item_failure_rolls_back_delivery_logs_and_items(firebird
         assert conn.execute(text("SELECT STATUS,CHEQUE FROM VENDAS ORDER BY ORDEM")).fetchall() == [("S", "retained"), ("S", "retained")]
 
 
-def test_firebird_capture_install_on_new_database_preserves_native_triggers(firebird):
-    repo, engine = firebird
+def test_firebird_capture_install_on_new_database_preserves_native_triggers(benign_firebird):
+    repo, engine = benign_firebird
     for statement in ("DROP TRIGGER TRG_ADD_DELIVERY", "DROP TRIGGER TRG_DELIVERY_LOGID_INCREMENT",
                       "DROP SEQUENCE DELIVERYLOG_ID_AUTOINCREMENT", "DROP TABLE DELIVERYLOG"):
         with engine.begin() as conn:
@@ -279,7 +314,7 @@ def test_firebird_old_context_and_velide_correction_of_manual_departure(firebird
     assert repo.apply_delivery_effect(123, request, "America/Sao_Paulo") == "COMPLETED_FIELDS_MATCH"
     with engine.connect() as conn:
         assert conn.execute(text("SELECT STATUS,CD_ENTREGADOR,HORA_SAIDA,HORA_CHEGADA,ID_OPERADOR_CAIXA_ORIGINAL FROM ENTREGAS")).fetchone() == (
-            "V", 5, time(12), time(12,55), 90)
+            "V", 5, time(12), time(13), 90)
         assert conn.execute(text("SELECT STATUS,CONCLUIDO FROM VENDAS ORDER BY ORDEM")).fetchall() == [("C", "S"), ("V", "N")]
         assert conn.execute(text("SELECT COUNT(*) FROM DELIVERYLOG")).scalar() == 2
 

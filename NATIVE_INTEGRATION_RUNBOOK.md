@@ -14,8 +14,9 @@ write-version provenance. Holds, cancellation and deletion remain explicit
 native visibility limitations. The companion server migration/API above PR #250
 must be deployed first.
 
-The restoration section below records the earlier baseline. Its preserve-native-
-return rule continues for legacy transport, but is superseded for native Farmax.
+The restoration section below records the earlier baseline. See the
+[commercial integrity and upgrade checks](docs/FARMAX_UNDO_REDO.md#commercial-integrity-and-deployment-checks)
+before enabling either transport.
 
 ## Incremental native reconciliation
 
@@ -89,7 +90,7 @@ Final verification: **478 Middleware tests passed, including disposable Firebird
 ## Restored delivery behavior
 
 - Both transports import automatically. Configurations without `api.native` continue using the installed legacy endpoint and authenticated session; a new store-discovery endpoint is not required. Frozen requests retain their identity and original order time across retries.
-- Velide route facts drive each related Farmax delivery: departure projects courier, departure time and `R`; completion projects `V`, fills arrival when absent, and updates eligible active sale items to `V`. Existing arrival is preserved. An already returned `V` delivery retains populated courier/departure fields.
+- Velide route facts drive each related Farmax delivery: departure projects courier, departure time and `R`; a verified new finish projects `V`, the actual arrival and any verified courier/departure, including over a manual return. Eligible active sale items move to `V`. A collateral change to a protected field rolls back the transaction.
 - `C`/`D`/`I` item rows are never revived. `CONCLUIDO`, `HORAFINAL`, business dates and cashier ownership are preserved. Cashier transfer/finalization remains future work and is not a prerequisite for these ordinary writes.
 - Exact source, branch, item and courier identities are checked. Retained `source_context` also binds original adopted mappings without an order payload, preventing later observations from silently retargeting them.
 - `SyncOrders` retains imports, cancellation intent, source evidence and remote state; `SyncEffects` holds durable ordered ERP writes. A shared journal/ERP lock and an authority check before commit prevent writes already known to be superseded. Acknowledgements follow committed, verified fields; obsolete callbacks cannot acknowledge newer work. This is not a transaction spanning Velide and Farmax, and cannot fence remote changes that have not yet been observed.

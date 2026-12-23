@@ -6,19 +6,21 @@ Matching fields acknowledges this projection, not the entire native ERP workflow
 import logging
 from time import monotonic
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
+from contextlib import nullcontext
 from datetime import date, datetime, time
 from itertools import chain
 from typing import List, Tuple
 
 import pytz
 from pydantic import ValidationError
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 
 from connectors.farmax.intake_window import intake_timestamp
 from connectors.farmax.identity import normalize_farmax_id
 from connectors.farmax.errors import (FarmaxDeliveryMissing, FarmaxEvidenceError, FarmaxWaitingError,
                                       FarmaxMappingMissing, FarmaxCheckoutPending, FarmaxReturnRecorded)
+from connectors.farmax.projection_ledger import KEYS, WHERE, ProjectionLedger
 from connectors.farmax.sale_status import ACTIVE, PRESALE_TYPES, item_status
 from models.farmax_models import DeliveryLog, FarmaxDelivery, FarmaxDeliveryman, FarmaxSale
 from services.integration_recovery import RecoveryBlocked, RecoveryDeferred, digest, recorded_time
@@ -39,6 +41,10 @@ def _clock(value):
     return value if isinstance(value, time) else time.fromisoformat(value)
 
 
+def _item_key(row):
+    return tuple(row[key] for key in KEYS)
+
+
 class FarmaxRepository:
     LOG_TABLE_NAME = "DELIVERYLOG"
     DELIVERY_FIELDS = "CD_VENDA,CD_FILIAL,CD_CLIENTE,NOME,BAIRRO,DATA,STATUS,CD_ENTREGADOR,HORA_SAIDA,HORA_CHEGADA"
@@ -57,23 +63,32 @@ class FarmaxRepository:
         VELIDE_EFFECT_RECEIPTS must be installed by the deployment migration.
         Do not infer receipt existence from the sale's current status.
         """
-        if effect.get("origin") != "CONVENTIONAL":
+        correction = effect.get("origin") == "CORRECTION" and effect.get("sourceKind") == "CORRECTION"
+        if effect.get("origin") != "CONVENTIONAL" and not correction:
             raise RecoveryBlocked("Administrative outcomes cannot update Farmax")
-        if effect.get("type") not in ("START_ROUTE", "COMPLETE_DELIVERY"):
+        reset = correction and effect.get("type") == "RESET_DELIVERY"
+        if not reset and effect.get("type") not in ("START_ROUTE", "COMPLETE_DELIVERY"):
             raise RecoveryBlocked("Unsupported Farmax effect")
-        if not all(effect.get(key) for key in (
-            "effectKey", "sourceEventId", "deliveryId", "routeId", "executionId",
-        )):
+        required = ("effectKey", "sourceEventId", "deliveryId")
+        if not reset:
+            required += ("routeId", "executionId")
+        if not all(effect.get(key) for key in required):
             raise RecoveryBlocked("Missing canonical execution identity")
-        physical_time = recorded_time(effect["occurredAt"]).time()
+        occurred = None if reset else recorded_time(effect.get("occurredAt"))
+        # New scoped effects use the same item provenance and compare-and-set
+        # rules as native projections. Older clock-only receipts remain readable.
+        reversible = bool(effect.get("installationId") and (
+            reset or effect["type"] == "START_ROUTE" or effect.get("startedAt")))
+        if correction and (not reversible or effect["sourceEventId"] != effect.get("archiveSequence")):
+            raise RecoveryBlocked("Missing verified delivery correction")
+        if reversible:
+            try:
+                ProjectionLedger(self._engine).ensure()
+            except FarmaxEvidenceError as error:
+                raise RecoveryBlocked(str(error)) from error
         payload_hash = digest(effect)
         with self._engine.begin() as conn:
-            receipt = conn.execute(text(
-                "SELECT PAYLOAD_HASH FROM VELIDE_EFFECT_RECEIPTS WHERE EFFECT_KEY=:key"
-            ), {"key": effect["effectKey"]}).fetchone()
-            if receipt:
-                if receipt[0].strip() != payload_hash:
-                    raise RecoveryBlocked("ERP effect identity/payload mismatch")
+            if self._verified_receipt(conn, effect, driver_id):
                 return
             # A duplicate concurrent transaction fails here, before business writes.
             # Its retry observes the first transaction's committed receipt.
@@ -91,31 +106,99 @@ class FarmaxRepository:
                     raise RecoveryBlocked("Missing scoped VENDAS identity")
                 self._check_episode(conn, sale, expected)
                 self._check_source_context(sale, context, expected)
-                if effect["type"] == "START_ROUTE":
-                    self._project(conn, sale, snapshot, "IN_ROUTE", driver_id, physical_time, None, True)
+                if reversible:
+                    kind = effect["type"]
+                    if kind == "COMPLETE_DELIVERY" and any(item["concluido"] != "S" for item in active):
+                        raise RecoveryDeferred("Aguardando a finalização da venda no caixa do Farmax.",
+                                               FarmaxCheckoutPending.kind)
+                    if not reset and (not effect.get("courierId") or driver_id is None):
+                        raise RecoveryBlocked("Missing verified courier for recorded departure")
+                    projection = dict(
+                        operation={"RESET_DELIVERY": "WAITING", "START_ROUTE": "IN_ROUTE",
+                                   "COMPLETE_DELIVERY": "DONE"}[kind],
+                        execution_id=effect.get("executionId"), courier_local_id=driver_id,
+                        started_at=effect.get("startedAt") if kind == "COMPLETE_DELIVERY" else effect.get("occurredAt"),
+                        completed_at=effect.get("occurredAt") if kind == "COMPLETE_DELIVERY" else None,
+                        application_id=str(uuid.uuid5(uuid.NAMESPACE_URL, effect["effectKey"])),
+                        route_action=True, generation=int(effect["archiveSequence"]), source_context=expected,
+                        source_scope=digest(["history", effect["installationId"], effect["deliveryId"], context["branch_id"]]),
+                        farmax_episode=expected.get("farmax_episode"),
+                    )
+                    result = self._execute_projection(sale, projection, None, True, None, connection=conn)
+                    return result["outcome"]
+                elif effect["type"] == "START_ROUTE":
+                    self._project(conn, sale, snapshot, "IN_ROUTE", driver_id, occurred.time(), None, True)
                 else:
                     # The historical feed does not prove whether S/N is an
                     # intermediate pre-sale conversion. Require cashier evidence.
                     if any(item["concluido"] != "S" for item in active):
-                        raise RecoveryDeferred("Aguardando a finalização da venda no caixa do Farmax.")
-                    if delivery["hora_saida"] is None or delivery["status"] not in ("R", "V"):
-                        raise RecoveryDeferred("Aguardando a saída confirmada no Farmax.")
-                    self._project(conn, sale, snapshot, "DONE", delivery["cd_entregador"],
-                                  _clock(delivery["hora_saida"]), physical_time, True)
+                        raise RecoveryDeferred("Aguardando a finalização da venda no caixa do Farmax.",
+                                               FarmaxCheckoutPending.kind)
+                    if effect.get("startedAt") is not None:
+                        started = recorded_time(effect["startedAt"])
+                        if started > occurred:
+                            raise RecoveryBlocked("Completion precedes departure")
+                        if not effect.get("courierId") or driver_id is None:
+                            raise RecoveryBlocked("Missing verified courier for recorded departure")
+                        departure = started.time()
+                    else:
+                        # Older obligations carry only the physical return. Do
+                        # not infer a start from an administrative timestamp.
+                        if delivery["hora_saida"] is None or delivery["status"] not in ("R", "V"):
+                            raise RecoveryDeferred("Aguardando a saída confirmada no Farmax.", "DEPARTURE_PENDING")
+                        departure = _clock(delivery["hora_saida"])
+                    courier = delivery["cd_entregador"] if driver_id is None else driver_id
+                    self._project(conn, sale, snapshot, "DONE", courier, departure, occurred.time(), True)
             except FarmaxWaitingError as error:
-                raise RecoveryDeferred(str(error)) from error
+                raise RecoveryDeferred(str(error), error.kind) from error
             except (ValueError, TypeError, KeyError) as error:
                 raise RecoveryBlocked("VENDAS/ENTREGAS: " + str(error)) from error
 
-    def verify_integration_effect(self, effect):
+    def verify_integration_effect(self, effect, driver_id=None):
         with self._engine.connect() as conn:
-            receipt = conn.execute(text(
-                "SELECT PAYLOAD_HASH FROM VELIDE_EFFECT_RECEIPTS WHERE EFFECT_KEY=:key"
-            ), {"key": effect["effectKey"]}).fetchone()
+            return self._verified_receipt(conn, effect, driver_id)
+
+    def integration_projection_outcome(self, effect):
+        """Recover a partial item reversal after a lost local acknowledgment."""
+        if not effect.get("installationId") or effect["type"] == "COMPLETE_DELIVERY":
+            return None
+        with self._engine.connect() as conn:
+            if not inspect(conn).has_table("VELIDE_PROJECTION_APPLY"):
+                return None  # A verified pre-upgrade receipt has no projection ledger.
+            application = str(uuid.uuid5(uuid.NAMESPACE_URL, effect["effectKey"]))
+            receipt = ProjectionLedger(self._engine).get(conn, application)
+            return receipt.get("outcome") if receipt else None
+
+    def _verified_receipt(self, conn, effect, driver_id=None):
+        receipt = conn.execute(text(
+            "SELECT PAYLOAD_HASH FROM VELIDE_EFFECT_RECEIPTS WHERE EFFECT_KEY=:key"
+        ), {"key": effect["effectKey"]}).fetchone()
         if not receipt:
             return None
         if receipt[0].strip() != digest(effect):
-            raise RecoveryBlocked("ERP receipt payload differs from legacy obligation")
+            raise RecoveryBlocked("ERP effect identity/payload mismatch: receipt differs from obligation")
+        # Old completion receipts hashed the requested time even when the
+        # writer kept a different manual return. A mismatch needs review;
+        # the same receipt never authorizes a second write. A start receipt
+        # can legitimately have been superseded by a later completion.
+        if effect.get("type") == "COMPLETE_DELIVERY":
+            try:
+                sale = int(normalize_farmax_id(effect["internalId"]))
+                delivery, sales, context = self._snapshot(conn, sale)
+                if effect.get("source_context"):
+                    self._check_source_context(sale, context, effect["source_context"])
+                active = self._ordinary_sale(sales, completing=True)
+                expected = dict(status="V", hora_chegada=self._stored_clock(recorded_time(effect["occurredAt"]).time()))
+                if effect.get("startedAt") is not None:
+                    expected["hora_saida"] = self._stored_clock(recorded_time(effect["startedAt"]).time())
+                if driver_id is not None:
+                    expected["cd_entregador"] = int(normalize_farmax_id(driver_id))
+                if (delivery["hora_saida"] is None or not delivery["cd_entregador"]
+                        or any(row["concluido"] != "S" for row in active)
+                        or any(self._field_value(delivery, key) != value for key, value in expected.items())):
+                    raise RecoveryBlocked("Retorno no Farmax diverge do recibo do Velide. Confira a entrega antes de continuar.")
+            except (ValueError, TypeError, KeyError) as error:
+                raise RecoveryBlocked("VENDAS/ENTREGAS: " + str(error)) from error
         return True
 
     def _build_in_clause_params(self, values):
@@ -151,13 +234,70 @@ class FarmaxRepository:
         return branch
 
     def _snapshot(self, conn, sale_id, lock=False):
+        # The writer must also see installation-specific columns that are not
+        # part of intake. In particular, VENDAS_BIU0 can clear CHEQUE when the
+        # only assigned column is STATUS. Never put these rows in a receipt.
         branch = self._branch(conn)
         suffix = " WITH LOCK" if lock and self._engine.dialect.name.startswith("firebird") else ""
-        deliveries = conn.execute(text("SELECT " + self.DELIVERY_FIELDS + " FROM ENTREGAS WHERE CD_VENDA=:id" + suffix), {"id": sale_id})
+        deliveries = conn.execute(text("SELECT * FROM ENTREGAS WHERE CD_VENDA=:id" + suffix), {"id": sale_id})
         delivery = self._delivery_row([_record(row) for row in deliveries], branch)
-        sales = [_record(row) for row in conn.execute(text("SELECT " + self.SALE_FIELDS + " FROM VENDAS WHERE CD_VENDA=:id" + suffix), {"id": sale_id})]
+        sales = [_record(row) for row in conn.execute(text("SELECT * FROM VENDAS WHERE CD_VENDA=:id" + suffix), {"id": sale_id})]
         context = self._sale_context(sales, branch, delivery)
         return delivery, sales, context
+
+    def _related_records(self, conn, sale_id, tables=None):
+        """Protect CAIXA and other sale-linked payment/fiscal rows, including duplicates."""
+        if tables is None:
+            if self._engine.dialect.name == "sqlite":
+                sql = """SELECT t.name FROM sqlite_master t JOIN pragma_table_info(t.name) f
+                         WHERE t.type='table' AND upper(f.name)='CD_VENDA'"""
+            else:
+                sql = """SELECT TRIM(r.RDB$RELATION_NAME) FROM RDB$RELATIONS r
+                         JOIN RDB$RELATION_FIELDS f ON f.RDB$RELATION_NAME=r.RDB$RELATION_NAME
+                         WHERE f.RDB$FIELD_NAME='CD_VENDA' AND r.RDB$VIEW_BLR IS NULL
+                         AND COALESCE(r.RDB$SYSTEM_FLAG,0)=0"""
+            # The delivery log and the integration's item versions are expected
+            # to change. ENTREGAS/VENDAS get stricter per-field checks below.
+            excluded = {"ENTREGAS", "VENDAS", "DELIVERYLOG", "VELIDE_ITEM_GUARD"}
+            tables = [name for name, in conn.execute(text(sql)) if name.upper() not in excluded]
+        result = {}
+        for table in tables:
+            quoted = conn.dialect.identifier_preparer.quote_identifier(table)
+            rows = conn.execute(text("SELECT * FROM " + quoted + " WHERE CD_VENDA=:id"), {"id": sale_id})
+            result[table] = Counter(tuple(row) for row in rows)
+        return result
+
+    def _verify_projection(self, conn, sale_id, snapshot, desired, statuses, related):
+        """Any collateral change aborts the transaction, including logs and receipts."""
+        delivery, sales, context = snapshot
+        final, final_sales, final_context = self._snapshot(conn, sale_id)
+        if final_context != context or any(self._field_value(final, key) != value for key, value in desired.items()):
+            raise FarmaxEvidenceError("Persisted delivery projection does not match the requested effect")
+
+        def protect(table, before, after, allowed):
+            for field in before:
+                if field not in allowed and before[field] != after[field]:
+                    # Identify the field for support without logging financial data.
+                    raise FarmaxEvidenceError(
+                        f"Atualização desfeita: o Farmax alterou o campo protegido {table}.{field.upper()}. "
+                        "Confira os gatilhos do banco com o suporte.")
+
+        # TG_AT_ENVIADO_ENTREGAS marks the row for transmission on any update.
+        permitted = set(desired)
+        if final.get("enviado") == " ":
+            permitted.add("enviado")
+        protect("ENTREGAS", delivery, final, permitted)
+        previous = {_item_key(row): row for row in sales}
+        for row in final_sales:
+            key = _item_key(row)
+            if key not in previous or row["status"] != statuses.get(key, previous[key]["status"]):
+                raise FarmaxEvidenceError("Persisted sale-item projection does not match the requested effect")
+            protect("VENDAS", previous[key], row, {"status"})
+        for table, rows in self._related_records(conn, sale_id, related).items():
+            if rows != related[table]:
+                raise FarmaxEvidenceError(
+                    f"Atualização desfeita: o Farmax alterou registros protegidos em {table}. "
+                    "Confira os gatilhos do banco com o suporte.")
 
     @staticmethod
     def _delivery_row(deliveries, branch):
@@ -277,8 +417,11 @@ class FarmaxRepository:
             delivery = snapshot[0]
             if delivery["hora_saida"] is None:
                 raise FarmaxWaitingError("Aguardando o horário original de saída da entrega.")
+            # A bare clock carries no execution identity. Only the durable
+            # writer can replace an existing return with a verified new finish.
+            recorded = delivery["status"] == "V" or delivery["hora_chegada"] is not None
             return self._project(conn, sale_id, snapshot, "DONE", delivery["cd_entregador"],
-                                 _clock(delivery["hora_saida"]), _clock(ended_at), True)
+                                 _clock(delivery["hora_saida"]), _clock(ended_at), not recorded)
 
     def apply_delivery_effect(self, sale_id, payload, source_timezone, authority_check=None):
         """Apply/reconcile an authoritative Velide execution in one transaction.
@@ -324,6 +467,9 @@ class FarmaxRepository:
             raise FarmaxEvidenceError("A supported operation and its original occurrence time are required")
         if completed and completed < started:
             raise FarmaxEvidenceError("Completion precedes departure")
+        if apply:
+            ledger = ProjectionLedger(self._engine)
+            ledger.ensure(receipts_only=True)
         with self._engine.begin() as conn:
             snapshot = self._snapshot(conn, sale_id, lock=apply)
             self._check_episode(conn, sale_id, payload)
@@ -331,16 +477,34 @@ class FarmaxRepository:
                 raise FarmaxWaitingError("A situação da rota mudou. Aguardando os dados atuais do Velide.")
             context = snapshot[2]
             self._check_source_context(sale_id, context, expected, payload.get("legacy_adopted"))
+            # Legacy messages have no application UUID. An execution has one
+            # start and one finish, regardless of polling, timezone spelling,
+            # mapping changes or a crash before the local acknowledgement.
+            replay = False
+            if apply:
+                scope = digest(["legacy", context["branch_id"], sale_id, context["sale_date"],
+                                context["customer_id"], context["delivery_date"]])
+                execution = payload.get("execution_id") or started.astimezone(pytz.UTC).isoformat()
+                def application_id(action):
+                    return str(uuid.uuid5(uuid.NAMESPACE_URL, digest([scope, execution, action])))
+                application = application_id(operation)
+                replay = ledger.get(conn, application) is not None
+                if operation == "IN_ROUTE" and ledger.get(conn, application_id("DONE")):
+                    raise FarmaxWaitingError("A conclusão desta rota já foi registrada. A saída não será repetida.")
             result = self._project(conn, sale_id, snapshot, operation, payload.get("courier_local_id"),
-                                   started.time(), completed.time() if completed else None, apply,
-                                   presale_observed=(expected or {}).get("presale_observed"))
+                                   started.time(), completed.time() if completed else None, apply and not replay,
+                                   presale_observed=(expected or {}).get("presale_observed"), replay=replay)
+            if apply and not replay:
+                ledger.save(conn, application, scope, sale_id, 0, dict(
+                    observation=result, execution_id=execution, started_at=started.isoformat(),
+                    completed_at=completed.isoformat() if completed else None,
+                    courier_local_id=payload.get("courier_local_id")))
             if authority_check is not None and not authority_check():
                 raise FarmaxWaitingError("A situação da rota mudou. A atualização do Farmax será refeita com os dados atuais.")
             return result
 
-    def _execute_projection(self, sale_id, payload, source_timezone, apply, authority_check):
-        """Native latest-state projection; legacy clock-only callers keep their contract."""
-        from connectors.farmax.projection_ledger import ProjectionLedger, KEYS
+    def _execute_projection(self, sale_id, payload, source_timezone, apply, authority_check, *, connection=None):
+        """Apply the target and provenance in the caller's receipt transaction, or open one."""
         sale_id = int(normalize_farmax_id(sale_id))
         operation = payload.get("operation")
         if operation not in ("WAITING", "IN_ROUTE", "DONE"):
@@ -351,12 +515,14 @@ class FarmaxRepository:
             courier = int(normalize_farmax_id(payload.get("courier_local_id")))
             if courier <= 0:
                 raise FarmaxMappingMissing("A positive courier mapping is required")
-            zone = pytz.timezone(source_timezone)
+            # Historical facts already carry the merchant offset at the
+            # original publication, independent of today's settings.
+            zone = pytz.timezone(source_timezone) if connection is None else None
             def instant(value):
                 result = datetime.fromisoformat(value.replace("Z", "+00:00"))
                 if result.tzinfo is None:
                     raise FarmaxEvidenceError("Occurrence time must be timezone-aware")
-                return result.astimezone(zone)
+                return result.astimezone(zone) if zone else result
             started = instant(payload["started_at"])
             completed = instant(payload["completed_at"]) if operation == "DONE" else None
             if completed and completed < started:
@@ -365,12 +531,14 @@ class FarmaxRepository:
                            hora_chegada=self._stored_clock(completed.time()) if completed else None)
         ledger = ProjectionLedger(self._engine)
         # Startup metadata is committed before preparing dependent writes.
-        ledger.ensure(install=apply)
+        if connection is None:
+            ledger.ensure(install=apply)
         application = payload["application_id"]
         scope = payload["source_scope"]
         generation = payload["generation"]
-        with self._engine.begin() as conn:
-            delivery, sales, context = self._snapshot(conn, sale_id, lock=apply)
+        with (self._engine.begin() if connection is None else nullcontext(connection)) as conn:
+            snapshot = self._snapshot(conn, sale_id, lock=apply)
+            delivery, sales, context = snapshot
             self._check_episode(conn, sale_id, payload)
             if authority_check is not None and not authority_check():
                 raise FarmaxWaitingError("A situação da rota mudou. Aguardando os dados atuais do Velide.")
@@ -383,35 +551,43 @@ class FarmaxRepository:
                 raise FarmaxEvidenceError("Unsupported delivery lifecycle state")
             before = {field: self._field_value(delivery, field) for field in desired}
             changed = {field: value for field, value in desired.items() if before[field] != value}
-            # A refresh, bootstrap or retry is not an instruction to reopen
-            # a return. Guard the header and items together, even for V -> V.
-            new_action = payload.get("route_action") and ledger.get(conn, application) is None
-            protect_return = before["status"] == "V" and not new_action
-            if protect_return and changed:
-                return self._preserved_return(before, desired)
+            # A poll cannot revoke a local assignment, reopen a return, or
+            # repeat a write whose ERP receipt survived a lost SQLite ACK.
+            committed = ledger.get(conn, application)
+            new_action = payload.get("route_action") is True and committed is None
             history = ledger.history(conn, scope, sale_id)
+            initial = payload.get("initial_projection", True) and not history and committed is None
+            if not new_action and changed and not (
+                    initial and self._can_catch_up(before, desired)):
+                return self._preserved_return(before, desired)
             owned = {}
             for receipt in history:
                 for item in receipt["item_changes"]:
-                    key = tuple(item[key] for key in KEYS)
+                    key = _item_key(item)
                     if key not in owned or item["version"] > owned[key]["version"]:
                         owned[key] = item
             item_changes, partial = [], []
             for row in active:
-                key = tuple(row[key] for key in KEYS)
+                key = _item_key(row)
                 if operation == "DONE" and row["status"] == "S":
                     item_changes.append(dict(row, before="S", after="V"))
                 elif operation != "DONE" and row["status"] == "V":
                     previous = owned.get(key)
-                    if (previous and previous["after"] == "V" and previous["before"] == "S"
+                    if (new_action and previous and previous["after"] == "V" and previous["before"] == "S"
                             and ledger.version(conn, row) == previous["version"]):
                         item_changes.append(dict(row, before="V", after="S", expected_version=previous["version"]))
                     else:
                         partial.append("Item return has no exclusive integration provenance")
-            if protect_return and item_changes and not self._new_return_items(history, payload, item_changes):
+            if (not new_action and before["status"] == "V" and item_changes
+                    and not self._new_return_items(history, payload, item_changes)):
                 return self._preserved_return(before, desired)
             if not apply and (changed or item_changes):
                 raise FarmaxWaitingError("Aguardando a atualização da entrega no Farmax pelo Velide.")
+            # Remember a first matching trip too. Otherwise an audit after
+            # a manual reset to an empty S row looks like first-time catch-up.
+            save = apply and bool(changed or item_changes or new_action or (initial and operation != "WAITING"))
+            if save:
+                related = self._related_records(conn, sale_id)
             if apply and changed:
                 self._check_departure(conn, context, delivery, desired, changed)
                 # Compare every managed field, including NULLs, under the row lock.
@@ -433,7 +609,6 @@ class FarmaxRepository:
                 prior_version = ledger.watch(conn, row)
                 params = {key: row[key] for key in KEYS}
                 params.update(before=row["before"], after=row["after"])
-                from connectors.farmax.projection_ledger import WHERE
                 result = conn.execute(text("UPDATE VENDAS SET STATUS=:after WHERE " + WHERE +
                                            " AND STATUS=:before AND (TIPO_VENDA IS NULL OR TIPO_VENDA<>'D')"), params)
                 if result.rowcount != 1:
@@ -443,13 +618,6 @@ class FarmaxRepository:
                     raise FarmaxEvidenceError("Item provenance trigger did not record the write")
                 deltas.append(dict({key: row[key] for key in KEYS}, before=row["before"],
                                    after=row["after"], version=written_version))
-            final, final_sales, final_context = self._snapshot(conn, sale_id)
-            if final_context != context or any(self._field_value(final, key) != value for key, value in desired.items()):
-                raise FarmaxEvidenceError("Persisted delivery projection does not match the requested effect")
-            for delta in deltas:
-                matching = [row for row in final_sales if all(row[key] == delta[key] for key in KEYS)]
-                if len(matching) != 1 or matching[0]["status"] != delta["after"]:
-                    raise FarmaxEvidenceError("Persisted sale-item projection does not match the requested effect")
             observation = {"WAITING": "WAITING_FIELDS_MATCH", "IN_ROUTE": "DEPARTURE_FIELDS_MATCH",
                            "DONE": "COMPLETED_FIELDS_MATCH"}[operation]
             receipt = dict(observation=observation, outcome="PARTIAL" if partial else "MATCHED",
@@ -458,18 +626,31 @@ class FarmaxRepository:
                            execution_id=payload.get("execution_id"), execution_revision=payload.get("execution_revision"),
                            started_at=payload.get("started_at"), completed_at=payload.get("completed_at"),
                            revision=payload.get("revision"), projection_version=1)
-            if apply and (changed or deltas or new_action):
+            if save:
                 # Consume a new action even when Farmax already matched. A
                 # crash before SQLite ACK must not authorize a later overwrite.
                 # A retried committed application may encounter newer ERP drift.
                 # Preserve its original receipt and record the repair separately.
-                if not new_action and ledger.get(conn, application):
+                if committed:
                     receipt["recovery_of"] = application
                     application = str(uuid.uuid4())
                 ledger.save(conn, application, scope, sale_id, generation, receipt)
+                self._verify_projection(conn, sale_id, snapshot, desired,
+                                        {_item_key(row): row["after"] for row in deltas}, related)
             if authority_check is not None and not authority_check():
                 raise FarmaxWaitingError("A situação da rota mudou. Aguardando os dados atuais do Velide.")
             return dict(receipt, application_id=application)
+
+    @staticmethod
+    def _can_catch_up(before, desired):
+        """Bootstrap an unassigned sale or finish its matching open departure."""
+        if desired["status"] == "S" or before["hora_chegada"] is not None:
+            return False
+        if before["status"] == "S":
+            return before["cd_entregador"] in (None, 0) and before["hora_saida"] is None
+        return (before["status"] == "R" and desired["status"] == "V"
+                and before["cd_entregador"] == desired["cd_entregador"]
+                and before["hora_saida"] == desired["hora_saida"])
 
     @staticmethod
     def _new_return_items(history, payload, changes):
@@ -484,7 +665,7 @@ class FarmaxRepository:
     @staticmethod
     def _preserved_return(before, desired):
         def details(fields):
-            if fields["status"] == "S":
+            if fields["status"] == "S" and fields["cd_entregador"] is None and fields["hora_saida"] is None:
                 return "aguardando saída"
             code = fields["cd_entregador"]
             courier = normalize_farmax_id(code) if code is not None else "—"
@@ -507,7 +688,8 @@ class FarmaxRepository:
         value = row[field]
         return _clock(value) if value is not None and field.startswith("hora_") else value
 
-    def _project(self, conn, sale_id, snapshot, operation, courier, started, completed, apply, presale_observed=False):
+    def _project(self, conn, sale_id, snapshot, operation, courier, started, completed, apply,
+                 presale_observed=False, replay=False):
         delivery, sales, context = snapshot
         if courier is None or not str(courier).strip():
             raise FarmaxMappingMissing("Verified historical courier mapping is missing")
@@ -520,30 +702,25 @@ class FarmaxRepository:
         if status not in ("S", "R", "V"):
             raise FarmaxEvidenceError("Unsupported delivery lifecycle state")
         # An ERP return alone is never a synthetic Velide route completion.
-        finish = operation == "DONE" or (status == "V" and completed is not None)
+        finish = operation == "DONE" or (not apply and status == "V" and completed is not None)
         active = self._ordinary_sale(sales, completing=finish, presale_observed=presale_observed)
         if status == "V" and not finish:
             raise FarmaxReturnRecorded("Retorno registrado no Farmax. Aguardando a confirmação da entrega pelo Velide.")
         target = "V" if finish else "R"
-        arrival = delivery["hora_chegada"]
-        # Velide establishes courier/departure for an open S/R delivery, even
-        # when a Farmax operator previously entered different departure fields.
+        # Compare with recorded Velide facts even for a populated manual return.
+        # A departure-only observation never supplies a physical return.
         desired = {"status": target, "cd_entregador": courier, "hora_saida": started}
-        if status == "V":
-            # A closed native return is historical evidence. Accept Velide DONE
-            # without rewriting populated native departure/arrival fields; fill
-            # only missing fields and complete any remaining eligible items.
-            if delivery["cd_entregador"] not in (None, 0):
-                desired["cd_entregador"] = delivery["cd_entregador"]
-            if delivery["hora_saida"] is not None:
-                desired["hora_saida"] = _clock(delivery["hora_saida"])
         if finish:
-            desired["hora_chegada"] = _clock(arrival) if arrival is not None else completed
+            desired["hora_chegada"] = completed
         changed = {field: value for field, value in desired.items()
                    if self._field_value(delivery, field) != value}
         pending_items = [row for row in active if row["status"] != "V"] if finish else []
         if not apply and (changed or pending_items):
+            if replay:
+                raise FarmaxWaitingError("A ação do Velide já foi registrada. Os dados atuais do Farmax foram preservados.")
             raise FarmaxWaitingError("Aguardando a atualização da entrega no Farmax pelo Velide.")
+        if apply and (changed or pending_items):
+            related = self._related_records(conn, sale_id)
         if apply and changed:
             self._check_departure(conn, context, delivery, desired, changed)
             params = dict(changed, id=sale_id, branch=int(context["branch_id"]), old_status=status)
@@ -567,13 +744,8 @@ class FarmaxRepository:
                 if result.rowcount != 1:
                     raise FarmaxEvidenceError("Sale item changed concurrently or has ambiguous identity")
         if apply and (changed or pending_items):
-            # An installed custom trigger can alter the assigned fields. Never
-            # acknowledge a successful execute as a matching persisted effect.
-            final_delivery, final_sales, final_context = self._snapshot(conn, sale_id)
-            if final_context != context or any(self._field_value(final_delivery, field) != value for field, value in desired.items()):
-                raise FarmaxEvidenceError("Persisted delivery projection does not match the requested effect")
-            if finish and any(row["status"] != "V" for row in self._ordinary_sale(final_sales)):
-                raise FarmaxEvidenceError("Persisted sale-item projection does not match completion")
+            self._verify_projection(conn, sale_id, snapshot, desired,
+                                    {_item_key(row): "V" for row in pending_items}, related)
         return "COMPLETED_FIELDS_MATCH" if finish else "DEPARTURE_FIELDS_MATCH"
 
     def _sale_batches(self, conn, sale_ids, include_address=False):
@@ -623,7 +795,7 @@ class FarmaxRepository:
                 except (ValueError, TypeError, KeyError):
                     complete = False
                 deleted = False
-                if complete and not delivery_rows and logs:
+                if complete and context is not None and not delivery_rows and logs:
                     try:
                         latest = DeliveryLog.model_validate(logs[0])
                         sale_start = datetime.combine(_day(context["sale_date"]), _clock(context["sale_time"]))

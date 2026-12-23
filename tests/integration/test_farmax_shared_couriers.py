@@ -73,9 +73,12 @@ def test_current_execution_resumes_once_with_verified_shared_link(tmp_path, farm
         db.execute(text("""CREATE TRIGGER COUNT_WRITES AFTER UPDATE ON ENTREGAS BEGIN
             INSERT INTO DELIVERYLOG VALUES(1,NEW.CD_VENDA,'UPDATE',CURRENT_TIMESTAMP); END"""))
     journal = seeded(tmp_path, repo)
+    # Confirm a real route transition so this check exercises a queued write
+    # over the existing assignment, including a link saved after the attempt.
+    journal.native_states([remote_state("PENDING", execution=None)])
     with SQLiteManager(journal.path) as db:
         db.delete_mapping_by_velide_id("courier")
-    state = remote_state(status)
+    state = remote_state(status, revision="2")
     journal.native_states([state])
     effect = journal.next_effect()
     with pytest.raises(FarmaxMappingMissing):

@@ -135,6 +135,36 @@ async def test_incomplete_history_never_advances_past_uncommitted_effects(tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["alias", "unknown", "missing", "alias-and-index"])
+async def test_explicit_refusals_only_skip_one_identity_in_a_batch(tmp_path, failure):
+    store = setup(tmp_path, ["other", "d"])
+    server = History()
+
+    def alter(data):
+        if "historyDeliveryStates" in data and failure == "missing":
+            states = data["historyDeliveryStates"]["data"]
+            states["deliveries"] = [s for s in states["deliveries"] if s["deliveryId"] == "d"]
+            states["unavailableDeliveryIds"] = ["other"]
+        if "events0" in data:
+            error = "Conventional execution source unavailable"
+            data["events0"].update(success=False, data=None, error="other" if failure == "unknown" else error)
+            if failure == "alias-and-index":
+                data["events1"]["data"]["executionCoverageComplete"] = False
+
+    server.alter = alter
+    with pytest.raises(RecoveryBlocked):
+        await server.recover(store)
+    assert store.head()[1:] == (None, None)
+    assert store.execution_cursor("other") is None
+    if failure in ("alias", "missing"):
+        assert store.execution_cursor("d") == "end-d"
+        assert len(store.pending()) == 1
+    else:
+        assert store.execution_cursor("d") is None
+        assert store.pending() == []
+
+
+@pytest.mark.asyncio
 async def test_failed_sqlite_commit_cannot_acknowledge_prefetched_history(tmp_path):
     store = setup(tmp_path, ["d", "other"])
     with store.transaction() as db:
