@@ -104,6 +104,45 @@ def test_firebird_atomic_receipt_multiple_sale_rows_and_lost_commit_reply(firebi
         ]
 
 
+@pytest.mark.parametrize("with_start", [False, True])
+def test_scoped_finish_uses_verified_facts_once(firebird, with_start):
+    request = dict(effect(), occurredAt="2026-11-11T13:00:00-03:00")
+    if with_start:
+        request.update(startedAt="2026-11-11T12:00:00-03:00", courierId="courier")
+    with firebird._engine.begin() as db:
+        db.execute(text("UPDATE ENTREGAS SET STATUS='V',CD_ENTREGADOR=42,HORA_SAIDA='11:45:00',HORA_CHEGADA='12:55:00'"))
+        db.execute(text("UPDATE VENDAS SET STATUS='V'"))
+        db.execute(text("DELETE FROM TEST_WRITES"))
+    driver = 5 if with_start else None
+    firebird.apply_integration_effect(request, driver)
+    assert firebird.verify_integration_effect(request) is True
+    with firebird._engine.begin() as db:
+        assert db.execute(text("SELECT STATUS,CD_ENTREGADOR,HORA_SAIDA,HORA_CHEGADA FROM ENTREGAS")).one() == (
+            "V", 5 if with_start else 42, time(12) if with_start else time(11, 45), time(13))
+        assert db.execute(text("SELECT COUNT(*) FROM TEST_WRITES")).scalar() == 1
+        db.execute(text("UPDATE ENTREGAS SET HORA_CHEGADA='13:20:00'"))
+    with pytest.raises(RecoveryBlocked, match="diverge"):
+        firebird.apply_integration_effect(request, driver)
+    with firebird._engine.connect() as db:
+        assert db.execute(text("SELECT HORA_CHEGADA FROM ENTREGAS")).scalar() == time(13, 20)
+        assert db.execute(text("SELECT COUNT(*) FROM TEST_WRITES")).scalar() == 2
+        assert db.execute(text("SELECT COUNT(*) FROM VELIDE_EFFECT_RECEIPTS")).scalar() == 1
+
+
+def test_scoped_cheque_trigger_rolls_back_all_items_delivery_and_receipt(firebird):
+    with firebird._engine.begin() as db:
+        db.execute(text("CREATE TRIGGER VENDAS_BIU0 FOR VENDAS ACTIVE BEFORE INSERT OR UPDATE POSITION 0 "
+                        "AS BEGIN NEW.CHEQUE=''; END"))
+        before = db.execute(text("SELECT * FROM VENDAS ORDER BY ORDEM")).all()
+    with pytest.raises(RecoveryBlocked, match=r"VENDAS\.CHEQUE"):
+        firebird.apply_integration_effect(effect())
+    assert firebird.verify_integration_effect(effect()) is None
+    with firebird._engine.connect() as db:
+        assert db.execute(text("SELECT * FROM VENDAS ORDER BY ORDEM")).all() == before
+        assert db.execute(text("SELECT STATUS,HORA_CHEGADA FROM ENTREGAS")).one() == ("R", None)
+        assert db.execute(text("SELECT COUNT(*) FROM TEST_WRITES")).scalar() == 0
+
+
 def test_firebird_dispatch_restart_confirms_receipt_without_current_courier(firebird, tmp_path, monkeypatch):
     from api.sqlite_manager import SQLiteManager, DeliveryStatus
     from connectors.farmax.farmax_delivery_updater import FarmaxDeliveryUpdater

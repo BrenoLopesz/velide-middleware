@@ -70,15 +70,17 @@ def test_partial_items_remain_excluded_and_unfinished_checkout_is_preserved(farm
             (cancelled_status, "S", "11:05:00"), ("V", "N", "11:05:00")]
 
 
-def test_existing_arrival_preserved_and_manual_return_not_a_velide_completion(farmax_stack):
+def test_manual_return_waits_for_verified_finish(farmax_stack):
     repo, engine = farmax_stack
     with engine.begin() as conn:
         conn.execute(text("UPDATE ENTREGAS SET STATUS='V',HORA_CHEGADA='12:55:00'"))
     with pytest.raises(FarmaxWaitingError, match="confirmação da entrega pelo Velide"):
         repo.apply_delivery_effect(123, payload(repo, "IN_ROUTE"), "America/Sao_Paulo")
+    with pytest.raises(FarmaxWaitingError):
+        repo.observe_delivery_effect(123, payload(repo), "America/Sao_Paulo")
     assert repo.apply_delivery_effect(123, payload(repo), "America/Sao_Paulo") == "COMPLETED_FIELDS_MATCH"
     with engine.connect() as conn:
-        assert conn.execute(text("SELECT HORA_CHEGADA FROM ENTREGAS")).scalar() == "12:55:00"
+        assert conn.execute(text("SELECT HORA_CHEGADA FROM ENTREGAS")).scalar() == "13:00:00"
 
 
 def test_scheduled_overnight_route_stores_original_clocks_without_rewriting_dates(farmax_stack):
@@ -170,6 +172,11 @@ def test_legacy_delivery_methods_still_write_transactionally(farmax_stack):
     pending(engine)
     assert repo.update_delivery_as_in_route(123, 5, time(12)) == "DEPARTURE_FIELDS_MATCH"
     assert repo.update_delivery_as_done(123, time(13)) == "COMPLETED_FIELDS_MATCH"
+    assert repo.update_delivery_as_done(123, time(13)) == "COMPLETED_FIELDS_MATCH"
+    with pytest.raises(FarmaxWaitingError):
+        repo.update_delivery_as_done(123, time(14))
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT HORA_CHEGADA FROM ENTREGAS")).scalar() == "13:00:00"
 
 
 @pytest.mark.parametrize("statuses", [("I", "I"), ("V", "V"), ("S", "C")])
@@ -300,7 +307,7 @@ def test_velide_departure_replaces_manual_farmax_route_fields(farmax_stack, has_
     assert repo.apply_delivery_effect(123, done, "America/Sao_Paulo") == "COMPLETED_FIELDS_MATCH"
     with engine.connect() as conn:
         assert conn.execute(text("SELECT STATUS,HORA_CHEGADA,ID_OPERADOR_CAIXA_ORIGINAL FROM ENTREGAS")).fetchone() == (
-            "V", "12:55:00" if has_arrival else "13:00:00", 90)
+            "V", "13:00:00", 90)
 
 
 def test_velide_done_directly_repairs_manual_departure(farmax_stack):
@@ -312,15 +319,49 @@ def test_velide_done_directly_repairs_manual_departure(farmax_stack):
         assert conn.execute(text("SELECT CD_ENTREGADOR,HORA_SAIDA,HORA_CHEGADA FROM ENTREGAS")).fetchone() == (5, "12:00:00", "13:00:00")
 
 
-def test_closed_native_departure_is_retained_without_holding_velide_done(farmax_stack):
+def test_verified_finish_corrects_all_manual_return_fields(farmax_stack):
     repo, engine = farmax_stack
     with engine.begin() as conn:
         conn.execute(text("UPDATE ENTREGAS SET STATUS='V',CD_ENTREGADOR=99,HORA_SAIDA='11:45:00',HORA_CHEGADA='12:55:00'"))
     assert repo.apply_delivery_effect(123, payload(repo), "America/Sao_Paulo") == "COMPLETED_FIELDS_MATCH"
     with engine.connect() as conn:
         assert conn.execute(text("SELECT STATUS,CD_ENTREGADOR,HORA_SAIDA,HORA_CHEGADA FROM ENTREGAS")).fetchone() == (
-            "V", 99, "11:45:00", "12:55:00")
+            "V", 5, "12:00:00", "13:00:00")
         assert conn.execute(text("SELECT STATUS FROM VENDAS ORDER BY ORDEM")).fetchall() == [("V",), ("V",)]
+
+
+@pytest.mark.parametrize("operation", ["IN_ROUTE", "DONE"])
+def test_legacy_lost_ack_after_noop_does_not_repeat_over_local_change(farmax_stack, operation):
+    from connectors.farmax.farmax_repository import FarmaxRepository
+    repo, engine = farmax_stack
+    request = payload(repo, operation, execution_id="trip")
+    if operation == "DONE":
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE ENTREGAS SET STATUS='V',HORA_CHEGADA='13:00:00'"))
+            conn.execute(text("UPDATE VENDAS SET STATUS='V'"))
+    repo.apply_delivery_effect(123, request, "America/Sao_Paulo")
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE ENTREGAS SET CD_ENTREGADOR=99,HORA_SAIDA='11:45:00'"))
+    request.update(started_at="2026-11-11T12:00:00-03:00", revision="2")
+    with pytest.raises(FarmaxWaitingError, match="preservados"):
+        FarmaxRepository(engine).apply_delivery_effect(123, request, "America/Sao_Paulo")
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT CD_ENTREGADOR,HORA_SAIDA FROM ENTREGAS")).one() == (99, "11:45:00")
+        assert conn.execute(text("SELECT COUNT(*) FROM VELIDE_PROJECTION_APPLY")).scalar() == 1
+
+
+def test_legacy_direct_finish_fences_late_departure_after_manual_reset(farmax_stack):
+    repo, engine = farmax_stack
+    repo.apply_delivery_effect(123, payload(repo, execution_id="trip"), "America/Sao_Paulo")
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE ENTREGAS SET STATUS='S',CD_ENTREGADOR=99,HORA_SAIDA=NULL,HORA_CHEGADA=NULL"))
+    with pytest.raises(FarmaxWaitingError, match="conclusão"):
+        repo.apply_delivery_effect(123, payload(repo, "IN_ROUTE", execution_id="trip"), "America/Sao_Paulo")
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT STATUS,CD_ENTREGADOR FROM ENTREGAS")).one() == ("S", 99)
+    assert repo.apply_delivery_effect(
+        123, payload(repo, "IN_ROUTE", execution_id="second-trip", started_at="2026-11-11T18:00:00Z"),
+        "America/Sao_Paulo") == "DEPARTURE_FIELDS_MATCH"
 
 
 @pytest.mark.parametrize("total,sale_type,concluded,delivery_flag", [
