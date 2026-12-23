@@ -140,6 +140,8 @@ class FarmaxStrategy(IConnectableStrategy):
 
         # Get IDs of everything currently being tracked/monitored
         tracked_ids = self._persistence.get_tracked_ids()
+        if self._persistence.recovery_store:
+            tracked_ids.extend(self._persistence.history_display_ids())
 
         if not tracked_ids:
             self._start_remote_services()

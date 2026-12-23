@@ -286,6 +286,94 @@ def test_reopen_reactivates_same_mapping_and_old_reopen_cannot_regress(tmp_path,
     assert tracking.get_external_id(1) == "d"
 
 
+def test_soft_delete_after_reopen_survives_restart_until_explicit_restoration(tmp_path, qtbot):
+    from models.delivery_table_model import DeliveryRowStatus, map_db_status_to_ui
+    from services.sqlite_service import SQLiteService
+    from services.tracking_persistence_service import TrackingPersistenceService
+
+    store = setup(tmp_path)
+    connector = Mock()
+    asyncio.run(JointRecovery(store, Source()).run())
+    store.dispatch(connector)
+
+    def recover(frontier, current, events=()):
+        source = Source()
+        source.admin = [page([], "a" + frontier, frontier=frontier)]
+        source.history["d"] = [page(list(events), "c" + frontier, frontier=frontier, current=current)]
+        return asyncio.run(JointRecovery(store, source).run())
+
+    pending = dict(state(status="PENDING"), execution=None, deletedAt=None)
+    assert recover("20", pending, [event(20, administrative=True)]) == 1
+    with SQLiteManager(store.path) as db:
+        assert db.get_active_deliveries() == [("d", "1", DeliveryStatus.ADDED)]
+    deleted = dict(pending, deletedAt="2026-10-03T15:45:00Z")
+    assert recover("30", deleted) == 1
+    store = RecoveryStore(store.path, "merchant", "Farmax", "branch")
+    tracking = TrackingPersistenceService(SQLiteService(store.path))
+    tracking.recovery_store = store
+    tracking.initialize()
+    assert tracking.get_external_id(1) == "d" and not tracking.reserve_id(1)
+    assert tracking.get_active_monitored_ids() == tracking.get_tracked_ids() == []
+    assert tracking.history_display_ids() == [1]
+    assert map_db_status_to_ui(tracking.get_current_status(1)) == DeliveryRowStatus.REMOVED
+    with SQLiteManager(store.path) as db:
+        assert db.get_active_deliveries() == []
+        assert db.get_all_deliveries() == [("d", "1", DeliveryStatus.REMOVED)]
+    with store.transaction() as db:
+        store.apply_projection(db, "installation", "20", pending)
+        assert json.loads(db.execute("SELECT state FROM IntegrationProjection").fetchone()[0]) == deleted
+    with pytest.raises(RecoveryBlocked, match="Conflicting state"):
+        recover("30", pending)
+    with pytest.raises(RecoveryBlocked, match="deletedAt"):
+        recover("40", state(status="PENDING"))
+    assert store.head() == ("installation", "a30", "30")
+    assert store.execution_cursor("d") == "c30"
+    tracking.reload_committed()
+    assert tracking.is_archived(1)
+    assert recover("40", pending) == 1
+    tracking.reload_committed()
+    assert tracking.get_active_cache_snapshot() == [("1", "d", DeliveryStatus.ADDED)]
+    assert not tracking.reserve_id(1)
+    assert recover("50", dict(pending, status="CANCELLED")) == 1
+    tracking.reload_committed()
+    assert tracking.is_archived(1)
+    assert map_db_status_to_ui(tracking.get_current_status(1)) == DeliveryRowStatus.CANCELLED
+    assert store.mappings() == [("d", "1")]
+    assert store.execution_cursor("d") == "c50"
+    with store.transaction() as db:
+        assert db.execute("SELECT proof FROM IntegrationExecution").fetchone() == ("fixture:no-prior-effects",)
+        assert db.execute("SELECT count(*) FROM IntegrationEvent").fetchone() == (5,)
+        assert db.execute("SELECT count(*) FROM IntegrationEffect WHERE state='confirmed'").fetchone() == (2,)
+    store.dispatch(connector)
+    assert connector.apply_effect.call_count == 2
+
+
+def test_previous_scoped_schema_repairs_existing_deleted_projection_offline(tmp_path):
+    path = str(tmp_path / "old.db")
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE DeliveryMapping(
+                external_delivery_id TEXT PRIMARY KEY, internal_delivery_id TEXT UNIQUE,
+                status TEXT CHECK(status IN ('ADICIONADO','INDETERMINADO')),
+                deliveryman_id TEXT, create_at TIMESTAMP, updated_at TIMESTAMP);
+            INSERT INTO DeliveryMapping VALUES('d','1.0','ADICIONADO',NULL,'2000','2001');
+            INSERT INTO DeliveryMapping VALUES('live','2','ADICIONADO',NULL,'2000','2001');
+            CREATE TABLE IntegrationProjection(delivery_id TEXT PRIMARY KEY, installation TEXT,
+                                               frontier TEXT, state TEXT);
+            CREATE TABLE IntegrationExecution(delivery_id TEXT PRIMARY KEY, cursor TEXT, proof TEXT);
+            INSERT INTO IntegrationExecution VALUES('d','checkpoint','proof');
+        """)
+        for delivery, deleted in (("d", "2026-10-02T13:00:00Z"), ("live", None)):
+            current = dict(state(delivery, "PENDING"), deletedAt=deleted, execution=None)
+            db.execute("INSERT INTO IntegrationProjection VALUES(?,'installation','30',?)",
+                       (delivery, json.dumps(current)))
+    store = RecoveryStore(path, "merchant", "Farmax", "branch")
+    with SQLiteManager(path) as manager:
+        assert manager.get_active_deliveries() == [("live", "2", DeliveryStatus.ADDED)]
+        assert manager.get_delivery_by_external_id("d") == ("1.0", DeliveryStatus.REMOVED)
+    assert store.execution_cursor("d") == "checkpoint"
+
+
 def test_board_absence_and_notifications_have_no_commercial_effect(qtbot):
     from services.velide_action_handler import VelideActionHandler
     handler = VelideActionHandler(Mock())

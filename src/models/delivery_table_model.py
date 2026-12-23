@@ -138,6 +138,7 @@ DB_TO_UI_MAP: Dict[DeliveryStatus, DeliveryRowStatus] = {
     DeliveryStatus.INDETERMINATE: DeliveryRowStatus.INDETERMINATE,
     DeliveryStatus.RECONCILED_COMPLETED: DeliveryRowStatus.RECONCILED_COMPLETED,
     DeliveryStatus.CANCELLED: DeliveryRowStatus.CANCELLED,
+    DeliveryStatus.REMOVED: DeliveryRowStatus.REMOVED,
     DeliveryStatus.MISSING: DeliveryRowStatus.MISSING,
     DeliveryStatus.FAILED: DeliveryRowStatus.ERROR,
 }

@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
-from api.sqlite_manager import SQLiteManager
+from api.sqlite_manager import DeliveryStatus, SQLiteManager
 from utils.velide_status_to_local import map_velide_status_to_local
 
 
@@ -312,7 +312,6 @@ class RecoveryStore:
                 self._finish_journal_import(db, internal_id, error=error)
 
     def complete_import(self, internal_id, job_id, response):
-        from api.sqlite_manager import DeliveryStatus
         internal_id = internal_identity(internal_id)
         with self.transaction() as db:
             internal_id = self.import_identity(db, internal_id)
@@ -544,6 +543,10 @@ class RecoveryStore:
                 if previous[2] != canonical(state):
                     db.execute("UPDATE IntegrationProjection SET state=? WHERE delivery_id=?", (canonical(state), delivery_id))
                 return
+            if "deletedAt" not in state and json.loads(previous[2]).get("deletedAt") is not None:
+                raise RecoveryBlocked("Restoration requires an explicit deletedAt at a newer frontier")
+        if state.get("deletedAt") is not None:
+            local = DeliveryStatus.REMOVED
         db.execute(
             "INSERT OR REPLACE INTO IntegrationProjection VALUES(?,?,?,?)",
             (delivery_id, installation, frontier, canonical(state)),

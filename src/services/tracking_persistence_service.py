@@ -122,6 +122,7 @@ class TrackingPersistenceService(QObject):
 
             is_terminal = (
                 status == DeliveryStatus.CANCELLED
+                or status == DeliveryStatus.REMOVED
                 or status == DeliveryStatus.DELIVERED
                 or (self.recovery_store and status in (DeliveryStatus.FAILED, DeliveryStatus.MISSING))
                 or status == DeliveryStatus.INDETERMINATE
@@ -312,6 +313,11 @@ class TrackingPersistenceService(QObject):
         """
         return [int(k) for k in self._status_cache.keys()]
 
+    def history_display_ids(self) -> List[int]:
+        """Archived scoped rows needing dashboard details, never active polls."""
+        return [int(key) for key in self._archived_ids
+                if self._all_statuses.get(key) == DeliveryStatus.REMOVED]
+
     def register_new_delivery(
         self, internal_id: RawID, external_id: str, status: DeliveryStatus
     ):
@@ -444,6 +450,7 @@ class TrackingPersistenceService(QObject):
         terminal_states = (
             DeliveryStatus.DELIVERED,
             DeliveryStatus.CANCELLED,
+            DeliveryStatus.REMOVED,
             DeliveryStatus.INDETERMINATE,
             DeliveryStatus.RECONCILED_COMPLETED,
         )

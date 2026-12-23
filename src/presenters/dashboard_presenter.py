@@ -227,6 +227,13 @@ class DashboardPresenter(QObject):
             )
             return
 
+        tracking = self._services.tracking_persistence
+        if tracking.recovery_store and status == DeliveryRowStatus.ADDED:
+            # A late intake/restoration callback describes the import, not the
+            # delivery's current lifecycle at the recovered frontier.
+            committed = tracking.get_current_status(order_id)
+            if committed is not None:
+                status = map_db_status_to_ui(committed)
         self._dashboard_view.deliveries_table.update_delivery(order_id, order, status)
 
     def _update_footer(self, state: ConnectionState):

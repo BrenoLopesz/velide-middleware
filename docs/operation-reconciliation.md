@@ -41,6 +41,15 @@ Existing mappings have **no implied baseline**. Use the evidence-driven upgrade
 CLI below. New imports created by this consumer start with proven no-effects-sent
 coverage. A terminal snapshot alone never establishes an ERP receipt.
 
+A non-null `deletedAt` in the scoped projection archives the mapping as
+`REMOVIDA` (dashboard: **Removida**), independently of the underlying lifecycle.
+It leaves the order out of active polling and keeps the identity, checkpoints,
+events and commercial obligations. Deletion produces no ERP command. A newer
+authoritative snapshot with explicit `deletedAt: null` can restore the same
+order to pending. A real `CANCELLED` outcome is shown as **Cancelado**.
+The mapping schema upgrade also repairs already saved deletions before the
+first offline dashboard load.
+
 ## Modern asynchronous import
 
 Recovery-enabled clients use `importDelivery(input: ImportDeliveryInput!)`, then
