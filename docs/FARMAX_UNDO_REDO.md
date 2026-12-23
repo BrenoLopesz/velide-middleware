@@ -3,7 +3,7 @@
 Stack: Middleware PR #4 → this change; server PR #250 → companion
 [PR #271](https://github.com/BrenoLopesz/velide-server/pull/271).
 Deploy the companion server migration/API
-before this Middleware version. Legacy transport retains its existing behavior.
+before this Middleware version. See the legacy receipt and upgrade checks below.
 
 ## Authority and representation
 
@@ -32,7 +32,7 @@ the courier, execution or times. Original timezone-aware instants are retained
 locally; Firebird TIME stores installation-local clocks at 100µs precision.
 Business dates and checkout timestamps are unchanged.
 
-### A return is not ordinary drift
+### Manual logistics and route changes
 
 The web operator uses **Finalizar Rota** when the courier returns. If staff
 already recorded a return in Farmax (`ENTREGAS.STATUS='V'`), merely reading
@@ -46,11 +46,12 @@ An intentional undo can reopen the delivery, not the commercial sale.
   status, execution ID, remote courier and departure/finish instants. A feed
   notification, merchant revision, hold, local mapping change or 60-second
   audit alone does not authorize changing an existing return.
-- With no prior trip, preserve a conflicting return. If the first finish
-  after restart conflicts with an already returned sale and the previous
-  session had not observed a return, preserve it too. The two changes cannot
-  be ordered from their clock values. A pending or in-route Farmax delivery
-  can still catch up directly to completed.
+- A first observation preserves an existing assignment or conflicting return.
+  A clean, unassigned `S` delivery can catch up directly; an open `R` departure
+  that matches the courier and start can catch up to completed. Polling a
+  previously applied trip leaves manual changes in place, including a reset to
+  `S`. A queued action retains its one application ID while waiting for a link,
+  checkout or restart. Local clock order alone never authorizes replacement.
 - A preserved difference is acknowledged as `RETURN_PRESERVED`, not a
   successful write or terminal match. It is visible without a retry loop,
   popup or cashier action. Recheck on the next audit or route change.
@@ -84,7 +85,8 @@ with an explicit synchronization error rather than inventing ownership.
 
 Receipts commit in the **same ERP transaction** as delivery/item writes. A crash
 before local acknowledgement therefore cannot lose the original before-image.
-Retries read current fields and retained receipts. No-op audits skip ERP updates
+Retries read current fields and retained receipts. A matching first departure
+or finish records a baseline receipt. Subsequent no-op audits skip ERP updates
 and do not append receipts. A new route action consumes its application ID
 even if Farmax already matches. An invalidated but unacknowledged copy of the
 same target reuses that ID, so losing the SQLite acknowledgement cannot let
@@ -96,13 +98,43 @@ only exact owned items back to `S` when their current value **and write version*
 still match the receipt. A later native `V → V` write consumes that ownership.
 Pre-existing native returns and uncertain historical items remain unchanged and
 produce a partial outcome. Intervening `C/D/I` and merchandise-return items are
-never revived. Native triggers still run; in particular `VENDAS` updates can
-clear `CHEQUE`. This is logistics compensation, not byte-for-byte transaction undo.
+never revived.
 
-Cashier transfer, payment, stock, fiscal state, sale conclusion, terminal and
-financial records are outside these writes. Missing/duplicate/source-incarnation
-conflicts fail targeted identity checks. An all-cancelled/returned source cannot
-be made eligible by reversing commercial records.
+### Commercial integrity and deployment checks
+
+The native, legacy and scoped writers compare the full locked `ENTREGAS` and
+`VENDAS` rows with the resulting rows before commit. Only requested logistics
+fields, the `ENVIADO` transmission marker cleared by Farmax, and planned item
+`STATUS` transitions may change. The check includes inactive items and
+installation-specific columns. The transaction also compares the sale's linked
+rows in `CAIXA` and other tables keyed by `CD_VENDA`, excluding `DELIVERYLOG`
+and integration-owned item versions. These extra values stay in memory.
+
+If `VENDAS_BIU0` clears a populated `CHEQUE`, for example, the transaction
+rolls back the delivery, item statuses, logs, versions and receipt. The error
+identifies `VENDAS.CHEQUE` without its value. Have support review the database
+configuration and the retained obligation before resuming. Do not disable
+vendor triggers, compensate with another sale update, recreate the sale, infer
+checkout or perform a cashier transfer.
+
+Before enabling writes, qualify the installation's triggers and check read
+permissions and query plans for `CD_VENDA` lookups. Side effects outside the
+sale key or in independent transactions, external systems and the PDV transfer
+workflow (#79) require separate qualification. These checks cannot recover
+commercial data already changed by an older installation.
+
+The unscoped legacy writer uses `VELIDE_PROJECTION_APPLY` with a separate
+scope and one receipt per sale, execution and operation. It needs permission
+to install the receipt table and index. It does not install the native item
+trigger. A confirmed finish sets the actual arrival and verified courier and
+departure even after a manual return. A replay only compares the fields;
+later manual changes are preserved. Review uncertain pre-upgrade legacy
+operations against retained evidence before restarting: older versions did
+not keep this ERP receipt. Never discard an existing receipt to force replay.
+
+Missing/duplicate/source-incarnation conflicts fail targeted identity checks.
+An all-cancelled/returned source cannot be made eligible by reversing
+commercial records.
 
 After source identity validation, a native projection with no eligible items
 waits without changing delivery or sale fields. If the same correlated source

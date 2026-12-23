@@ -184,8 +184,10 @@ against cashier records. Never reconstruct checkout or payment from a route time
 Only logistics fields are projected. The locked delivery, branch, customer
 and sale items must match the retained intake identity. Reviewed mappings
 predating the intake journal pin their first qualified source snapshot.
-A mapped departure may precede checkout. A return waits for the departure
-and concluded active items (including during partial conversion); it never
+A mapped departure may precede checkout. A return uses the verified `startedAt`
+and mapped courier when supplied. Historical effects without `startedAt` require
+an existing confirmed Farmax departure. A return waits for concluded active
+items (including during partial conversion); it never
 sets `CONCLUIDO` or `HORAFINAL`. The failed transaction leaves no success
 receipt. Later work on that sale waits, while other sales can proceed.
 
@@ -196,6 +198,13 @@ same key is retried and its receipt verified before any new write. A mismatched
 payload, missing sale, missing driver mapping or missing receipt schema blocks.
 An existing matching receipt is verified before consulting current courier mappings:
 removal of a courier mapping after an uncertain commit does not prevent confirmation.
+Older completion receipts can contain the requested payload hash even when
+Farmax kept a different manual arrival. Verification also reads the delivery
+and compares the actual return and any supplied start. A discrepancy blocks
+confirmation and replay. Check both the recorded route and the current sale,
+including subsequent trips and manual edits. Retain the receipt, resolve
+uncertainty with reviewed evidence, and use a fresh verified action for any
+correction. Check previously confirmed obligations separately during upgrade.
 Local pending/inflight rows survive restart; confirmed effects are never resent.
 Execution effects are ordered by archive frontier and publication. The complete
 ledger, including confirmed and inflight effects, prevents an old dispatch from
