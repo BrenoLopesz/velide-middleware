@@ -35,7 +35,7 @@ class LinkOptions(BaseModel):
     deliveries: List[LinkCandidate]
 
 
-STATE_FIELDS = """externalOrderId found revision jobId importStatus deliveryId deliveryStatus
+STATE_FIELDS = """externalOrderId found revision logisticsRevision jobId importStatus deliveryId deliveryStatus
     deleted heldAt cancelledAt cancellationReason cancellation cancellationRequestId retainedOutcome code retryable error
     execution { id revision courierId status startedAt completedAt abortedAt }
     source { connectionId externalOrderId customerName customerContact sourceContext }
@@ -121,8 +121,18 @@ class NativeVelide:
             raise NativeApiError("Accepted import has no job ID", "INVALID_RESPONSE", True)
         return result
 
+    async def _state_request(self, query, variables, field):
+        try:
+            return await self._request(query, variables, field)
+        except NativeApiError as error:
+            # Rolling upgrades: only retry an unknown optional selection, never
+            # a failed authorization or an application error.
+            if 'Cannot query field "logisticsRevision"' not in str(error):
+                raise
+            return await self._request(query.replace(" logisticsRevision", ""), variables, field)
+
     async def order_states(self, references):
-        result = await self._request("""query($merchantId:ID!,$connectionId:ID!,$refs:[String!]!) {
+        result = await self._state_request("""query($merchantId:ID!,$connectionId:ID!,$refs:[String!]!) {
             integrationOrderStates(merchantId:$merchantId,connectionId:$connectionId,externalOrderIds:$refs) {
             """ + STATE_FIELDS + " } }", {"merchantId": self.native.merchant_id,
                                            "connectionId": self.native.connection_id, "refs": references}, "integrationOrderStates")
@@ -131,7 +141,7 @@ class NativeVelide:
         return result
 
     async def list_orders(self, after=""):
-        states = await self._request("""query($merchantId:ID!,$connectionId:ID!,$after:String) {
+        states = await self._state_request("""query($merchantId:ID!,$connectionId:ID!,$after:String) {
             integrationOrders(merchantId:$merchantId,connectionId:$connectionId,after:$after,limit:100) {
             """ + STATE_FIELDS + " } }", {"merchantId": self.native.merchant_id,
                                            "connectionId": self.native.connection_id, "after": after}, "integrationOrders")

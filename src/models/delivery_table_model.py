@@ -27,7 +27,7 @@ class DeliveryIdNotFoundError(LookupError):
 
 class DeliveryRowStatus(Enum):
     WRITE_PENDING = "Farmax pendente"
-    RETURN_PRESERVED = "Retorno no Farmax"
+    RETURN_PRESERVED = "Dados no Farmax"
     CHECKOUT = "Aguardando caixa"
     CHECK_PRESALE = "Conferir pré-venda"
     LINK_COURIER = "Vincular entregador"
@@ -72,7 +72,7 @@ STATUS_DETAILS = {
     DeliveryRowStatus.CHECK_PRESALE: "Confira a pré-venda no Farmax. Se não houver fechamento, acione o suporte. Não reenvie.",
     DeliveryRowStatus.CHECKOUT: "O retorno será registrado após a confirmação do caixa.",
     DeliveryRowStatus.WRITE_PENDING: "A atualização no Farmax ainda não foi confirmada.",
-    DeliveryRowStatus.RETURN_PRESERVED: "Retorno já registrado no Farmax.",
+    DeliveryRowStatus.RETURN_PRESERVED: "Dados da entrega preservados no Farmax.",
     DeliveryRowStatus.LINK_COURIER: "Abra Configurar Entregadores nesta conexão. Não reenvie o pedido.",
     DeliveryRowStatus.UNDEFINED: "Não foi possível identificar a situação da entrega.",
     DeliveryRowStatus.MISSING: (

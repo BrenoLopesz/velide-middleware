@@ -216,7 +216,7 @@ def test_matching_first_finish_does_not_authorize_replay_over_manual_reset(tmp_p
         assert conn.execute(text("SELECT STATUS FROM VENDAS")).all() == [("S",)] * 2
 
 
-def test_conflicting_offline_finishes_wait_for_the_next_real_change(tmp_path, farmax_stack, remote_state):
+def test_offline_finish_wins_once_then_waits_for_the_next_real_change(tmp_path, farmax_stack, remote_state):
     repo, engine = farmax_stack
     journal = seeded(tmp_path, repo)
     journal.native_states([remote_state("IN_TRANSIT")])
@@ -226,7 +226,10 @@ def test_conflicting_offline_finishes_wait_for_the_next_real_change(tmp_path, fa
         conn.execute(text("UPDATE VENDAS SET STATUS='V'"))
     journal = SyncJournal(journal.path, journal.scope, source_timezone=ZONE)
     journal.native_states([remote_state(revision="2")])
-    assert apply(journal, repo)["outcome"] == "RETURN_PRESERVED"
+    assert apply(journal, repo)["outcome"] == "MATCHED"
+    assert delivery(engine) == ("V", 5, "12:00:00", "13:00:00")
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE ENTREGAS SET HORA_CHEGADA='13:05:00'"))
     equivalent = remote_state(revision="3")
     equivalent["execution"]["completedAt"] = "2026-11-11T13:00:00.000-03:00"
     journal.native_states([equivalent])
