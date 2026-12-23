@@ -198,7 +198,7 @@ def test_r5_mutation_during_bootstrap_does_not_lose_periodic_recovery(qtbot,monk
         if method == "bootstrap_status":
             deferred.append(kwargs["success"])
         elif method == "active_orders":
-            kwargs["success"]([])
+            kwargs["success"](([], None))
     journal.submit.side_effect = submit
     gateway = MagicMock(config=api_config(),generation=1)
     service = NativeReconciliationService(gateway,journal,TargetSystem.FARMAX)

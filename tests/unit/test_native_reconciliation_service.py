@@ -4,6 +4,7 @@ import pytest
 from PyQt5.QtCore import QCoreApplication
 
 from api.velide_gateway import VelideGateway
+from api.sync_journal import AuditPage, NativeReadPlan
 from config import ApiConfig, NativeApiConfig, TargetSystem
 from services.native_reconciliation_service import NativeReconciliationService
 from workers.native_api_worker import NativeSignals
@@ -93,9 +94,7 @@ def start(harness, bootstrapped=True):
 
 
 def load_orders(harness, count=1):
-    harness.journal.complete(
-        "active_orders", [{"internal_id": str(index)} for index in range(count)]
-    )
+    harness.journal.complete("active_orders", NativeReadPlan([str(index) for index in range(count)]))
     return harness.workers[-1] if count else None
 
 
@@ -106,6 +105,112 @@ def state(revision):
 def complete_read(harness, worker, revision=1):
     worker.signals.result.emit([state(revision)])
     harness.journal.complete("native_states", [])
+
+
+def test_ten_additions_during_audit_finish_page_then_read_only_changes(reconciler, qtbot):
+    h = reconciler
+    start(h)
+    history = [f"old-{i:03}" for i in range(100)]
+    audit = AuditPage(frozenset(history), history[-1], "old-999")
+    h.journal.complete("active_orders", NativeReadPlan(["active"] + history, audit))
+    additions = [f"new-{i}" for i in range(10)]
+    for key in additions:
+        h.service.invalidate_pending_reads(key)  # sending
+        h.service.invalidate_pending_reads(key)  # durable acceptance
+    assert len(h.workers) == 1
+    for index in range(2):
+        refs, = h.workers[index].args
+        assert refs == (["active"] + history)[index * 100:(index + 1) * 100]
+        h.workers[index].signals.result.emit([dict(state(1), externalOrderId=key) for key in refs])
+        assert h.journal.calls[-1].args[-1] == (audit if index else None)
+        h.journal.complete("native_states", [])
+    qtbot.waitUntil(lambda: h.journal.count("active_orders") == 2)
+    assert h.journal.calls[-1].args == (additions, [], False, False)
+    h.journal.complete("active_orders", NativeReadPlan(additions))
+    assert h.workers[-1].args == (additions,)
+    h.workers[-1].signals.result.emit([dict(state(2), externalOrderId=key) for key in additions])
+    h.journal.complete("native_states", [])
+    assert len(h.published) == 111 and len(h.workers) == 3
+    h.service.trigger_reconciliation()  # a reconnect doesn't buy another audit
+    assert h.journal.calls[-1].args == ([], [], True, False)
+    load_orders(h, count=0)
+    h.service.timer.timeout.emit()
+    assert h.journal.calls[-1].args == ([], [], True, True)
+
+
+@pytest.mark.parametrize("phase", ["request", "commit"])
+def test_changed_id_fenced_without_discarding_neighbor(reconciler, qtbot, phase):
+    h = reconciler
+    start(h)
+    worker = load_orders(h, count=2)
+    if phase == "request":
+        h.service.invalidate_pending_reads("0")
+    other = dict(state(1), externalOrderId="1")
+    worker.signals.result.emit([state(1), other])
+    if phase == "commit":
+        h.service.invalidate_pending_reads("0")
+    else:
+        assert h.journal.calls[-1].args[0] == [other]
+    h.journal.complete("native_states", [])
+    assert h.published == [other]
+    qtbot.waitUntil(lambda: h.journal.count("active_orders") == 2)
+    assert h.journal.calls[-1].args == (["0"], [], False, False)
+    complete_read(h, load_orders(h), revision=2)
+    assert h.published == [other, state(2)]
+
+
+def test_changed_and_job_hints_survive_failure_burst_and_reconnect(reconciler, qtbot, monkeypatch):
+    h = reconciler
+    start(h)
+    load_orders(h, count=0)
+    for _ in range(10):
+        h.service.invalidate_pending_reads("0")
+        h.service.job_changed("job")
+    qtbot.waitUntil(lambda: h.journal.count("active_orders") == 2)
+    assert h.journal.calls[-1].args == (["0"], ["job"], False, False)
+    failed = load_orders(h)
+    h.service.invalidate_pending_reads("0")
+    monkeypatch.setattr("services.reconciliation_cooldown.random.randint", lambda low, high: high)
+    failed.signals.failed.emit({"message": "offline"})
+    deadline = h.service._cooldown.until
+    assert h.service._refresh_timer.interval() == 75000
+    h.gateway.update_token("replacement-token")
+    for i in range(10):
+        h.service.invalidate_pending_reads(str(i))
+        h.service.trigger_reconciliation()
+        h.service.job_changed("job-2")
+    assert h.service._cooldown.until == deadline
+    assert h.service._refresh_timer.interval() == 75000
+    h.service._refresh_timer.stop()
+    h.service._refresh_timer.timeout.emit()  # even an early timer cannot bypass it
+    assert h.journal.count("active_orders") == 2
+    h.service._cooldown.until = 0
+    h.service._refresh_timer.stop()
+    h.service._refresh_timer.timeout.emit()
+    assert h.journal.calls[-1].args == ([str(i) for i in range(10)], ["job", "job-2"], True, False)
+    assert h.errors == ["offline"]
+
+
+def test_reconnect_mid_audit_reloads_hints_and_leaves_page_for_next_tick(reconciler, qtbot):
+    h = reconciler
+    start(h)
+    audit = AuditPage(frozenset(["0"]), "0", "9")
+    h.journal.complete("active_orders", NativeReadPlan(["0"], audit))
+    old = h.workers[-1]
+    h.service.invalidate_pending_reads("new")
+    h.gateway.update_token("replacement-token")
+    h.service.trigger_reconciliation()
+    old.signals.result.emit([state(1)])
+    qtbot.waitUntil(lambda: h.journal.count("active_orders") == 2)
+    assert not h.published and not h.journal.count("native_states")
+    assert h.journal.calls[-1].args == (["new"], [], True, False)
+    load_orders(h, count=0)
+    h.service.timer.timeout.emit()
+    assert h.journal.calls[-1].args == ([], [], True, True)
+    h.journal.complete("active_orders", NativeReadPlan(["0"], audit))
+    complete_read(h, h.workers[-1], revision=2)
+    assert h.journal.calls[-1].args[-1] == audit
+    assert h.published == [state(2)]
 
 
 @pytest.mark.parametrize("phase", ["active_orders", "order_states", "native_states"])
@@ -204,7 +309,8 @@ def test_failure_retains_refresh_with_delayed_retry(reconciler, qtbot, phase):
 
     assert h.errors == ["temporary failure"]
     assert h.service._refresh_timer.isActive()
-    assert h.service._refresh_timer.interval() == h.service.timer.interval()
+    interval = h.service.timer.interval()
+    assert interval < h.service._refresh_timer.interval() <= interval * 1.25
     attempts = len(h.journal.calls) + len(h.workers)
     for _ in range(20):
         h.service.trigger_reconciliation()
@@ -212,6 +318,7 @@ def test_failure_retains_refresh_with_delayed_retry(reconciler, qtbot, phase):
     assert len(h.journal.calls) + len(h.workers) == attempts
 
     # Fire the retry deterministically, without a wall-clock sleep.
+    h.service._cooldown.until = 0
     h.service._refresh_timer.stop()
     h.service._refresh_timer.timeout.emit()
     qtbot.waitUntil(
@@ -303,6 +410,11 @@ def test_stop_cancels_queued_follow_up(reconciler, failed):
 
     start(h)
     QCoreApplication.processEvents()
+    if failed:
+        assert h.journal.count("active_orders") == 1
+        h.service._cooldown.until = 0
+        h.service._refresh_timer.stop()
+        h.service._refresh_timer.timeout.emit()
     assert h.journal.count("active_orders") == 2
 
 
@@ -385,6 +497,7 @@ def test_recovery_waits_for_durable_checkpoint_and_retries_failed_save(reconcile
     h.service.ensure_recovered()
     assert not recovered and not h.service._bootstrapped
 
+    h.service._cooldown.until = 0
     h.service._refresh_timer.stop()
     h.service._refresh_timer.timeout.emit()
     assert h.workers[-1].operation == "list_orders"

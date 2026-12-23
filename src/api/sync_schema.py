@@ -3,7 +3,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 
 def migrate_sync_schema(conn, path):
@@ -134,6 +134,14 @@ def migrate_sync_schema(conn, path):
                 decision TEXT NOT NULL, evidence TEXT NOT NULL,
                 observed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')))""")
             conn.execute("CREATE INDEX farmax_decisions ON SyncFarmaxDecisions(scope,internal_id,sequence)")
+        if version < 11:
+            # Keep the ordinary poll and the historical keyset walk independent.
+            conn.execute("""CREATE INDEX sync_active ON SyncOrders(scope,internal_id)
+                WHERE submission<>'TERMINAL' AND cancellation<>'ACKNOWLEDGED'""")
+            conn.execute("""CREATE INDEX sync_history ON SyncOrders(scope,internal_id)
+                WHERE external_id IS NOT NULL AND (submission='TERMINAL' OR cancellation='ACKNOWLEDGED')""")
+            conn.execute("""CREATE INDEX sync_job ON SyncOrders(scope,job_id)
+                WHERE job_id IS NOT NULL""")
         if version != SCHEMA_VERSION:
             conn.execute("PRAGMA user_version={}".format(SCHEMA_VERSION))
         conn.commit()

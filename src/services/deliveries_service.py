@@ -459,9 +459,13 @@ class DeliveriesService(QObject):
                 return
             worker = NativeApiWorker(gateway, "retry_order", internal_id,
                 preflight=lambda: self._dispatcher._current(ticket) and self._journal.journal.retry_is_current(internal_id,row["job_id"],row["effect_generation"]))
-            self._dispatcher.mutation_changed.emit()
+            self._dispatcher.mutation_changed.emit(internal_id)
+            def committed(result):
+                if self._dispatcher._current(ticket):
+                    self._dispatcher.mutation_changed.emit(internal_id)
+                    self._on_import_accepted(internal_id, result["jobId"])
             worker.signals.result.connect(lambda result: self._journal.submit("accepted_job", internal_id, result["jobId"],
-                success=lambda _: self._on_import_accepted(internal_id,result["jobId"]) if self._dispatcher._current(ticket) else None))
+                success=lambda _: committed(result)))
             worker.signals.failed.connect(lambda error: self._on_delivery_request_failure(internal_id, error["message"]) if self._dispatcher._current(ticket) else None)
             QThreadPool.globalInstance().start(worker)
         self._journal.submit("retry_work", internal_id, True, success=prepared,
