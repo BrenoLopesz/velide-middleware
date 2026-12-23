@@ -51,7 +51,7 @@ class FarmaxDeliveryUpdater(QObject):
             self.update_success.emit(effect["internalId"], effect["type"])
             return
         driver_id = None
-        if effect["type"] == "START_ROUTE":
+        if effect["type"] == "START_ROUTE" or effect.get("startedAt"):
             with SQLiteManager(self._db_path) as db:
                 driver_id = db.get_local_id(effect["courierId"])
             if not driver_id:

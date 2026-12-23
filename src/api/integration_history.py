@@ -54,6 +54,8 @@ class IntegrationHistory:
                     raise RecoveryBlocked("Server omitted recorded dispatch courier")
                 effects = [dict(type=effect_type, occurredAt=facts["occurredAt"],
                                 courierId=facts.get("courierId"))]
+                if effect_type == "COMPLETE_DELIVERY" and facts.get("startedAt"):
+                    effects[0]["startedAt"] = facts["startedAt"]
             events.append(dict(
                 eventId=entry["eventId"], deliveryId=entry["deliveryId"],
                 sourceKind=entry["kind"],

@@ -7,6 +7,7 @@ import logging
 from time import monotonic
 import uuid
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 from datetime import date, datetime, time
 from itertools import chain
 from typing import List, Tuple
@@ -62,16 +63,29 @@ class FarmaxRepository:
         VELIDE_EFFECT_RECEIPTS must be installed by the deployment migration.
         Do not infer receipt existence from the sale's current status.
         """
-        if effect.get("origin") != "CONVENTIONAL":
+        correction = effect.get("origin") == "CORRECTION" and effect.get("sourceKind") == "CORRECTION"
+        if effect.get("origin") != "CONVENTIONAL" and not correction:
             raise RecoveryBlocked("Administrative outcomes cannot update Farmax")
-        if effect.get("type") not in ("START_ROUTE", "COMPLETE_DELIVERY"):
+        reset = correction and effect.get("type") == "RESET_DELIVERY"
+        if not reset and effect.get("type") not in ("START_ROUTE", "COMPLETE_DELIVERY"):
             raise RecoveryBlocked("Unsupported Farmax effect")
-        if not all(effect.get(key) for key in (
-            "effectKey", "sourceEventId", "deliveryId", "routeId", "executionId",
-        )):
+        required = ("effectKey", "sourceEventId", "deliveryId")
+        if not reset:
+            required += ("routeId", "executionId")
+        if not all(effect.get(key) for key in required):
             raise RecoveryBlocked("Missing canonical execution identity")
-        occurred = recorded_time(effect.get("occurredAt"))
-        physical_time = occurred.time()
+        occurred = None if reset else recorded_time(effect.get("occurredAt"))
+        # New scoped effects use the same item provenance and compare-and-set
+        # rules as native projections. Older clock-only receipts remain readable.
+        reversible = bool(effect.get("installationId") and (
+            reset or effect["type"] == "START_ROUTE" or effect.get("startedAt")))
+        if correction and (not reversible or effect["sourceEventId"] != effect.get("archiveSequence")):
+            raise RecoveryBlocked("Missing verified delivery correction")
+        if reversible:
+            try:
+                ProjectionLedger(self._engine).ensure()
+            except FarmaxEvidenceError as error:
+                raise RecoveryBlocked(str(error)) from error
         payload_hash = digest(effect)
         with self._engine.begin() as conn:
             if self._verified_receipt(conn, effect, driver_id):
@@ -92,8 +106,26 @@ class FarmaxRepository:
                     raise RecoveryBlocked("Missing scoped VENDAS identity")
                 self._check_episode(conn, sale, expected)
                 self._check_source_context(sale, context, expected)
-                if effect["type"] == "START_ROUTE":
-                    self._project(conn, sale, snapshot, "IN_ROUTE", driver_id, physical_time, None, True)
+                if reversible:
+                    kind = effect["type"]
+                    if kind == "COMPLETE_DELIVERY" and any(item["concluido"] != "S" for item in active):
+                        raise RecoveryDeferred("Aguardando a finalização da venda no caixa do Farmax.")
+                    if not reset and (not effect.get("courierId") or driver_id is None):
+                        raise RecoveryBlocked("Missing verified courier for recorded departure")
+                    projection = dict(
+                        operation={"RESET_DELIVERY": "WAITING", "START_ROUTE": "IN_ROUTE",
+                                   "COMPLETE_DELIVERY": "DONE"}[kind],
+                        execution_id=effect.get("executionId"), courier_local_id=driver_id,
+                        started_at=effect.get("startedAt") if kind == "COMPLETE_DELIVERY" else effect.get("occurredAt"),
+                        completed_at=effect.get("occurredAt") if kind == "COMPLETE_DELIVERY" else None,
+                        application_id=str(uuid.uuid5(uuid.NAMESPACE_URL, effect["effectKey"])),
+                        route_action=True, generation=int(effect["archiveSequence"]), source_context=expected,
+                        source_scope=digest(["history", effect["installationId"], effect["deliveryId"], context["branch_id"]]),
+                        farmax_episode=expected.get("farmax_episode"),
+                    )
+                    self._execute_projection(sale, projection, None, True, None, connection=conn)
+                elif effect["type"] == "START_ROUTE":
+                    self._project(conn, sale, snapshot, "IN_ROUTE", driver_id, occurred.time(), None, True)
                 else:
                     # The historical feed does not prove whether S/N is an
                     # intermediate pre-sale conversion. Require cashier evidence.
@@ -113,7 +145,7 @@ class FarmaxRepository:
                             raise RecoveryDeferred("Aguardando a saída confirmada no Farmax.")
                         departure = _clock(delivery["hora_saida"])
                     courier = delivery["cd_entregador"] if driver_id is None else driver_id
-                    self._project(conn, sale, snapshot, "DONE", courier, departure, physical_time, True)
+                    self._project(conn, sale, snapshot, "DONE", courier, departure, occurred.time(), True)
             except FarmaxWaitingError as error:
                 raise RecoveryDeferred(str(error)) from error
             except (ValueError, TypeError, KeyError) as error:
@@ -457,8 +489,8 @@ class FarmaxRepository:
                 raise FarmaxWaitingError("A situação da rota mudou. A atualização do Farmax será refeita com os dados atuais.")
             return result
 
-    def _execute_projection(self, sale_id, payload, source_timezone, apply, authority_check):
-        """Native latest-state projection; legacy clock-only callers keep their contract."""
+    def _execute_projection(self, sale_id, payload, source_timezone, apply, authority_check, *, connection=None):
+        """Apply the target and provenance in the caller's receipt transaction, or open one."""
         sale_id = int(normalize_farmax_id(sale_id))
         operation = payload.get("operation")
         if operation not in ("WAITING", "IN_ROUTE", "DONE"):
@@ -469,12 +501,14 @@ class FarmaxRepository:
             courier = int(normalize_farmax_id(payload.get("courier_local_id")))
             if courier <= 0:
                 raise FarmaxMappingMissing("A positive courier mapping is required")
-            zone = pytz.timezone(source_timezone)
+            # Historical facts already carry the merchant offset at the
+            # original publication, independent of today's settings.
+            zone = pytz.timezone(source_timezone) if connection is None else None
             def instant(value):
                 result = datetime.fromisoformat(value.replace("Z", "+00:00"))
                 if result.tzinfo is None:
                     raise FarmaxEvidenceError("Occurrence time must be timezone-aware")
-                return result.astimezone(zone)
+                return result.astimezone(zone) if zone else result
             started = instant(payload["started_at"])
             completed = instant(payload["completed_at"]) if operation == "DONE" else None
             if completed and completed < started:
@@ -483,11 +517,12 @@ class FarmaxRepository:
                            hora_chegada=self._stored_clock(completed.time()) if completed else None)
         ledger = ProjectionLedger(self._engine)
         # Startup metadata is committed before preparing dependent writes.
-        ledger.ensure(install=apply)
+        if connection is None:
+            ledger.ensure(install=apply)
         application = payload["application_id"]
         scope = payload["source_scope"]
         generation = payload["generation"]
-        with self._engine.begin() as conn:
+        with (self._engine.begin() if connection is None else nullcontext(connection)) as conn:
             snapshot = self._snapshot(conn, sale_id, lock=apply)
             delivery, sales, context = snapshot
             self._check_episode(conn, sale_id, payload)

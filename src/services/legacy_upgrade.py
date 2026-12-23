@@ -35,7 +35,7 @@ def inventory_db(db):
     # Protect every existing recovery receipt/checkpoint against concurrent changes.
     recovery = {name: db.execute("SELECT * FROM " + name + " ORDER BY 1").fetchall()
                 for name in ("IntegrationScope", "IntegrationProjection", "IntegrationExecution",
-                             "IntegrationEffect", "IntegrationImportJob", "IntegrationBaseline",
+                             "IntegrationEffect", "IntegrationImportJob", "IntegrationBaseline", "IntegrationSuperseded",
                              "IntegrationLegacyEffectEvidence", "IntegrationLegacyImportOriginal")}
     return dict(mappings=[list(row) for row in mappings],
                 imports=[[row[0], digest(json.loads(row[1]))] for row in imports
@@ -205,6 +205,7 @@ class LegacyUpgrade:
                     self.store.save_event(db, installation, event)
                     for effect in event["effects"]:
                         self.store.save_effect(db, installation, internal_id, event, effect)
+                self.store.correct_execution(db, installation, frontier, state, internal_id, row.get("baselineSequence"))
                 self.store.apply_projection(db, installation, frontier, state)
                 # This end cursor covers the exact persisted obligations fetched from
                 # the existing checkpoint, or from the explicitly reviewed baseline.

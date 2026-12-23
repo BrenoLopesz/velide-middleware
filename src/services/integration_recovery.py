@@ -89,6 +89,9 @@ class RecoveryStore:
                     payload TEXT NOT NULL, state TEXT NOT NULL
                         CHECK(state IN ('pending','inflight','confirmed'))
                 );
+                CREATE TABLE IF NOT EXISTS IntegrationSuperseded (
+                    effect_key TEXT PRIMARY KEY, correction TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS IntegrationFarmaxSource (
                     delivery_id TEXT PRIMARY KEY, source_context TEXT NOT NULL
                 );
@@ -403,6 +406,100 @@ class RecoveryStore:
             raise RecoveryBlocked("Immutable event identity changed")
         db.execute("INSERT OR IGNORE INTO IntegrationEvent VALUES(?,?,?,?,?)", identity + (data,))
 
+    def correct_execution(self, db, installation, frontier, state, internal_id, baseline=None):
+        """Fence obsolete work and queue the recorded target in the cursor transaction.
+
+        A correction has its own immutable identity. The original event may
+        precede the cursor, be deliberately absent after undo, or already have
+        reached the ERP. Keep all three cases distinct from a new trip.
+        """
+        correction = state.get("logisticsCorrection")
+        if not correction:
+            return
+        delivery_id = state["deliveryId"]
+        cut = correction.get("sequence")
+        direction = correction.get("direction")
+        route = correction.get("routeId")
+        target = correction.get("status")
+        if (not 0 < sequence(cut) <= sequence(frontier)
+                or direction not in ("UNDO", "REDO", "REOPEN", "ABORT")
+                or type(correction.get("current")) is not bool
+                or (direction != "REOPEN" and not route)
+                or (direction in ("REOPEN", "ABORT") and target != "PENDING")
+                or target not in ("PENDING", "IN_TRANSIT", "COMPLETED")):
+            raise RecoveryBlocked("Invalid delivery correction evidence")
+        previous = db.execute("SELECT frontier,state FROM IntegrationProjection WHERE delivery_id=?",
+                              (delivery_id,)).fetchone()
+        if baseline is None:
+            row = db.execute("SELECT frontier FROM IntegrationBaseline WHERE delivery_id=?", (delivery_id,)).fetchone()
+            baseline = row[0] if row else None
+        if baseline is not None and sequence(cut) <= sequence(baseline):
+            return
+        if previous and sequence(previous[0]) >= sequence(cut):
+            known = json.loads(previous[1]).get("logisticsCorrection")
+            if known and known.get("sequence") == cut:
+                if {**known, "current": correction["current"]} != correction:
+                    raise RecoveryBlocked("Delivery correction identity changed")
+                return
+            if sequence(previous[0]) > sequence(frontier):
+                return
+            # A pre-upgrade checkpoint may have swallowed the correction.
+            # Never replay a historical command over later ERP edits blindly.
+            if not known and correction["current"]:
+                raise RecoveryBlocked("Review pre-upgrade delivery correction at " + cut + ": " + delivery_id)
+
+        sent = baseline is not None
+        older = db.execute(
+            "SELECT e.effect_key,e.frontier,e.state,e.payload FROM IntegrationEffect e "
+            "WHERE e.delivery_id=? AND NOT EXISTS "
+            "(SELECT 1 FROM IntegrationSuperseded s WHERE s.effect_key=e.effect_key)", (delivery_id,)
+        ).fetchall()
+        for key, pos, disposition, body in older:
+            if sequence(pos) >= sequence(cut):
+                continue
+            effect = json.loads(body)
+            if route and effect.get("routeId") != route:
+                continue  # Preserve independent executions.
+            if (effect["installationId"] != installation or
+                    internal_identity(effect["internalId"]) != internal_identity(internal_id)):
+                raise RecoveryBlocked("Correction crossed source identities")
+            sent |= disposition in ("confirmed", "inflight")
+            if disposition != "confirmed":
+                db.execute("INSERT INTO IntegrationSuperseded VALUES(?,?)", (key, canonical(correction)))
+        if not correction["current"] or state.get("deletedAt"):
+            return
+        if state.get("outcomeReconciliationId") or target != state["status"]:
+            raise RecoveryBlocked("Correction conflicts with the authoritative delivery state")
+        if target == "PENDING" and direction == "UNDO" and not sent:
+            return  # Offline dispatch and undo: nothing reached the ERP.
+        execution = state.get("execution") or {}
+        if target == "PENDING":
+            if execution:
+                raise RecoveryBlocked("Waiting correction cannot carry physical execution")
+            effect = dict(type="RESET_DELIVERY")
+        else:
+            if (execution.get("routeId") != route or not execution.get("executionId")
+                    or not execution.get("courierId") or not execution.get("eventId")
+                    or sequence(execution.get("archiveSequence")) >= sequence(cut)):
+                raise RecoveryBlocked("Correction requires the original recorded trip")
+            started = execution.get("startedAt")
+            recorded_time(started)
+            if target == "COMPLETED":
+                if (execution.get("action") != "ROUTE_COMPLETED"
+                        or recorded_time(execution.get("occurredAt")) < recorded_time(started)):
+                    raise RecoveryBlocked("Correction requires the recorded return")
+                effect = dict(type="COMPLETE_DELIVERY", startedAt=started,
+                              occurredAt=execution["occurredAt"], courierId=execution["courierId"])
+            else:
+                if execution.get("action") != "ROUTE_STARTED":
+                    raise RecoveryBlocked("Correction requires the recorded departure")
+                effect = dict(type="START_ROUTE", occurredAt=started, courierId=execution["courierId"])
+        event = dict(origin="CORRECTION", sourceKind="CORRECTION", eventId=cut, deliveryId=delivery_id,
+                     routeId=route, executionId=execution.get("executionId"), archiveSequence=cut,
+                     effectOrder=0, action=direction, effects=[effect])
+        self.save_event(db, installation, event)
+        self.save_effect(db, installation, internal_id, event, effect)
+
     def apply_projection(self, db, installation, frontier, state):
         delivery_id = state["deliveryId"]
         local = map_velide_status_to_local(
@@ -419,8 +516,18 @@ class RecoveryStore:
             if sequence(previous[1]) > sequence(frontier):
                 return
             if sequence(previous[1]) == sequence(frontier):
-                if previous[2] != canonical(state):
+                stored = json.loads(previous[2])
+                # New producers include the original departure on a completion.
+                # A previously absent optional fact may be enriched at the same H.
+                if stored.get("execution") and "startedAt" not in stored["execution"] and (
+                        state.get("execution") or {}).get("startedAt"):
+                    stored["execution"]["startedAt"] = state["execution"]["startedAt"]
+                if "logisticsCorrection" not in stored and state.get("logisticsCorrection"):
+                    stored["logisticsCorrection"] = state["logisticsCorrection"]
+                if stored != state:
                     raise RecoveryBlocked("Conflicting state at the same archive frontier")
+                if previous[2] != canonical(state):
+                    db.execute("UPDATE IntegrationProjection SET state=? WHERE delivery_id=?", (canonical(state), delivery_id))
                 return
         db.execute(
             "INSERT OR REPLACE INTO IntegrationProjection VALUES(?,?,?,?)",
@@ -439,13 +546,16 @@ class RecoveryStore:
             raise RecoveryBlocked("Projection has no stable external mapping")
 
     def save_effect(self, db, installation, internal_id, event, effect):
-        if event["origin"] != "CONVENTIONAL":
+        correction = event["origin"] == "CORRECTION" and event["sourceKind"] == "CORRECTION"
+        if event["origin"] != "CONVENTIONAL" and not correction:
             raise RecoveryBlocked("Administrative event cannot produce commercial effects")
-        if effect["type"] not in ("START_ROUTE", "COMPLETE_DELIVERY"):
+        reset = correction and effect["type"] == "RESET_DELIVERY"
+        if not reset and effect["type"] not in ("START_ROUTE", "COMPLETE_DELIVERY"):
             raise RecoveryBlocked("Unsupported commercial effect")
-        recorded_time(effect["occurredAt"])
-        if not event.get("routeId") or not event.get("executionId"):
-            raise RecoveryBlocked("Conventional effect requires historical execution identity")
+        if not reset:
+            recorded_time(effect["occurredAt"])
+            if not event.get("routeId") or not event.get("executionId"):
+                raise RecoveryBlocked("Conventional effect requires historical execution identity")
         if effect["type"] == "START_ROUTE" and not effect.get("courierId"):
             raise RecoveryBlocked("Dispatch requires recorded courier")
         identity = [
@@ -454,7 +564,7 @@ class RecoveryStore:
         ]
         key = digest(identity)
         payload = dict(
-            effect, effectKey=key, origin="CONVENTIONAL", sourceEventId=event["eventId"],
+            effect, effectKey=key, origin=event["origin"], sourceEventId=event["eventId"],
             sourceKind=event["sourceKind"],
             deliveryId=event["deliveryId"], internalId=internal_id,
             installationId=installation, archiveSequence=event["archiveSequence"],
@@ -477,7 +587,7 @@ class RecoveryStore:
         with self.transaction() as db:
             rows = db.execute(
                 "SELECT effect_key,frontier,ordinal,payload FROM IntegrationEffect "
-                "WHERE state <> 'confirmed'"
+                "WHERE state <> 'confirmed' AND effect_key NOT IN (SELECT effect_key FROM IntegrationSuperseded)"
             ).fetchall()
         return [json.loads(row[3]) for row in sorted(
             rows, key=lambda row: (sequence(row[1]), row[2], row[0])
@@ -666,6 +776,7 @@ class JointRecovery:
                         raise RecoveryBlocked("Administrative commercial effect rejected")
                     for effect in event["effects"]:
                         self.store.save_effect(db, current_installation, internal_id, event, effect)
+                self.store.correct_execution(db, current_installation, frontier, state, internal_id)
                 self.store.apply_projection(db, current_installation, frontier, state)
                 db.execute(
                     "UPDATE IntegrationExecution SET cursor=? WHERE delivery_id=?",

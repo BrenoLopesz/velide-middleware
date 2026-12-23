@@ -119,9 +119,10 @@ class SyncJournalService(QObject):
             try:
                 pending = conn.execute("SELECT COUNT(*) FROM SyncEffects WHERE state='PENDING'").fetchone()[0]
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='IntegrationEffect'").fetchone():
-                    pending += conn.execute(
-                        "SELECT COUNT(*) FROM IntegrationEffect WHERE state<>'confirmed'"
-                    ).fetchone()[0]
+                    query = "SELECT COUNT(*) FROM IntegrationEffect WHERE state<>'confirmed'"
+                    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='IntegrationSuperseded'").fetchone():
+                        query += " AND effect_key NOT IN (SELECT effect_key FROM IntegrationSuperseded)"
+                    pending += conn.execute(query).fetchone()[0]
                 return pending
             finally:
                 conn.close()
