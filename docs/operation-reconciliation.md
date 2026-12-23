@@ -37,6 +37,15 @@ mappings have been visited. A crash during catch-up can repeat administrative
 pages safely. A mapping added during the run forces another H. A process/file
 lock serializes catch-up and effect dispatch, including a second desktop process.
 
+If one delivery has no reviewed checkpoint, is explicitly unavailable at H, or
+has an explicit single-delivery execution refusal, recovery reports its sale
+and Velide reference for review. It discards that read's partial pages and
+continues with other mappings at the same H. Already committed obligations
+remain eligible for receipt-backed dispatch. The worker reports an incomplete
+run and retries from the previous administrative cursor until every mapping
+has coverage. Installation or snapshot changes, missing page coverage, index
+gaps, transport errors and unrecognized refusals stop the run immediately.
+
 Existing mappings have **no implied baseline**. Use the evidence-driven upgrade
 CLI below. New imports created by this consumer start with proven no-effects-sent
 coverage. A terminal snapshot alone never establishes an ERP receipt.
@@ -154,7 +163,11 @@ requests share a reviewed baseline; different baselines within a group require
 separate requests. One GraphQL query uses up to ten aliases of
 `historyEntityEvents` for the first execution pages. Continuations use that
 delivery's cursor and the same snapshot. Allow these query sizes when qualifying
-the configured endpoint. A partial or rejected response fails recovery.
+the configured endpoint. A grouped `Authoritative conventional execution
+unavailable` refusal triggers individual state reads for that group at the
+same H and reviewed baseline. A delivery-specific refusal on one execution
+alias leaves the other validated aliases eligible to commit. Missing aliases,
+unknown errors and shared coverage failures still stop the run.
 
 The worker reuses a SQLite connection, with a separate transaction for each
 delivery's events, projection, effect outbox and execution cursor. It releases

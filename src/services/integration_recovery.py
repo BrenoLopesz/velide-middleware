@@ -5,6 +5,7 @@ orders projections. Event/effect deduplication is independent of that ordering.
 """
 import hashlib
 import json
+import logging
 import re
 from contextlib import contextmanager
 from datetime import datetime
@@ -16,6 +17,10 @@ from utils.velide_status_to_local import map_velide_status_to_local
 
 class RecoveryBlocked(RuntimeError):
     pass
+
+
+class MappingUnavailable(RecoveryBlocked):
+    """Missing evidence specific to one delivery, independent of shared coverage."""
 
 
 class RecoveryDeferred(RecoveryBlocked):
@@ -380,9 +385,6 @@ class RecoveryStore:
             rows = db.execute("""SELECT m.external_delivery_id,m.internal_delivery_id,e.cursor,e.proof
                 FROM DeliveryMapping m LEFT JOIN IntegrationExecution e
                 ON e.delivery_id=m.external_delivery_id ORDER BY m.rowid""").fetchall()
-        for delivery_id, _, _, proof in rows:
-            if not proof:
-                raise RecoveryBlocked("Unproven execution baseline: " + delivery_id)
         return rows
 
     def head(self):
@@ -713,7 +715,7 @@ class JointRecovery:
     def validate_page(self, page, installation, frontier):
         if page.get("coverageComplete") is not True:
             raise RecoveryBlocked("Journal/index coverage is incomplete")
-        if page.get("archiveInstallationId") != installation:
+        if not isinstance(installation, str) or not installation or page.get("archiveInstallationId") != installation:
             raise RecoveryBlocked("Page crossed archive installations")
         if page.get("snapshotSequence") != frontier:
             raise RecoveryBlocked("Page crossed snapshot frontier")
@@ -750,27 +752,44 @@ class JointRecovery:
 
     async def histories(self, rows, installation, frontier):
         batch_size = getattr(self.source, "batch_size", 1)
+        unresolved = []
         for start in range(0, len(rows), batch_size):
             batch = rows[start:start + batch_size]
             first_pages = {}
-            if hasattr(self.source, "history_batch"):
-                cursors = {key: after for key, _, after, _ in batch}
+            cursors = {key: after for key, _, after, proof in batch if proof}
+            if cursors and hasattr(self.source, "history_batch"):
                 first_pages = await self.source.history_batch(cursors, frontier, self.limit)
                 if first_pages.keys() != cursors.keys():
                     raise RecoveryBlocked("Incomplete execution batch")
 
-            for delivery_id, internal_id, cursor, _ in batch:
+            for delivery_id, internal_id, cursor, proof in batch:
                 async def execution_fetch(after, cut):
                     if delivery_id in first_pages:
-                        return first_pages.pop(delivery_id)
+                        page = first_pages.pop(delivery_id)
+                        if isinstance(page, MappingUnavailable):
+                            raise page
+                        return page
                     return await self.source.history_entity_events(
                         delivery_id, after, cut, self.limit
                     )
 
-                events, end, state = await self.pages(execution_fetch, cursor, installation, frontier)
+                try:
+                    if not proof:
+                        raise MappingUnavailable("Unproven execution baseline")
+                    events, end, state = await self.pages(execution_fetch, cursor, installation, frontier)
+                except MappingUnavailable as error:
+                    sale = internal_identity(internal_id)
+                    unresolved.append(f"{sale} ({delivery_id}): {error}")
+                    logging.getLogger(__name__).warning(
+                        "Incomplete history for %s", unresolved[-1],
+                        extra={"user_message": f"Pedido {sale}: histórico incompleto. Confira a entrega no Velide."},
+                    )
+                    continue
                 if not state or state.get("deliveryId") != delivery_id:
                     raise RecoveryBlocked("Missing authoritative identity at H")
                 yield delivery_id, internal_id, cursor, events, end, state
+        if unresolved:
+            raise RecoveryBlocked("Unresolved mappings: " + "; ".join(unresolved))
 
     async def run(self):
         installation, admin_cursor, old_frontier = self.store.head()
@@ -794,6 +813,9 @@ class JointRecovery:
         admin_events, admin_end, _ = await self.pages(
             admin_fetch, admin_cursor, current_installation, frontier
         )
+        if any(event.get("origin") != "ADMINISTRATIVE" or event.get("effects")
+               for event in admin_events):
+            raise RecoveryBlocked("Invalid administrative feed")
         rows = self.store.recovery_mappings()
         mappings = [(delivery, internal) for delivery, internal, _, _ in rows]
         # Reuse one open database, never a transaction across an HTTP await.
@@ -832,8 +854,6 @@ class JointRecovery:
             if set(current_mappings) != set(mappings):
                 raise RecoveryBlocked("Mapping set changed during recovery; retry at a new H")
             for event in admin_events:
-                if event.get("origin") != "ADMINISTRATIVE" or event.get("effects"):
-                    raise RecoveryBlocked("Invalid administrative feed")
                 self.store.save_event(db, current_installation, event)
             db.execute(
                 "UPDATE IntegrationScope SET admin_cursor=?,frontier=?",
