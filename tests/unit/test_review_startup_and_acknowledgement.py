@@ -286,6 +286,8 @@ def test_review_legacy_alias_job_completes_through_actual_desktop_callbacks(
 
     monkeypatch.setattr(desktop.services.reconciliation._gateway, "get_client", Client)
     recovery = desktop.services.reconciliation
+    # The history reader rechecks the gateway even for injected HTTP clients.
+    recovery._gateway.update_token("isolated-token")
     recovery.import_completed.connect(lambda internal, external: completed.append((internal, external)))
     recovery.sync_error.connect(errors.append)
     qtbot.waitUntil(lambda: bool(errors), timeout=5000)

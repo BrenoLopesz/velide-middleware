@@ -184,6 +184,19 @@ class BackendOwnership:
             statement = "SELECT internal_id FROM Owners WHERE profile=?" + (" AND conflict IS NULL" if executable else "")
             return {row[0] for row in conn.execute(statement, (name,))}
 
+    def owned_candidates(self, name, candidates):
+        """Check just the proposed reads, without loading every archived owner."""
+        owned = set()
+        with self._db() as conn:
+            for start in range(0, len(candidates), 500):
+                batch = candidates[start:start + 500]
+                placeholders = ",".join("?" for _ in batch)
+                rows = conn.execute(
+                    f"SELECT internal_id,profile FROM Owners WHERE internal_id IN ({placeholders})",
+                    batch)
+                owned.update(key for key, profile in rows if profile == name)
+        return owned
+
     def recorded_ids(self, name):
         with self._db() as conn:
             return {row[0] for row in conn.execute("SELECT internal_id FROM Owners WHERE profile=? AND recorded=1", (name,))}

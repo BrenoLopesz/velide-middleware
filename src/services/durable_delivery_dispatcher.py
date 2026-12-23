@@ -22,7 +22,7 @@ class DurableDeliveryDispatcher(QObject):
     import_staged = pyqtSignal(str)
     scope_ready = pyqtSignal()
     scope_invalidated = pyqtSignal()
-    mutation_changed = pyqtSignal()
+    mutation_changed = pyqtSignal(str)
 
     def __init__(self, gateway, journal):
         super().__init__()
@@ -189,7 +189,7 @@ class DurableDeliveryDispatcher(QObject):
                             intent["cancellation_request_id"], intent["cancellation_evidence"])
 
     def request_cancel(self, internal_id, external_id=None, request_id=None, evidence=None):
-        self.mutation_changed.emit()
+        self.mutation_changed.emit(internal_id)
         ticket = self._ticket()
         def accepted(row):
             if self._current(ticket) and row and row["cancellation"] == "ACKNOWLEDGED":
@@ -305,7 +305,7 @@ class DurableDeliveryDispatcher(QObject):
             self._release(ticket)
             return
         internal = row["internal_id"]
-        self.mutation_changed.emit()
+        self.mutation_changed.emit(internal)
         def ready():
             return self._current(ticket) and self._recovery_ready and gateway.is_ready() and not self._rollout_paused
 
@@ -340,7 +340,7 @@ class DurableDeliveryDispatcher(QObject):
         if result.get("code") == "CANCELLATION_SUPERSEDED":
             def superseded(_):
                 if self._current(ticket):
-                    self.mutation_changed.emit()
+                    self.mutation_changed.emit(row["internal_id"])
                 self._release(ticket)
             self.journal.submit("cancellation_superseded", row["internal_id"], row["attempts"], row["cancellation_request_id"],
                                 success=superseded, failure=self._storage_error)
@@ -383,7 +383,7 @@ class DurableDeliveryDispatcher(QObject):
         if self.journal.journal.diagnostics:
             timing("dispatch.commit", profile=self.journal.journal.profile, sale=args[0], accepted=bool(accepted))
         if accepted and self._current(ticket):
-            self.mutation_changed.emit()
+            self.mutation_changed.emit(args[0])
             signal.emit(*args)
         self._release(ticket)
 
@@ -424,7 +424,7 @@ class DurableDeliveryDispatcher(QObject):
         method = "failed" if error["retryable"] else "needs_review"
         def committed(accepted):
             if accepted and self._current(ticket):
-                self.mutation_changed.emit()
+                self.mutation_changed.emit(row["internal_id"])
                 if method == "needs_review" and self._standalone_address_rejection(accepted):
                     self.address_rejected.emit(row["internal_id"])
                 self.task_failed.emit(row["internal_id"], error["message"])

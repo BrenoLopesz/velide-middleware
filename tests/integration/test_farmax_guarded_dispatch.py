@@ -283,7 +283,7 @@ def test_restart_distinguishes_reservation_and_transport(tmp_path, erp, remote_s
         return
     assert not resumed.claim(name == "native")
     assert resumed.get_order("123")["dispatch_state"] == "RECONCILE"
-    assert resumed.active_orders() == [{"internal_id": "123"}]
+    assert resumed.active_orders().ids == ["123"]
     with pytest.raises(ValueError):
         resumed.retry_work("123")
 

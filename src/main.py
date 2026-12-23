@@ -306,7 +306,7 @@ def build_services(app_config: Settings, upgrade=None, ownership=None) -> Servic
     if app_config.api.native:
         if not native_farmax:
             websockets_service.refresh_requested.connect(reconciliation_service.trigger_reconciliation)
-        deliveries_service._dispatcher.import_accepted.connect(lambda *_: reconciliation_service.trigger_reconciliation())
+            websockets_service.job_changed.connect(reconciliation_service.job_changed)
         deliveries_service._dispatcher.mutation_changed.connect(reconciliation_service.invalidate_pending_reads)
         if app_config.target_system == TargetSystem.CDS and ownership is None:
             deliveries_service.listening_started.connect(reconciliation_service.start_service)

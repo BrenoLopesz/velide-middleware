@@ -5,6 +5,7 @@ import logging
 import os
 import uuid
 from datetime import datetime
+from typing import NamedTuple, Optional
 from hashlib import sha256
 from threading import RLock, Lock
 from contextlib import contextmanager, nullcontext
@@ -22,6 +23,17 @@ from connectors.farmax.errors import FarmaxEvidenceError, FarmaxMappingMissing
 
 _journal_locks = {}
 _journal_locks_guard = Lock()
+
+
+class AuditPage(NamedTuple):
+    ids: frozenset
+    after: str
+    through: Optional[str]
+
+
+class NativeReadPlan(NamedTuple):
+    ids: list
+    audit: Optional[AuditPage] = None
 
 
 def _source_lock(path):
@@ -323,12 +335,65 @@ class SyncJournal:
             raise ValueError("Source payload conflicts with an already accepted order; durable review hold recorded")
         return row
 
-    def active_orders(self):
+    def active_orders(self, changed=(), jobs=(), poll=True, audit=True):
+        """Resolve hints locally. Never send a socket-supplied ID as a reference."""
         with self._db() as db:
-            # Linked terminal deliveries remain observable: native undo/redo can
-            # change them after an ERP match was acknowledged.
-            return self._owned_rows(self._rows(db._get_conn(), """SELECT internal_id FROM SyncOrders WHERE scope=?
-                AND (external_id IS NOT NULL OR (submission<>'TERMINAL' AND cancellation<>'ACKNOWLEDGED')) ORDER BY internal_id"""))
+            conn = db._get_conn()
+            selected = {}
+            for column, keys in (("internal_id", changed), ("job_id", jobs)):
+                for start in range(0, len(keys), 500):
+                    batch = keys[start:start + 500]
+                    placeholders = ",".join("?" for _ in batch)
+                    # Sort the bounded result locally: ORDER BY internal_id can
+                    # make SQLite walk the entire scope for multiple job IDs.
+                    rows = conn.execute(f"""SELECT internal_id FROM SyncOrders
+                        WHERE scope=? AND {column} IN ({placeholders}) AND
+                        (external_id IS NOT NULL OR (submission<>'TERMINAL' AND cancellation<>'ACKNOWLEDGED'))""",
+                        (self.scope, *batch))
+                    selected.update((key, None) for key in sorted(row[0] for row in rows))
+            if poll:
+                rows = conn.execute("""SELECT internal_id FROM SyncOrders WHERE scope=?
+                    AND submission<>'TERMINAL' AND cancellation<>'ACKNOWLEDGED'
+                    ORDER BY internal_id""", (self.scope,))
+                selected.update((row[0], None) for row in rows)
+            page = self._history_page(conn) if audit else None
+            if page:
+                selected.update((key, None) for key in sorted(page.ids))
+            ids = list(selected)
+            if self.ownership and ids:
+                owned = self.ownership.registry.owned_candidates(self.ownership.name, ids)
+                ids = [key for key in ids if key in owned]
+            if page and page.ids.isdisjoint(ids):
+                # Even a page made entirely of transferred orders must progress.
+                self._save_history_page(conn, page)
+                page = None
+            return NativeReadPlan(ids, page)
+
+    def _history_page(self, conn):
+        # Bound both ends of the sweep: additions cannot postpone wraparound.
+        row = conn.execute("""SELECT payload FROM SyncSource
+            WHERE scope=? AND source_id='native-audit'""", (self.scope,)).fetchone()
+        cursor = json.loads(row[0]) if row else {}
+        after, through = cursor.get("after", ""), cursor.get("through")
+        history = """SELECT internal_id FROM SyncOrders WHERE scope=?
+            AND external_id IS NOT NULL AND (submission='TERMINAL' OR cancellation='ACKNOWLEDGED')"""
+        if through is None:
+            last = conn.execute(history + " ORDER BY internal_id DESC LIMIT 1", (self.scope,)).fetchone()
+            if last is None:
+                return None
+            through = last[0]
+        keys = [row[0] for row in conn.execute(history + """
+            AND internal_id>? AND internal_id<=? ORDER BY internal_id LIMIT 100""",
+            (self.scope, after, through))]
+        if len(keys) < 100 or keys[-1] == through:
+            return AuditPage(frozenset(keys), "", None)
+        return AuditPage(frozenset(keys), keys[-1], through)
+
+    def _save_history_page(self, conn, page):
+        conn.execute("""INSERT INTO SyncSource(scope,source_id,payload,resolved)
+            VALUES(?,'native-audit',?,1) ON CONFLICT(scope,source_id)
+            DO UPDATE SET payload=excluded.payload""",
+            (self.scope, encode({"after": page.after, "through": page.through})))
 
     def get_order(self, internal):
         with self._db() as db:
@@ -634,7 +699,7 @@ class SyncJournal:
         with self._db() as db:
             address_cases.queue_correction(self, db._get_conn(), internal, version, payload)
 
-    def native_states(self, states, farmax=True, dirty_claim=None):
+    def native_states(self, states, farmax=True, dirty_claim=None, audit=None):
         """Commit accepted remote facts and their ERP obligations in one transaction."""
         read_fences = {row["internal_id"]: row for row in dirty_claim or []}
         with self._db() as db:
@@ -796,6 +861,10 @@ class SyncJournal:
             rows = self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=? AND internal_id IN (" + placeholders + ")", references)
             for row in rows:
                 address_cases.observe(conn, row)
+            if audit is not None:
+                # Earlier batches have committed. The last batch and the audit
+                # boundary succeed together, independently of the feed cursor.
+                self._save_history_page(conn, audit)
             return rows
 
     def _invalidate_effects(self, conn, internal):

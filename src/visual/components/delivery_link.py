@@ -97,7 +97,7 @@ class DeliveryLinkDialog(QDialog):
             self.invalidate()
             return
         if self.saving:
-            self.dispatcher.mutation_changed.emit()
+            self.dispatcher.mutation_changed.emit(self.case["internal_id"])
             self.finish("Entrega vinculada. Acompanhe o pedido no Histórico após a sincronização.", success=True)
             return
         if not result or not result.deliveries:
@@ -143,7 +143,7 @@ class DeliveryLinkDialog(QDialog):
         if self.saving:
             # A lost HTTP response can follow a successful commit. Reconcile
             # through the normal order feed; never synthesize a local mapping.
-            self.dispatcher.mutation_changed.emit()
+            self.dispatcher.mutation_changed.emit(self.case["internal_id"])
         if error["code"] in ("FORBIDDEN", "PERMISSION_DENIED", "SOURCE_FORBIDDEN", "HTTP_403"):
             message = "Sem acesso para vincular esta entrega. Confira a loja, a conexão e suas permissões."
         elif error["code"] in ("STALE_LINK", "LOCAL_PRECONDITION"):

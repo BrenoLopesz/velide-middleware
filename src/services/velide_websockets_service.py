@@ -26,6 +26,7 @@ class VelideWebsocketsService(QObject):
     # Data Signal
     action_received = pyqtSignal(LatestAction)
     refresh_requested = pyqtSignal()
+    job_changed = pyqtSignal(str)
     
     # Lifecycle Signals
     started = pyqtSignal()
@@ -77,6 +78,9 @@ class VelideWebsocketsService(QObject):
             if not self._rollout_paused and worker is self._worker else None)
         self._worker.signals.refresh_requested.connect(
             lambda: self.refresh_requested.emit()
+            if not self._rollout_paused and worker is self._worker else None)
+        self._worker.signals.job_changed.connect(
+            lambda job: self.job_changed.emit(job)
             if not self._rollout_paused and worker is self._worker else None)
         self._worker.signals.finished.connect(self._on_worker_finished)
         

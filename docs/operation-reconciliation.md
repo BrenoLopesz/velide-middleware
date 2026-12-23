@@ -140,6 +140,19 @@ Queries return `HistoryExecutionRead { success error data }`; `data` is JSON:
 * `historyDeliveryStates(merchantId, deliveryIds, snapshotSequence,
   baselineSnapshotSequence?)`
 
+The scoped desktop recovery worker reads up to ten mappings per group. State
+requests share a reviewed baseline; different baselines within a group require
+separate requests. One GraphQL query uses up to ten aliases of
+`historyEntityEvents` for the first execution pages. Continuations use that
+delivery's cursor and the same snapshot. Allow these query sizes when qualifying
+the configured endpoint. A partial or rejected response fails recovery.
+
+The worker reuses a SQLite connection, with a separate transaction for each
+delivery's events, projection, effect outbox and execution cursor. It releases
+the transaction before fetching further pages. The administrative checkpoint
+advances after every mapping has been processed and the mapping set is rechecked.
+The unscoped board reader and offline migration remain separate paths.
+
 Pages contain `installationId`, decimal `snapshotSequence`, `entries`,
 `nextCursor`, `exhausted`, `executionCoverageComplete: true`. Successful reads certify complete journal/index coverage
 at H. `nextCursor` is opaque, publication-ordered, reusable after exhaustion at a

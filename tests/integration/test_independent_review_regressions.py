@@ -82,7 +82,7 @@ def test_f2_undo_completion_reopens_tracking_and_supersedes_done(journal, remote
     journal.native_states([remote_state()])
     old = journal.next_effect()
     journal.effect_result(old["sequence"], generation=old["generation"], observation="COMPLETED_FIELDS_MATCH")
-    assert journal.active_orders() == [{"internal_id":"123"}]
+    assert journal.active_orders().ids == ["123"]
     journal.native_states([remote_state("IN_TRANSIT", revision="2")])
     assert journal.restore()[0]["submission"] == "IMPORTED"
     current = journal.next_effect()
