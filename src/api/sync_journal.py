@@ -10,6 +10,7 @@ from threading import RLock, Lock
 from contextlib import contextmanager, nullcontext
 
 from api.sqlite_manager import SQLiteManager, DeliveryStatus
+from api.native_lifecycle import DeliveryEvidence, delivery_evidence
 from connectors.farmax.identity import normalize_farmax_id
 from connectors.farmax.intake_window import local_cutoff
 from api.source_payload import canonical_payload, comparable_payload, presale_seen, receipt_changes
@@ -752,10 +753,20 @@ class SyncJournal:
                         raise ValueError("Migrate legacy delivery mappings before enabling native synchronization")
                     if not existing and not db.add_delivery_mapping(external, internal, DeliveryStatus.ADDED):
                         raise RuntimeError("Could not save native mapping")
+                evidence = self._native_evidence(conn, row, state)
                 if farmax:
-                    error = self._accept_effect_authority(conn, row, state, cancellation, payload) or error
-                elif state.get("deliveryStatus") == "COMPLETED":
-                    submission = "TERMINAL"
+                    error = self._accept_effect_authority(conn, row, state, cancellation, payload, evidence) or error
+                elif cancellation == "NONE" and not row["source_review"]:
+                    # CDS has no ERP projection. Keep declarations and unresolved
+                    # trips visible on restart until a newer revision replaces them.
+                    error = error or evidence.error
+                    if evidence.status == DeliveryStatus.DELIVERED and not error:
+                        submission = "TERMINAL"
+                    if external:
+                        mapped = evidence.status if not error else DeliveryStatus.ADDED
+                        if mapped and (not existing or existing[1] != mapped):
+                            conn.execute("UPDATE DeliveryMapping SET status=? WHERE internal_delivery_id=?",
+                                         (mapped.value, internal))
                 if row["source_review"]:
                     error = json.loads(row["source_review"]).get("message") or "Source review is required"
                 if farmax and self._completion_observed(conn, internal):
@@ -982,7 +993,25 @@ class SyncJournal:
             conn.execute("UPDATE SyncOrders SET source_review=?,last_error=? WHERE scope=? AND internal_id=?",
                          (value, evidence.get("message") if evidence else None, self.scope, internal))
 
-    def _accept_effect_authority(self, conn, row, state, cancellation, restored_payload):
+    def _native_evidence(self, conn, row, state):
+        revision = state.get("revision")
+        if revision is None:
+            if state.get("deliveryId") or state.get("deliveryStatus"):
+                return DeliveryEvidence(error="Versioned authoritative state is required")
+            return delivery_evidence(state)
+        if row["remote_revision"] == revision:
+            previous = json.loads(row["remote_state"] or "{}")
+            if (row["authority_conflict_revision"] == revision or
+                    (previous.get("found") and projection_facts(previous) != projection_facts(state))):
+                conn.execute("UPDATE SyncOrders SET authority_conflict_revision=? WHERE scope=? AND internal_id=?",
+                             (revision, self.scope, row["internal_id"]))
+                return DeliveryEvidence(error="Conflicting lifecycle facts at the same revision")
+        if row["authority_conflict_revision"]:
+            conn.execute("UPDATE SyncOrders SET authority_conflict_revision=NULL WHERE scope=? AND internal_id=?",
+                         (self.scope, row["internal_id"]))
+        return delivery_evidence(state)
+
+    def _accept_effect_authority(self, conn, row, state, cancellation, restored_payload, evidence):
         internal, route = row["internal_id"], state.get("execution")
         status = state.get("deliveryStatus")
         facts = projection_facts(state)
@@ -990,27 +1019,12 @@ class SyncJournal:
         previous_facts = projection_facts(previous_state)
         blocked = cancellation != "NONE" or state.get("deleted") or state.get("deliveryStatus") == "CANCELLED" or bool(row["source_review"])
         error = "Source/cancellation conflict requires review" if row["source_review"] or cancellation == "CONFLICT" else None
-        if state.get("revision") is None:
-            blocked, error = True, "Versioned authoritative state is required"
-        elif ((previous_state.get("found") and previous_facts != facts and row["remote_revision"] == state["revision"])
-              or row["authority_conflict_revision"] == state["revision"]):
-            blocked, error = True, "Conflicting lifecycle facts at the same revision"
-            conn.execute("UPDATE SyncOrders SET authority_conflict_revision=? WHERE scope=? AND internal_id=?", (state["revision"], self.scope, internal))
-        else:
-            conn.execute("UPDATE SyncOrders SET authority_conflict_revision=NULL WHERE scope=? AND internal_id=?", (self.scope, internal))
         # A declared outcome is not a physical trip. Invalidate any queued
         # write, but keep the identity observable for revision or reopening.
         administrative = None
-        if not blocked and state.get("code") == "RECONCILED_OUTCOME":
+        if not blocked and (evidence.administrative or evidence.error):
             blocked = True
-            if state.get("deliveryId") and route is None and not state.get("error"):
-                administrative = {"INDETERMINATE": DeliveryStatus.INDETERMINATE,
-                                  "COMPLETED": DeliveryStatus.RECONCILED_COMPLETED}.get(status)
-            if not administrative:
-                error = "Resultado da conferência inconsistente. Confira a entrega no Velide."
-        elif not blocked and (state.get("code") == "UNRESOLVED_HISTORY" or status == "INDETERMINATE"):
-            blocked = True
-            error = "Histórico insuficiente para confirmar a situação da entrega no Farmax."
+            administrative, error = evidence
         authority = encode({"facts": facts, "blocked": bool(blocked)})
         if authority != row["effect_authority"]:
             self._invalidate_effects(conn, internal)
@@ -1030,10 +1044,6 @@ class SyncJournal:
             return error
         if status not in ("PENDING", "IN_TRANSIT", "COMPLETED"):
             return None
-        if status != "PENDING" and (not route or not route.get("id") or not route.get("startedAt") or not route.get("courierId")):
-            return "Authoritative route/courier/time is missing"
-        if status == "COMPLETED" and not route.get("completedAt"):
-            return "Authoritative completion time is missing"
         generation = conn.execute("SELECT effect_generation FROM SyncOrders WHERE scope=? AND internal_id=?", (self.scope, internal)).fetchone()[0]
         order = json.loads(row["payload"] or restored_payload or "{}")
         route = route if status != "PENDING" else {}

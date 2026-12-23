@@ -8,7 +8,7 @@ from utils.log_messages import humanize_error
 from PyQt5.QtCore import QThreadPool
 from pydantic import ValidationError
 from models.velide_delivery_models import Order
-from models.delivery_table_model import sync_row_status
+from models.delivery_table_model import projection_details, sync_row_status
 from models.cds_order_model import CdsOrder
 from services.strategies.connectable_strategy import IConnectableStrategy
 from config import ApiConfig
@@ -148,6 +148,14 @@ class CdsStrategy(IConnectableStrategy):
             self._publish_held(order, row, origin)
             return
         if row["submission"] != "TERMINAL" and row["cancellation"] != "ACKNOWLEDGED":
+            if self._api_config.native and (row.get("external_id") or row.get("job_id")):
+                # A reprint can supply a missing local receipt for a recovered
+                # reference. Restore its current status without queuing an ADD.
+                saved = Order.model_validate(json.loads(row["payload"]))
+                saved.ui_status_hint = sync_row_status(row)
+                saved.sync_details = projection_details(row)
+                self.order_restored.emit(saved, row.get("external_id"))
+                return
             if order.internal_id not in self._announced:
                 self._announced.add(order.internal_id)
                 self.logger.info("Pedido CDS %s salvo.", order.internal_id, extra={

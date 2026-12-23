@@ -315,7 +315,8 @@ class DeliveriesService(QObject):
         if state.get("_address_case"):
             self._on_address_rejected(internal_id)
             return
-        if not (state.get("_sync_review") or state.get("error") or state.get("code") == "UNRESOLVED_HISTORY"):
+        if not (state.get("_sync_review") or state.get("error") or state.get("code") == "UNRESOLVED_HISTORY"
+                or state.get("_sync_status") == DeliveryRowStatus.REVIEW):
             self._native_notices.pop(internal_id, None)
         if state.get("cancellation") == "SUPERSEDED" or (
                 state.get("deliveryId") and not state.get("deleted")
@@ -325,6 +326,9 @@ class DeliveriesService(QObject):
             self._cancel_progress.pop(internal_id, None)
         if state.get("_sync_review"):
             self._native_failure(state, state["_sync_review"].get("message") or "Source review is required")
+            return
+        if state.get("found") and state.get("_sync_status") == DeliveryRowStatus.REVIEW:
+            self._native_failure(state, state.get("error") or "Confira o histórico da entrega no Velide.")
             return
         if state.get("retainedOutcome") in ("COMPLETED", "CANCELLED"):
             if self.get_order(internal_id):
@@ -340,6 +344,18 @@ class DeliveriesService(QObject):
                                          DeliveryRowStatus.CANCEL_REVIEW):
             self._show_cancellation(internal_id, state["_sync_status"])
             return
+        if (self._target_system == TargetSystem.CDS and state.get("deliveryId")
+                and state.get("_sync_status") in (DeliveryRowStatus.ADDED, DeliveryRowStatus.IN_PROGRESS,
+                                                  DeliveryRowStatus.DELIVERED)):
+            # Terminal rows skip order_restored. Clear any previous review
+            # guidance and publish the committed result without an ADD callback.
+            order = self.get_order(internal_id)
+            if order:
+                self._repository.link_ids(internal_id, state["deliveryId"])
+                order.ui_status_hint = state["_sync_status"]
+                order.sync_details = None
+                self.delivery_update.emit(internal_id, state["_sync_status"])
+            return
         if state.get("_sync_status") in (DeliveryRowStatus.LINK_COURIER, DeliveryRowStatus.CHECKOUT,
                                          DeliveryRowStatus.CHECK_PRESALE, DeliveryRowStatus.WRITE_PENDING,
                                          DeliveryRowStatus.INDETERMINATE, DeliveryRowStatus.RECONCILED_COMPLETED):
@@ -351,9 +367,6 @@ class DeliveriesService(QObject):
             if state.get("deliveryId"):
                 self._repository.link_ids(internal_id, state["deliveryId"])
             self.delivery_update.emit(internal_id, DeliveryRowStatus[state["_projection_outcome"]])
-            return
-        if state.get("_sync_status") == DeliveryRowStatus.REVIEW and state.get("error") and state.get("deliveryId"):
-            self._native_failure(state, state["error"])
             return
         if state.get("deliveryId"):
             self._on_add_delivery_request_success(internal_id, state["deliveryId"])
@@ -375,7 +388,11 @@ class DeliveriesService(QObject):
         notice = (state.get("jobId"), state.get("code"), message)
         if self._native_notices.get(key) != notice:
             self._native_notices[key] = notice
-            log_sync_error(self.logger, message, key)
+            order = self.get_order(key)
+            if self._target_system == TargetSystem.CDS and order and order.sync_details:
+                self.logger.warning("CDS %s: %s", key, message, extra={"user_message": order.sync_details})
+            else:
+                log_sync_error(self.logger, message, key)
             self.delivery_failed.emit(key, message)
         if self.get_order(key):
             self.delivery_update.emit(key, state.get("_sync_status", DeliveryRowStatus.REVIEW))

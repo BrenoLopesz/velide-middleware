@@ -10,8 +10,10 @@ from PyQt5.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PyQt5.QtGui import QColor, QBrush
 from pydantic import BaseModel, Field
 
+from api.native_lifecycle import delivery_evidence
 from api.sqlite_manager import DeliveryStatus
 from models.velide_delivery_models import Order
+from utils.cds_messages import reference
 
 
 class DeliveryIdNotFoundError(LookupError):
@@ -162,11 +164,24 @@ def projection_details(row):
     facts = json.loads(row.get("effect_authority") or "{}").get("facts", {})
     remote = json.loads(row.get("remote_state") or "{}") or facts
     outcome = row.get("projection_outcome")
+    if remote and ("|CDS|" in row.get("scope", "") or row.get("internal_id", "").startswith("cds-")):
+        # A feed invalidation may set projection_outcome=PENDING even on CDS.
+        # There is no Farmax write to wait for on this connector.
+        if row.get("source_review") or not remote.get("found"):
+            return None
+        status = sync_row_status(row)
+        label = reference(receipt=row.get("source_receipt_raw"))
+        if status in (DeliveryRowStatus.INDETERMINATE, DeliveryRowStatus.RECONCILED_COMPLETED):
+            return f"Não reenvie. {label}: confira o resultado da conferência no Velide."
+        if status == DeliveryRowStatus.REVIEW:
+            return f"Não reenvie. {label}: confira o histórico da entrega no Velide."
+        return None
     if outcome == "ADMINISTRATIVE":
         return "Conferência no Velide sem baixa automática no Farmax. Confira a venda no Farmax."
-    if outcome == "PENDING" and (remote.get("code") in ("RECONCILED_OUTCOME", "UNRESOLVED_HISTORY")
-                                 or remote.get("deliveryStatus") == "INDETERMINATE"):
-        return "Sem confirmação da rota no Velide. Confira a venda no Farmax antes de prosseguir."
+    if outcome == "PENDING" and row.get("remote_state"):
+        evidence = delivery_evidence(remote)
+        if evidence.error or evidence.administrative:
+            return "Sem confirmação da rota no Velide. Confira a venda no Farmax antes de prosseguir."
     if outcome == "RETURN_PRESERVED":
         message = ("Aguardando finalização da rota no Velide." if remote.get("deliveryStatus") == "IN_TRANSIT"
                    else "Dados mantidos até a próxima alteração da rota no Velide.")
@@ -217,6 +232,7 @@ def sync_row_status(row) -> DeliveryRowStatus:
                 "aguardando a entrega sair da rota ativa" in (row.get("last_error") or "").lower()):
             return DeliveryRowStatus.ROUTE_WAIT
         return DeliveryRowStatus.DELETING
+    remote = json.loads(row.get("remote_state") or "{}")
     if row.get("cancellation") in (None, "NONE"):
         if not (row.get("external_id") or row.get("job_id")):
             dispatch = row.get("dispatch_state")
@@ -227,7 +243,6 @@ def sync_row_status(row) -> DeliveryRowStatus:
             if dispatch == "WAIT_READ" or (row.get("dispatch_reason") and row.get("submission") in ("QUEUED", "ACCEPTED")):
                 return DeliveryRowStatus.RETRY
         submission = row.get("submission")
-        remote = json.loads(row.get("remote_state") or "{}")
         error = row.get("last_error") or ""
         try:
             saved = json.loads(error)
@@ -249,19 +264,22 @@ def sync_row_status(row) -> DeliveryRowStatus:
             return DeliveryRowStatus.REVIEW
         if error and submission != "SUBMITTING":
             return DeliveryRowStatus.REVIEW
-        if row.get("projection_outcome") == "ADMINISTRATIVE":
-            return {"INDETERMINATE": DeliveryRowStatus.INDETERMINATE,
-                    "COMPLETED": DeliveryRowStatus.RECONCILED_COMPLETED}.get(
-                        remote.get("deliveryStatus"), DeliveryRowStatus.REVIEW)
     if row.get("projection_outcome") in ("PARTIAL", "UNSUPPORTED", "RETURN_PRESERVED"):
         return DeliveryRowStatus[row["projection_outcome"]]
     if row.get("cancellation") == "ACKNOWLEDGED":
         if (row.get("submission") == "QUEUED" and row.get("attempts") == 0
                 and not any(row.get(key) for key in ("external_id", "job_id", "request"))):
             return DeliveryRowStatus.WITHDRAWN
-        if json.loads(row.get("remote_state") or "{}").get("deleted"):
+        if remote.get("deleted"):
             return DeliveryRowStatus.REMOVED
         return DeliveryRowStatus.CANCELLED
+    # The snapshot survives restart and feed invalidation independently
+    # of any connector-specific projection.
+    evidence = delivery_evidence(remote)
+    if evidence.error:
+        return DeliveryRowStatus.REVIEW
+    if evidence.administrative:
+        return map_db_status_to_ui(evidence.status)
     if row.get("projection_blocker") == "MAPPING_MISSING":
         return DeliveryRowStatus.LINK_COURIER
     if row.get("projection_blocker") == "CHECKOUT_PENDING":
@@ -276,10 +294,12 @@ def sync_row_status(row) -> DeliveryRowStatus:
         return DeliveryRowStatus.SENDING
     if row.get("submission") == "ACCEPTED":
         return DeliveryRowStatus.PROCESSING
-    remote = json.loads(row.get("remote_state") or "{}") or facts
-    return {"IN_TRANSIT":DeliveryRowStatus.IN_PROGRESS,"COMPLETED":DeliveryRowStatus.DELIVERED,
-            "CANCELLED":DeliveryRowStatus.CANCELLED}.get(remote.get("deliveryStatus"),
-            DeliveryRowStatus.ADDED if row.get("external_id") else DeliveryRowStatus.ACKNOWLEDGE)
+    fallback = DeliveryRowStatus.ADDED if row.get("external_id") else DeliveryRowStatus.ACKNOWLEDGE
+    if remote:
+        return map_db_status_to_ui(evidence.status) if evidence.status else fallback
+    # Legacy projections store only the route facts.
+    return {"IN_TRANSIT": DeliveryRowStatus.IN_PROGRESS, "COMPLETED": DeliveryRowStatus.DELIVERED,
+            "CANCELLED": DeliveryRowStatus.CANCELLED}.get(facts.get("deliveryStatus"), fallback)
 
 
 class DeliveryRowModel(BaseModel):
