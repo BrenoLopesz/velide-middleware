@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Dict, NamedTuple, Optional
 from hashlib import sha256
 from threading import RLock, Lock
+from time import perf_counter
 from contextlib import contextmanager, nullcontext
 
 from api.sqlite_manager import SQLiteManager, DeliveryStatus
@@ -1189,7 +1190,7 @@ class SyncJournal:
             if effect.get("route_action"):
                 effect["action_reason"] = ((prior.get("action_reason") if continued else None) or
                                            "{}->{}".format(previous_facts["deliveryStatus"], status))
-                effect["accepted_in"] = (prior.get("accepted_in") if continued else None) or [_session, time.monotonic()]
+                effect["accepted_in"] = (prior.get("accepted_in") if continued else None) or [_session, perf_counter()]
                 if continued and "local_baseline" in prior:
                     effect["local_baseline"] = prior["local_baseline"]
             conn.execute("""INSERT INTO SyncEffects(scope,internal_id,effect_key,operation,payload,generation,application_id,audit,queued_at)

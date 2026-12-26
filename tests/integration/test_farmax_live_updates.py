@@ -62,15 +62,20 @@ def test_old_audits_yield_to_current_trips_and_progress_during_live_burst(tmp_pa
 
 
 @pytest.mark.parametrize("proof", [True, False])
-def test_local_change_requires_observation_after_action(tmp_path, farmax_stack, remote_state, proof):
+def test_local_change_requires_observation_after_action(tmp_path, farmax_stack, remote_state, proof, monkeypatch):
+    now = 1.0
+    monkeypatch.setattr(sync_journal, "perf_counter", lambda: now)
+    monkeypatch.setattr("connectors.farmax.farmax_repository.perf_counter", lambda: now)
     repo, engine = farmax_stack
     set_pending(engine)
     journal = seeded(tmp_path, repo)
     journal.native_states([remote_state("PENDING", execution=None)])
     apply(journal, repo)
     stale = cancellation_progress(repo.fetch_sales_statuses_by_id((123,)))
+    now += 0.001
     start = remote_state("IN_TRANSIT", revision="2")
     journal.native_states([start])
+    now += 0.001
     journal.record_farmax_progress("123", cancellation_progress(repo.fetch_sales_statuses_by_id((123,))) if proof else stale)
     with engine.begin() as c:
         c.execute(text("UPDATE ENTREGAS SET STATUS='V',CD_ENTREGADOR=5,HORA_SAIDA='12:03:00',HORA_CHEGADA='12:05:00'"))

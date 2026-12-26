@@ -4,7 +4,7 @@ Delivery writes are atomic and deliberately exclude cashier transfer/settlement.
 Matching fields acknowledges this projection, not the entire native ERP workflow.
 """
 import logging
-from time import monotonic
+from time import monotonic, perf_counter
 import uuid
 from collections import Counter, defaultdict
 from contextlib import nullcontext
@@ -792,7 +792,7 @@ class FarmaxRepository:
     def fetch_sales_statuses_by_id(self, cd_vendas: Tuple[float, ...]) -> List[FarmaxSale]:
         if not cd_vendas:
             return []
-        read_started = monotonic()
+        read_started = perf_counter()
         with self._engine.connect() as conn:
             branch = self._branch(conn)
             result = []
