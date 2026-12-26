@@ -4,12 +4,19 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
+from hashlib import sha256
 from itertools import count
 
 
 _ids = count(1)
 _logger = logging.getLogger(__name__)
 _trace = ContextVar("sync_trace", default={})
+
+
+def correlation(scope, internal):
+    """Stable across restarts; the same sale on a different connection is distinct."""
+    return dict(connection=sha256(scope.encode()).hexdigest()[:12],
+                ref=sha256(f"{scope}|{internal}".encode()).hexdigest()[:16])
 
 
 @contextmanager

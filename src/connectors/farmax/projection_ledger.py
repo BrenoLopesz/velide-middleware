@@ -37,9 +37,53 @@ class ProjectionLedger:
     def __init__(self, engine):
         self.engine = engine
 
+    def _installed_firebird(self):
+        """Recognize the exact installed layout afresh. Fall back to full
+        inspection for missing objects, custom layouts or older metadata.
+        """
+        with self.engine.connect() as conn:
+            rows = conn.execute(text("""SELECT TRIM(c.RDB$RELATION_NAME),TRIM(c.RDB$FIELD_NAME),
+                    f.RDB$FIELD_TYPE,COALESCE(f.RDB$FIELD_SUB_TYPE,0),f.RDB$CHARACTER_LENGTH,
+                    c.RDB$NULL_FLAG,s.RDB$FIELD_NAME,idx.RDB$INDEX_NAME,
+                    CASE WHEN f.RDB$DIMENSIONS IS NOT NULL OR f.RDB$COMPUTED_BLR IS NOT NULL
+                        OR f.RDB$FIELD_SCALE<>0 THEN 1 ELSE 0 END
+                FROM RDB$RELATION_FIELDS c
+                JOIN RDB$FIELDS f ON f.RDB$FIELD_NAME=c.RDB$FIELD_SOURCE
+                JOIN RDB$RELATION_CONSTRAINTS pk ON pk.RDB$RELATION_NAME=c.RDB$RELATION_NAME
+                    AND pk.RDB$CONSTRAINT_TYPE='PRIMARY KEY'
+                JOIN RDB$INDICES k ON k.RDB$INDEX_NAME=pk.RDB$INDEX_NAME AND k.RDB$UNIQUE_FLAG=1
+                    AND COALESCE(k.RDB$INDEX_INACTIVE,0)=0
+                LEFT JOIN RDB$INDEX_SEGMENTS s ON s.RDB$INDEX_NAME=k.RDB$INDEX_NAME
+                    AND s.RDB$FIELD_NAME=c.RDB$FIELD_NAME
+                LEFT JOIN RDB$INDICES idx ON idx.RDB$RELATION_NAME=c.RDB$RELATION_NAME
+                    AND idx.RDB$INDEX_NAME='VELIDE_PROJECTION_ORDER'
+                WHERE c.RDB$RELATION_NAME IN ('VELIDE_PROJECTION_APPLY','VELIDE_ITEM_GUARD')"""))
+            seen = set()
+            for table, name, kind, subtype, length, required, primary, index, custom in rows:
+                if custom or not required or (primary is not None) != (name in TABLES[table][1]):
+                    return False
+                if table == "VELIDE_PROJECTION_APPLY" and not index:
+                    return False
+                # VARCHAR, text BLOB, unscaled BIGINT and DOUBLE PRECISION.
+                expected = {"APPLICATION_ID": (37, 0, 36), "SOURCE_SCOPE": (37, 0, 64),
+                            "RECEIPT": (261, 1, None), "GENERATION": (16, 0, None),
+                            "WRITE_VERSION": (16, 0, None)}.get(name, (27, 0, None))
+                if (kind, subtype, length) != expected:
+                    return False
+                seen.add((table, name))
+            if seen != {(table, field) for table, (columns, _) in TABLES.items() for field in columns}:
+                return False
+            trigger = conn.execute(text("""SELECT RDB$TRIGGER_SOURCE FROM RDB$TRIGGERS
+                WHERE RDB$TRIGGER_NAME='VELIDE_ITEM_VERSION' AND RDB$RELATION_NAME='VENDAS'
+                AND RDB$TRIGGER_TYPE=114 AND COALESCE(RDB$TRIGGER_INACTIVE,0)=0""")).scalar()
+            return bool(trigger and sql_tokens(trigger) == sql_tokens(FIREBIRD_TRIGGER))
+
     def ensure(self, install=True, *, receipts_only=False):
         """Restartable DDL; never replace a conflicting installed object."""
         with _setup_lock:
+            if (not receipts_only and self.engine.dialect.name.startswith("firebird")
+                    and self._installed_firebird()):
+                return
             inspector = inspect(self.engine)
             for table, (columns, primary) in TABLES.items():
                 if receipts_only and table == "VELIDE_ITEM_GUARD":

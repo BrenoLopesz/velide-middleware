@@ -83,6 +83,28 @@ including callbacks. A unit can contain up to 16 adjacent progress observations.
 queueing, database work, transport and notification. `sqlite.commit` includes
 the transaction body and close. HTTP header handoff is a client-side event.
 
+`Farmax committed` lines are published after the local SQLite commit. Match
+`connection`, `ref` and `seq` to distinguish profiles and repeated observations.
+`TRANSMITTING` permits a request. `JOB` acknowledges processing, `JOB_FAILED`
+records rejection, `LINK` confirms a delivery association. `PROJECTION` reports
+the verified Farmax outcome for a generation. `age_ms` is local elapsed wall
+time since queuing (including any disconnection or wait); UTC is the time
+the event was recorded in SQLite. Neither clock measures server processing.
+`BLOCKED` records a new blocker. A crash after commit can omit a log line;
+the journal remains authoritative. Treat local timing files as sensitive.
+
+`effect.selected` reports age since the last scheduled eligibility boundary,
+with audits distinguished. `effect.lock`, `effect.source`, `farmax.guard`,
+`effect.erp_verified`, `effect.ack_callback` and `effect.published` separate
+worker wait, validation, guard reads, ERP transaction, local ACK and Qt signal.
+The final signal does not measure screen rendering.
+
+The Firebird writer checks installed receipt metadata and trigger source on
+each projection. Bounded `UNION ALL` reads preserve each table's typed row
+multiset, including NULLs and duplicates, before and after a save. Wide or
+unrecognized layouts retain individual reads. Fewer client requests do not
+eliminate scans of unindexed tables. No vendor DDL or extra writer is required.
+
 Run `python -B tests/bench_farmax_queue.py [checkout]` to compare synthetic
 two-item progress bursts. It measures time to a subsequent `source_state`
 callback on each profile, not end-to-end store latency or watchdog duration.

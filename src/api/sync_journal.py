@@ -18,6 +18,7 @@ from connectors.farmax.intake_window import local_cutoff
 from api.source_payload import canonical_payload, comparable_payload, presale_seen, receipt_changes
 from api import address_cases
 from api.farmax_dispatch import decision, never_sent, park, recovery_matches, RECONCILE
+from api.farmax_dispatch import collect_decisions, committed_decisions
 from utils.sync_timing import timing
 from connectors.farmax.errors import FarmaxEvidenceError, FarmaxMappingMissing
 
@@ -175,10 +176,11 @@ class SyncJournal:
         with self._effect_lock:
             if self.diagnostics:
                 acquired = timing("journal.lock", start, profile=self.profile)
-            with self._transaction_db() as db:
+            with committed_decisions() as events, self._transaction_db() as db:
                 if self.diagnostics:
                     ready = timing("sqlite.begin", acquired, profile=self.profile)
                 yield db
+                collect_decisions(db._get_conn(), events)
             if self.diagnostics:
                 timing("sqlite.commit", ready, profile=self.profile)
 
@@ -839,9 +841,14 @@ class SyncJournal:
                     error = json.loads(row["source_review"]).get("message") or "Source review is required"
                 if farmax and self._completion_observed(conn, internal):
                     submission = "TERMINAL"
-                if row["dispatch_state"] and (row["dispatch_state"] != "CONFIRMED" or (external and not row["external_id"])):
+                if (farmax and not external and state.get("importStatus") == "FAILED"
+                        and (row["submission"] != "NEEDS_REVIEW" or row["job_id"] != state.get("jobId")
+                             or json.loads(row["remote_state"] or "{}").get("code") != state.get("code"))):
+                    decision(conn, self.scope, internal, "REFUSED", outcome="JOB_FAILED", attempt=row["attempts"])
+                elif farmax and ((external and not row["external_id"]) or
+                                 (row["dispatch_state"] and row["dispatch_state"] != "CONFIRMED")):
                     decision(conn, self.scope, internal, "CONFIRMED", outcome="LINK" if external else "REMOTE_STATE",
-                             attempt=row["attempts"])
+                             attempt=row["attempts"], revision=revision)
                 conn.execute("""UPDATE SyncOrders SET submission=?,cancellation=?,external_id=COALESCE(?,external_id),
                     dispatch_state=CASE WHEN dispatch_state IS NOT NULL THEN 'CONFIRMED' END,dispatch_reason=NULL,
                     job_id=COALESCE(?,job_id),payload=COALESCE(payload,?),remote_state=?,remote_revision=COALESCE(?,remote_revision),last_error=? WHERE scope=? AND internal_id=?""",
@@ -1342,6 +1349,8 @@ class SyncJournal:
                     dispatch_started_at=CASE WHEN ? THEN NULL ELSE dispatch_started_at END
                     WHERE scope=? AND internal_id=?""",
                     ("NOT_SENT" if unsent else "REPLAY", unsent, self.scope, internal_id))
+                decision(conn, self.scope, internal_id, "NOT_SENT" if unsent else "REPLAY",
+                         outcome="NOT_SENT" if unsent else "UNCERTAIN", attempt=attempt)
             return result.rowcount == 1
 
     def defer_cancellation(self, internal_id, attempt):
@@ -1529,6 +1538,12 @@ class SyncJournal:
                 if not conn.execute("SELECT 1 FROM DeliverymenMapping WHERE velide_id=?", (courier,)).fetchone():
                     continue
             if self._executable(row["internal_id"]):
+                if self.diagnostics:
+                    wait = max(0, time.time() - max(row["retry_at"], row["queued_at"])) if row["queued_at"] else None
+                    timing("effect.selected", profile=self.profile, sale=row["internal_id"],
+                           generation=row["generation"], audit=audit, operation=row["operation"],
+                           wait_ms=round(wait * 1000) if wait is not None else None,
+                           overdue=bool(not audit and wait and wait >= 30))
                 return row
         return None
 
@@ -1592,7 +1607,10 @@ class SyncJournal:
                         normalize_farmax_id(mapping[0]) == normalize_farmax_id(payload["courier_local_id"]))
 
     def apply_effect(self, sequence, generation, repository, timezone, current):
+        start = time.monotonic()
         with self._effect_lock:
+            if self.diagnostics:
+                start = timing("effect.lock", start, profile=self.profile, sequence=sequence, generation=generation)
             effect = self.prepare_effect(sequence, generation)
             if not effect or not current():
                 return None
@@ -1619,12 +1637,17 @@ class SyncJournal:
                     db._get_conn().execute("UPDATE SyncOrders SET source_context=COALESCE(source_context,?) WHERE scope=? AND internal_id=?",
                                           (encode(payload["source_context"]), self.scope, effect["internal_id"]))
             check = lambda: current() and self.effect_is_current(sequence, generation)
-            return repository.apply_delivery_effect(int(effect["internal_id"]), payload, timezone, authority_check=check)
+            if self.diagnostics:
+                start = timing("effect.source", start, profile=self.profile, sale=effect["internal_id"], generation=generation)
+            result = repository.apply_delivery_effect(int(effect["internal_id"]), payload, timezone, authority_check=check)
+            if self.diagnostics:
+                timing("effect.erp_verified", start, profile=self.profile, sale=effect["internal_id"], generation=generation)
+            return result
 
     def effect_result(self, sequence, error=None, generation=None, observation=None, error_kind="TRANSIENT"):
         with self._db() as db:
             conn = db._get_conn()
-            row = conn.execute("""SELECT E.internal_id,E.generation,O.effect_generation,O.cancellation,O.source_review,E.state,E.payload,E.operation,O.effect_authority,E.attempts,E.audit,O.projection_outcome
+            row = conn.execute("""SELECT E.internal_id,E.generation,O.effect_generation,O.cancellation,O.source_review,E.state,E.payload,E.operation,O.effect_authority,E.attempts,E.audit,O.projection_outcome,E.queued_at,O.projection_blocker
                 FROM SyncEffects E JOIN SyncOrders O ON O.scope=E.scope AND O.internal_id=E.internal_id
                 WHERE E.scope=? AND E.sequence=?""", (self.scope, sequence)).fetchone()
             if not row or generation is None or row[1] != generation or row[2] != generation or row[3] != "NONE" or row[4] is not None or row[5] != "PENDING":
@@ -1635,6 +1658,9 @@ class SyncJournal:
             self._live_turns = 0 if row[10] else min(5, self._live_turns + 1)
             blocker = error_kind if error is not None else None
             if error is not None:
+                if row[13] != blocker or not row[9]:
+                    decision(conn, self.scope, row[0], "BLOCKED", outcome=blocker, generation=generation,
+                             operation=row[7], attempt=row[9] + 1)
                 conn.execute("""UPDATE SyncOrders SET projection_since=CASE WHEN projection_blocker=?
                     THEN projection_since ELSE ? END,projection_blocker=? WHERE scope=? AND internal_id=?""",
                     (blocker, now, blocker, self.scope, row[0]))
@@ -1696,9 +1722,10 @@ class SyncJournal:
                 remote = json.loads(conn.execute("SELECT remote_state FROM SyncOrders WHERE scope=? AND internal_id=?", (self.scope, row[0])).fetchone()[0] or "{}")
                 if remote.get("heldAt") and observation != "RETURN_PRESERVED":
                     outcome, reason = "PARTIAL", "Farmax não representa o bloqueio de despacho do Velide."
-                if outcome != row[11] and (outcome == "PARTIAL" or row[11] == "PARTIAL"):
+                if not row[10] or (outcome != row[11] and {outcome, row[11]} & {"PARTIAL", "RETURN_PRESERVED"}):
                     decision(conn, self.scope, row[0], "PROJECTION", outcome=outcome, generation=generation,
-                             operation=row[7], revision=payload.get("revision"))
+                             operation=row[7], revision=payload.get("revision"), attempt=row[9] + 1,
+                             age_ms=round(1000 * max(0, now-row[12])) if row[12] else None)
                 conn.execute("""UPDATE SyncOrders SET projection_outcome=?,projection_reason=?,
                     projection_blocker=NULL,projection_since=NULL WHERE scope=? AND internal_id=?""",
                               (outcome, reason, self.scope, row[0]))

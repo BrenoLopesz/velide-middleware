@@ -2,6 +2,8 @@
 import json
 import logging
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -9,19 +11,50 @@ from sqlalchemy.exc import SQLAlchemyError
 from api import address_cases
 from connectors.farmax.errors import FarmaxEvidenceError
 from connectors.farmax.identity import normalize_farmax_id
-from utils.sync_timing import timing, trace_scope
+from utils.sync_timing import correlation, timing, trace_scope
 
 
 RECONCILE = "Envio anterior sem confirmação. Confira o histórico na conexão de origem. Não reenvie."
 HISTORY = "Saída ou retorno já registrado no Farmax. Sem novo envio."
+_staged = ContextVar("dispatch_decisions", default=None)
+
+
+@contextmanager
+def committed_decisions():
+    """Only publish on a successful SQLite commit, including batched savepoints."""
+    pending = []
+    token = _staged.set(pending)
+    try:
+        yield pending
+    finally:
+        _staged.reset(token)
+    for sequence, scope, internal, state, evidence, stamp in pending:
+        details = json.loads(evidence)
+        profile = "native" if len(scope.split("|")) == 4 else "legacy"
+        refs = correlation(scope, internal)
+        logging.getLogger(__name__).info(
+            "Farmax committed profile=%s connection=%s ref=%s seq=%s decision=%s outcome=%s "
+            "attempt=%s generation=%s operation=%s revision=%s age_ms=%s utc=%s",
+            profile, refs["connection"], refs["ref"], sequence, state, details.get("outcome", state),
+            details.get("attempt"), details.get("generation"), details.get("operation"),
+            details.get("revision"), details.get("age_ms"), stamp,
+            extra={"diagnostic_only": True})
+
+
+def collect_decisions(conn, pending):
+    if pending:
+        # A rejected savepoint may have rolled back a staged event or reused
+        # its rowid. Read the actual surviving rows under the same write lock.
+        pending[:] = conn.execute("""SELECT sequence,scope,internal_id,decision,evidence,observed_at
+            FROM SyncFarmaxDecisions WHERE sequence>=? ORDER BY sequence""", (pending[0],)).fetchall()
 
 
 def decision(conn, scope, internal, state, **details):
-    conn.execute("""INSERT INTO SyncFarmaxDecisions(scope,internal_id,decision,evidence)
+    cursor = conn.execute("""INSERT INTO SyncFarmaxDecisions(scope,internal_id,decision,evidence)
         VALUES(?,?,?,?)""", (scope, internal, state, json.dumps(details, ensure_ascii=False, default=str)))
-    logging.getLogger(__name__).info("Farmax dispatch sale=%s decision=%s attempt=%s utc=%s",
-        internal, state, details.get("attempt"), datetime.now(timezone.utc).isoformat(),
-        extra={"diagnostic_only": True})
+    pending = _staged.get()
+    if pending is not None and not pending:
+        pending.append(cursor.lastrowid)
 
 
 def never_sent(row):
