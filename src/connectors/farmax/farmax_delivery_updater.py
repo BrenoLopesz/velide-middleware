@@ -181,7 +181,7 @@ class FarmaxDeliveryUpdater(QObject):
             return
         journal = self._journal.journal if self._journal else None
         trace = None
-        if journal and journal.diagnostics:
+        if journal and journal.diagnostics is True:
             trace = dict(profile=journal.profile, generation=effect["generation"], sequence=effect["sequence"],
                          **correlation(journal.scope, effect["internal_id"]))
             started = timing("effect.ack_requested", **trace)
