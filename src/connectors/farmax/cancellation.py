@@ -62,7 +62,7 @@ def cancellation_progress(items: Sequence[FarmaxSale]) -> dict:
             reason = "Cancelamento parcial; entrega permanece ativa." if cancelled else "Entrega permanece ativa."
         else:
             reason = "Estado da venda ou ausência da entrega requer reconciliação."
-    return {
+    progress = {
         "decision": decision.value,
         "reason": reason,
         "total_items": len(present),
@@ -75,6 +75,9 @@ def cancellation_progress(items: Sequence[FarmaxSale]) -> dict:
         "item_keys": [list(key) for key in sorted(keys)],
         "items": [item.model_dump(mode="json") for item in items],
     }
+    if complete and present[0].logistics_read:
+        progress["_logistics_read"] = present[0].logistics_read
+    return progress
 
 
 def classify_cancellation(items: Sequence[FarmaxSale]) -> CancellationDecision:

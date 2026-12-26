@@ -304,6 +304,19 @@ class DeliveriesService(QObject):
         if self.get_order(internal_id):
             self.delivery_update.emit(internal_id, DeliveryRowStatus.MISSING)
 
+    def on_reconciliation_reappearance(self, internal_id, local_status):
+        from models.delivery_table_model import map_db_status_to_ui
+
+        def show(row):
+            if self.get_order(internal_id):
+                status = (sync_row_status(row) if row and (row["projection_outcome"] or row["source_review"])
+                          else map_db_status_to_ui(local_status))
+                self.delivery_update.emit(internal_id, status)
+        if self._journal:
+            self._journal.submit("get_order", internal_id, success=show)
+        else:
+            show(None)
+
     def on_reconciliation_route_fact(self, internal_id, courier_id, facts):
         order = self.get_order(internal_id)
         if order:

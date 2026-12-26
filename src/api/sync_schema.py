@@ -3,7 +3,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 
 def migrate_sync_schema(conn, path):
@@ -142,6 +142,15 @@ def migrate_sync_schema(conn, path):
                 WHERE external_id IS NOT NULL AND (submission='TERMINAL' OR cancellation='ACKNOWLEDGED')""")
             conn.execute("""CREATE INDEX sync_job ON SyncOrders(scope,job_id)
                 WHERE job_id IS NOT NULL""")
+        if version < 12:
+            # Keep the immutable sequence/application identity separate from
+            # the time a *particular* generation first became eligible.
+            fields = {row[1] for row in conn.execute("PRAGMA table_info(SyncEffects)")}
+            if "queued_at" not in fields:
+                conn.execute("ALTER TABLE SyncEffects ADD COLUMN queued_at REAL NOT NULL DEFAULT 0")
+                conn.execute("ALTER TABLE SyncEffects ADD COLUMN audit INTEGER NOT NULL DEFAULT 0")
+            conn.execute("""CREATE INDEX IF NOT EXISTS sync_effect_turn
+                ON SyncEffects(scope,audit,MAX(queued_at,retry_at)) WHERE state='PENDING'""")
         if version != SCHEMA_VERSION:
             conn.execute("PRAGMA user_version={}".format(SCHEMA_VERSION))
         conn.commit()

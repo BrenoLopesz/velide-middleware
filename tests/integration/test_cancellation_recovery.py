@@ -21,7 +21,7 @@ def test_v5_migration_preserves_native_cancellation_receipt_identity():
             CREATE TABLE SyncOrders(scope TEXT,internal_id TEXT,cancellation TEXT,effect_authority TEXT,
                 submission TEXT,external_id TEXT,attempts INTEGER,job_id TEXT,
                 payload TEXT,farmax_progress TEXT,source_context TEXT);
-            CREATE TABLE SyncEffects(scope TEXT,state TEXT);
+            CREATE TABLE SyncEffects(scope TEXT,state TEXT,retry_at REAL);
             CREATE TABLE SyncFarmaxEvents(sequence INTEGER PRIMARY KEY,scope TEXT,internal_id TEXT,evidence TEXT);
             INSERT INTO SyncOrders(scope,internal_id,cancellation) VALUES('https://native.invalid|Farmax|merchant|source','123','REQUESTED');
             INSERT INTO SyncOrders(scope,internal_id,cancellation) VALUES('https://legacy.invalid|Farmax','456','REQUESTED');

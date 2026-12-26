@@ -422,7 +422,11 @@ def main():
     runtime.start()
 
     # Run the application event loop
-    sys.exit(app.exec_())
+    result = app.exec_()
+    # A system quit can bypass the tray retry timer. Keep Qt senders alive
+    # while a slow, already-started ERP call finishes posting its result.
+    runtime.finish_exit()
+    sys.exit(result)
 
 
 if __name__ == "__main__":

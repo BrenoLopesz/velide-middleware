@@ -57,7 +57,11 @@ An intentional undo can reopen the delivery, not the commercial sale.
   that matches the courier and start can catch up to completed. Polling a
   previously applied trip leaves manual changes in place, including a reset to
   `S`. A queued action retains its one application ID while waiting for a link,
-  checkout or restart. Local clock order alone never authorizes replacement.
+  checkout or restart. If a complete source read started **after** that action
+  was accepted and the locked header now differs from that read, preserve
+  the intervening local change. Ignore callbacks from older reads. If the order
+  of events is unknown, apply the Velide action once. Business clocks do not
+  establish write order. A subsequent genuine Velide action gets a new baseline.
 - A preserved difference is acknowledged as `RETURN_PRESERVED`, not a
   successful write or terminal match. It is visible without a retry loop,
   popup or cashier action. Recheck on the next audit or route change.
@@ -70,6 +74,23 @@ Synchronization outcome is independent of delivery lifecycle. The UI retains
 partial/unsupported rows; its tooltip shows authoritative state, hold, projection
 outcome and reason. Current address edits are exposed by the server contract but
 address mirroring is not enabled. No address is inferred from original import data.
+
+### Processing and stopping
+
+SQLite journal v12 adds enqueue time and a recheck flag. Back up both journals
+and the shared ownership database together before upgrade. Older versions
+reject newer journals. A new target replaces obsolete pending work. After five
+current attempts the oldest due routine check gets a turn; source and checkout
+waits retain their backoff. Each profile still uses a single ERP writer.
+The initial target is 95% of eligible, online status changes verified within
+30 seconds. Measure service, network and feed delay separately from waits for
+checkout or courier setup. The checkout reminder still defaults to 30 minutes.
+
+An invalidated status stays pending until confirmed. An unresolved partial
+return stays visible during a routine recheck. **Encerrar integração** pauses
+new work and drains active workers and their queued callbacks before quitting.
+If an operation takes longer than 15 seconds, the tray exit continues waiting
+and logs the delay. Pending work remains durable for the next startup.
 
 ## Transactional ERP receipts and owned item restoration
 
