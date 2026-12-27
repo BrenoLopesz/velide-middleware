@@ -349,8 +349,8 @@ def test_lost_ack_cannot_replay_finish_over_later_edit(tmp_path, farmax_stack, r
 
 
 @pytest.mark.parametrize("delay", ["courier", "checkout", "restart"])
-def test_pending_velide_finish_remains_authoritative_until_applied(tmp_path, farmax_stack, remote_state, delay):
-    """An accepted route action is different from a periodic recheck (#93)."""
+def test_pending_finish_defers_only_to_proven_intervening_work(tmp_path, farmax_stack, remote_state, delay):
+    """#118 refines #93 only when two post-action reads prove a later edit."""
     from connectors.farmax.cancellation import cancellation_progress
     from connectors.farmax.errors import FarmaxCheckoutPending, FarmaxMappingMissing
     from test_native_change_feed import page
@@ -387,9 +387,16 @@ def test_pending_velide_finish_remains_authoritative_until_applied(tmp_path, far
         journal.accept_change_page(page(revision="3"))
         journal.native_states([remote_state(revision="3")], True, journal.claim_dirty_orders())
 
-    assert apply(journal, repo)["outcome"] == "MATCHED"
-    assert delivery(engine) == ("V", 5, "12:00:00", "13:00:00")
-    assert journal.get_order("123")["submission"] == "TERMINAL"
+    result = apply(journal, repo)
+    if delay == "checkout":
+        # Checkout blocked the write *after* a post-finish snapshot of R.
+        assert result["outcome"] == "RETURN_PRESERVED"
+        assert delivery(engine) == ("V", 99, "12:00:00", "13:20:00")
+        assert journal.get_order("123")["submission"] != "TERMINAL"
+    else:
+        assert result["outcome"] == "MATCHED"
+        assert delivery(engine) == ("V", 5, "12:00:00", "13:00:00")
+        assert journal.get_order("123")["submission"] == "TERMINAL"
     assert journal.next_effect() is None
     with engine.connect() as conn:
         assert conn.execute(text("SELECT STATUS,CONCLUIDO,HORAFINAL FROM VENDAS")).fetchall() == [

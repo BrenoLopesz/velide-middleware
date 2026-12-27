@@ -4,7 +4,7 @@ Delivery writes are atomic and deliberately exclude cashier transfer/settlement.
 Matching fields acknowledges this projection, not the entire native ERP workflow.
 """
 import logging
-from time import monotonic
+from time import monotonic, perf_counter
 import uuid
 from collections import Counter, defaultdict
 from contextlib import nullcontext
@@ -555,6 +555,13 @@ class FarmaxRepository:
             # repeat a write whose ERP receipt survived a lost SQLite ACK.
             committed = ledger.get(conn, application)
             new_action = payload.get("route_action") is True and committed is None
+            # Two observations of the same linked sale, both after acceptance,
+            # prove intervening local drift. The courier's business clock alone
+            # cannot establish write order. Without such proof the action still
+            # has its single application, including after a lost local ACK.
+            baseline = payload.get("local_baseline")
+            if new_action and changed and baseline and baseline != self._logistics_fields(before):
+                return self._preserved_return(before, desired)
             history = ledger.history(conn, scope, sale_id)
             initial = payload.get("initial_projection", True) and not history and committed is None
             if not new_action and changed and not (
@@ -625,7 +632,9 @@ class FarmaxRepository:
                            after=desired, item_changes=deltas, source_context=context,
                            execution_id=payload.get("execution_id"), execution_revision=payload.get("execution_revision"),
                            started_at=payload.get("started_at"), completed_at=payload.get("completed_at"),
-                           revision=payload.get("revision"), projection_version=1)
+                            revision=payload.get("revision"), projection_version=1)
+            if payload.get("action_reason"):
+                receipt["action_reason"] = payload["action_reason"]
             if save:
                 # Consume a new action even when Farmax already matched. A
                 # crash before SQLite ACK must not authorize a later overwrite.
@@ -640,6 +649,12 @@ class FarmaxRepository:
             if authority_check is not None and not authority_check():
                 raise FarmaxWaitingError("A situação da rota mudou. Aguardando os dados atuais do Velide.")
             return dict(receipt, application_id=application)
+
+    @staticmethod
+    def _logistics_fields(row):
+        return [row["status"], normalize_farmax_id(row["cd_entregador"]) if row["cd_entregador"] else None,
+                *[_clock(row[key]).isoformat() if row[key] is not None else None
+                  for key in ("hora_saida", "hora_chegada")]]
 
     @staticmethod
     def _can_catch_up(before, desired):
@@ -777,6 +792,7 @@ class FarmaxRepository:
     def fetch_sales_statuses_by_id(self, cd_vendas: Tuple[float, ...]) -> List[FarmaxSale]:
         if not cd_vendas:
             return []
+        read_started = perf_counter()
         with self._engine.connect() as conn:
             branch = self._branch(conn)
             result = []
@@ -805,11 +821,17 @@ class FarmaxRepository:
                         pass
                 pending = (complete and len(delivery_rows) == 1 and delivery_rows[0]["status"] == "S"
                            and delivery_rows[0]["hora_saida"] is None and delivery_rows[0]["hora_chegada"] is None)
+                logistics = None
+                if complete and delivery_rows:
+                    try:
+                        logistics = (read_started, self._logistics_fields(delivery_rows[0]))
+                    except (ValueError, TypeError):
+                        pass  # Malformed clocks are not evidence of a later edit.
                 for row in items or [{"cd_venda": sale_id, "status": None, "item_present": False}]:
                     try:
                         result.append(FarmaxSale.model_validate(dict(row, delivery_exists=bool(delivery_rows),
                             delivery_deleted=deleted, pending_delivery=pending and row.get("entrega") == "S",
-                            evidence_complete=complete, removal_evidence=logs,
+                            evidence_complete=complete, removal_evidence=logs, logistics_read=logistics,
                             source_context=context, snapshot_item_count=len(items))))
                     except ValidationError:
                         # Keep an invalid sentinel in this sale's complete group;

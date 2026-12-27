@@ -1,6 +1,7 @@
 """Run both provisioned connections; select intake without abandoning either."""
 from types import SimpleNamespace
 import logging
+import time
 
 from PyQt5.QtCore import QObject, QTimer
 from PyQt5.QtWidgets import QAction, QActionGroup, QMessageBox
@@ -8,6 +9,7 @@ from PyQt5.QtWidgets import QAction, QActionGroup, QMessageBox
 from backend_profiles import prepare_profile_state, ownership_for, select_backend
 from local_upgrade import UpgradeResult, _cds_observation_options
 from presenters.app_presenter import AppPresenter
+from services.rollout_quiescence import GraphQuiescence
 from utils.bundle_dir import APP_ICON_PATH
 from utils.tray_manager import AppTrayIcon
 from utils.tray_guard import TrayGuard
@@ -77,6 +79,8 @@ class ProfileApplication(QObject):
                 self._selection_actions[name] = action
         self.app.aboutToQuit.connect(self.shutdown)
         self.rollout = None
+        self._closing = self._draining = self._closed = False
+        self._exit_graph = None
 
     def start(self):
         self.app.setQuitOnLastWindowClosed(False)
@@ -96,6 +100,8 @@ class ProfileApplication(QObject):
         self.show_profile(self.registry.selected())
 
     def select(self, name):
+        if self._closing:
+            return
         try:
             if self.rollout is not None and self.rollout.coordinator is not None and (
                     self.rollout.coordinator._paused or
@@ -118,17 +124,41 @@ class ProfileApplication(QObject):
         self.show_selected()
 
     def shutdown(self):
+        if self._closed or self._draining:
+            return
+        self._draining = True
+        try:
+            self._finish_shutdown()
+        finally:
+            self._draining = False
+
+    def finish_exit(self):
+        """System exits may bypass the tray retry timer after aboutToQuit."""
+        while not self._closed:
+            self.shutdown()
+
+    def _finish_shutdown(self):
+        self._closing = True
         if self.rollout is not None:
             rollout, self.rollout = self.rollout, None
             rollout.shutdown()
+        if self._exit_graph is None:
+            logging.getLogger(__name__).info("Stopping integration workers: profiles=%d", len(self.runtimes))
+            self._exit_graph = GraphQuiescence(self.runtimes)
+        if not self._exit_graph.drain_for_exit(time.monotonic() + 15):
+            logging.getLogger(__name__).warning("Shutdown waiting for unfinished workers; keeping Qt receivers alive")
+            return
         for runtime in self.runtimes.values():
             runtime.services.deliveries.stop_listening()
             runtime.services.auth.invalidate_session()
             runtime.services.websockets.stop_service()
             runtime.services.tracking_persistence._cleanup_service.stop_routine()
         self.tray.cleanup()
+        self._closed = True
 
     def stop(self):
+        if self._draining or self._closed:
+            return
         if self.rollout is not None and self.rollout.coordinator is not None and (
                 self.rollout.busy or (
                     getattr(self.rollout.coordinator.graph, "state", "running") != "running"
@@ -137,4 +167,7 @@ class ProfileApplication(QObject):
             QTimer.singleShot(100, self.stop)
             return
         self.shutdown()
-        self.app.quit()
+        if self._closed:
+            self.app.quit()
+        else:
+            QTimer.singleShot(100, self.stop)

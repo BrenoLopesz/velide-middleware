@@ -42,6 +42,8 @@ class FarmaxSale(BaseModel):
     # Only the full repository snapshot can establish this. Never infer it
     # from delivery_exists, including when reading pre-upgrade snapshots.
     pending_delivery: Optional[bool] = None
+    # Local ordering evidence, deliberately excluded from cancellation history.
+    logistics_read: Optional[tuple] = Field(None, exclude=True)
 
 
 class FarmaxDelivery(BaseModel):

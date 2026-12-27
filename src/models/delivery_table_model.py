@@ -312,7 +312,10 @@ def sync_row_status(row) -> DeliveryRowStatus:
         return (DeliveryRowStatus.CHECK_PRESALE if checkout_minutes(row) >= row.get("checkout_warning_minutes", 30)
                 else DeliveryRowStatus.CHECKOUT)
     facts = json.loads(row.get("effect_authority") or "{}").get("facts", {})
-    if row.get("projection_outcome") == "PENDING" and facts.get("deliveryStatus") in ("IN_TRANSIT", "COMPLETED"):
+    physical_target = facts.get("deliveryStatus")
+    if not physical_target and "|Farmax|" in row.get("scope", ""):
+        physical_target = remote.get("deliveryStatus")
+    if row.get("projection_outcome") == "PENDING" and physical_target in ("IN_TRANSIT", "COMPLETED"):
         return DeliveryRowStatus.WRITE_PENDING
     if row.get("submission") == "QUEUED":
         return DeliveryRowStatus.ACKNOWLEDGE

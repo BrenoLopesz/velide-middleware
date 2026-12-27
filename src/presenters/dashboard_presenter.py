@@ -190,6 +190,10 @@ class DashboardPresenter(QObject):
         self._services.reconciliation.delivery_missing.connect(
             self._services.deliveries.on_reconciliation_misses_delivery
         )
+        if hasattr(self._services.reconciliation, "delivery_reappeared"):
+            self._services.reconciliation.delivery_reappeared.connect(
+                self._services.deliveries.on_reconciliation_reappearance
+            )
 
     def _on_log_received(self, created_at, level, message):
         self._dashboard_view.log_table.add_row(created_at, level, message)

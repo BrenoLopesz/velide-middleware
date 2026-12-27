@@ -93,6 +93,7 @@ class ReconciliationService(QObject):
     delivery_in_route = pyqtSignal(str, str)
     delivery_route_fact = pyqtSignal(str, str, dict)
     delivery_missing = pyqtSignal(str)
+    delivery_reappeared = pyqtSignal(str, object)
 
     def __init__(self, gateway, tracking_service, api_config, target_system,
                  reconciliation_config=None):
@@ -107,6 +108,7 @@ class ReconciliationService(QObject):
         self._stopped = False
         self._rollout_paused = False
         self._websocket_cooldowns = {}
+        self._missing = set()
         self.connector = None
         self.store = None
         if self.config.merchant_id or self.config.branch_id:
@@ -227,24 +229,24 @@ class ReconciliationService(QObject):
 
         # 1. Get the "Source of Truth" from the Tracking Service
         local_active_items = self.tracking_service.get_active_cache_snapshot()
-        missing_count = 0
-        missing_sample = []
+        missing = set()
 
         for internal_id, velide_id, local_status in local_active_items:
+            pair = (internal_id, velide_id)
             # --- CHECK 1: COOLDOWN ---
             last_ws = self._websocket_cooldowns.get(velide_id)
             cooldown = self.config.cooldown_seconds
 
             if last_ws and (current_time - last_ws < cooldown):
+                if pair in self._missing:
+                    missing.add(pair)
                 continue
 
             # An incomplete board is not proof of delivery or cancellation.
             if velide_id not in snapshot_map:
-                missing_count += 1
-                if len(missing_sample) < 3:
-                    missing_sample.append(str(velide_id))
-                self.delivery_missing.emit(internal_id)
-                updates_count += 1
+                missing.add(pair)
+                if pair not in self._missing:
+                    self.delivery_missing.emit(internal_id)
                 continue
 
             # --- CHECK 3: STATUS MISMATCH ---
@@ -252,6 +254,8 @@ class ReconciliationService(QObject):
             remote_status_str, remote_deliveryman_id = snapshot_map[velide_id][:2]
 
             expected_local_enum = map_velide_status_to_local(remote_status_str)
+            if pair in self._missing and expected_local_enum == local_status:
+                self.delivery_reappeared.emit(internal_id, local_status)
 
             if expected_local_enum == DeliveryStatus.IN_PROGRESS and not remote_deliveryman_id:
                 self.logger.warning("Missing courier for %s", internal_id, extra={
@@ -287,12 +291,15 @@ class ReconciliationService(QObject):
 
                 updates_count += 1
 
-        if missing_count:
+        if missing and missing != self._missing:
             self.logger.warning(
-                "Entregas ausentes da lista ativa: %d (%s%s). Aguardando confirmação do Velide.",
-                missing_count, ", ".join(missing_sample), "…" if missing_count > len(missing_sample) else "",
-                extra={"user_message": f"Fora da lista ativa: {missing_count}. Aguardando confirmação do Velide."},
+                "Entregas ausentes da lista ativa: %d. Novas: %d, deixaram a lista de pendências: %d.",
+                len(missing), len(missing - self._missing), len(self._missing - missing),
+                extra={"user_message": f"Fora da lista ativa: {len(missing)}. Aguardando confirmação do Velide."},
             )
+        elif self._missing and not missing:
+            self.logger.info("Nenhuma entrega acompanhada continua ausente da lista ativa.")
+        self._missing = missing
         self._cleanup_cooldowns(current_time)
         self.logger.debug(f"Ciclo finalizado. {updates_count} correções aplicadas.")
         self.sync_finished.emit(updates_count)

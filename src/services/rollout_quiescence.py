@@ -152,6 +152,27 @@ class GraphQuiescence(QObject):
             if updater not in self._paused:
                 self._pause(updater)
 
+    def drain_for_exit(self, deadline):
+        """Finish current workers and posted ACKs. Leave the durable backlog
+        alone. A timed-out caller can continue draining the same stopped graph.
+        """
+        self._check_thread()
+        app = QCoreApplication.instance()
+        app.installEventFilter(self)
+        try:
+            if self.state == "running":
+                self.state = "stopping"
+                self._disable_views()
+                self._stop_effect_pumps()
+                for component in self._producers:
+                    self._pause(component)
+            if not self._drain(deadline):
+                return False
+            self.state = "stopped"
+            return True
+        finally:
+            app.removeEventFilter(self)
+
     def quiesce(self, deadline):
         """Return bool by monotonic deadline; failure leaves a resumable barrier.
 

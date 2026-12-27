@@ -121,6 +121,25 @@ def barrier(*runtimes):
     return GraphQuiescence({str(i): runtime for i, runtime in enumerate(runtimes)})
 
 
+def test_exit_drains_callbacks_without_starting_more_effects(runtime_factory):
+    first, second = runtime_factory(farmax=True), runtime_factory(native=True, farmax=True)
+    graph = barrier(first, second)
+    finish = threading.Event()
+    acknowledged = []
+    work = Work(lambda: finish.wait(3))
+    work.signals.done.connect(lambda: first.journal.submit("observe_source", [("farmax:1", {})],
+        success=lambda _: second.journal.submit("restore", success=lambda _: acknowledged.append(True))))
+    QThreadPool.globalInstance().start(work)
+    try:
+        assert not graph.drain_for_exit(time.monotonic() + 0.03)
+        assert all(updater._rollout_paused for updater in graph._updaters)
+    finally:
+        finish.set()
+    assert graph.drain_for_exit(time.monotonic() + 3)
+    assert acknowledged == [True]
+    assert not first.journal._callbacks and not second.journal._callbacks
+
+
 def resume(graph, qtbot):
     graph.resume()
     qtbot.waitUntil(lambda: graph.state == "running", timeout=3000)

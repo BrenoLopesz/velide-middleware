@@ -184,12 +184,20 @@ def test_large_partial_snapshot_summarizes_missing_without_archiving(qtbot, capl
     ]
     service = ReconciliationService(MagicMock(), tracking, api_config(), TargetSystem.FARMAX)
     missing = []
+    totals = []
+    service.sync_finished.connect(totals.append)
     service.delivery_missing.connect(missing.append)
-    service._handle_snapshot_results({})
+    for _ in range(100):
+        service._handle_snapshot_results({})
+    assert totals == [0] * 100
     assert len(missing) == 500
     assert len(caplog.messages) == 1 and "500" in caplog.messages[0]
     from utils.log_messages import dashboard_message
     assert dashboard_message(caplog.records[0]) == "Fora da lista ativa: 500. Aguardando confirmação do Velide."
+    tracking.get_active_cache_snapshot.return_value[-1] = ("500", "another", DeliveryStatus.ADDED)
+    service._handle_snapshot_results({})
+    assert missing[-1] == "500" and len(missing) == 501 and len(caplog.messages) == 2
+    assert "remote-" not in caplog.text
     tracking.mark_as_missing.assert_not_called()
     tracking.update_status.assert_not_called()
 
