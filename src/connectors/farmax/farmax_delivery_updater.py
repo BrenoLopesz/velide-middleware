@@ -9,6 +9,7 @@ from connectors.farmax.farmax_worker import FarmaxWorker
 from connectors.farmax.identity import normalize_farmax_id
 from services.integration_recovery import RecoveryBlocked, RecoveryStore, canonical
 from utils.log_messages import log_sync_error
+from utils.sync_timing import correlation, timing
 
 
 class FarmaxDeliveryUpdater(QObject):
@@ -178,8 +179,17 @@ class FarmaxDeliveryUpdater(QObject):
         if ticket != self._generation or not self._running or (error is None and observation is None):
             self._busy = False
             return
+        journal = self._journal.journal if self._journal else None
+        trace = None
+        if journal and journal.diagnostics is True:
+            trace = dict(profile=journal.profile, generation=effect["generation"], sequence=effect["sequence"],
+                         **correlation(journal.scope, effect["internal_id"]))
+            started = timing("effect.ack_requested", **trace)
+
         def acknowledged(accepted):
             self._busy = False
+            if trace:
+                timing("effect.ack_callback", started, accepted=accepted, **trace)
             if not accepted or ticket != self._generation or not self._running:
                 return
             if error and error_kind in (FarmaxWaitingError.kind, "MAPPING_MISSING", "CHECKOUT_PENDING", "RETURN_RECORDED"):
@@ -195,6 +205,8 @@ class FarmaxDeliveryUpdater(QObject):
                     self.projection_changed.emit(effect["internal_id"])
                 else:
                     self.update_success.emit(effect["internal_id"], "DONE" if matched == "COMPLETED_FIELDS_MATCH" else effect["operation"])
+            if trace:
+                timing("effect.published", started, **trace)
             self._pump()
         if self._journal and effect["sequence"] is not None:
             self._journal.submit("effect_result", effect["sequence"], error, effect["generation"], observation, error_kind,

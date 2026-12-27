@@ -6,7 +6,7 @@ Matching fields acknowledges this projection, not the entire native ERP workflow
 import logging
 from time import monotonic, perf_counter
 import uuid
-from collections import Counter, defaultdict
+from collections import defaultdict
 from contextlib import nullcontext
 from datetime import date, datetime, time
 from itertools import chain
@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from sqlalchemy import inspect, text
 
 from connectors.farmax.intake_window import intake_timestamp
+from connectors.farmax import related_records
 from connectors.farmax.identity import normalize_farmax_id
 from connectors.farmax.errors import (FarmaxDeliveryMissing, FarmaxEvidenceError, FarmaxWaitingError,
                                       FarmaxMappingMissing, FarmaxCheckoutPending, FarmaxReturnRecorded)
@@ -247,24 +248,11 @@ class FarmaxRepository:
 
     def _related_records(self, conn, sale_id, tables=None):
         """Protect CAIXA and other sale-linked payment/fiscal rows, including duplicates."""
-        if tables is None:
-            if self._engine.dialect.name == "sqlite":
-                sql = """SELECT t.name FROM sqlite_master t JOIN pragma_table_info(t.name) f
-                         WHERE t.type='table' AND upper(f.name)='CD_VENDA'"""
-            else:
-                sql = """SELECT TRIM(r.RDB$RELATION_NAME) FROM RDB$RELATIONS r
-                         JOIN RDB$RELATION_FIELDS f ON f.RDB$RELATION_NAME=r.RDB$RELATION_NAME
-                         WHERE f.RDB$FIELD_NAME='CD_VENDA' AND r.RDB$VIEW_BLR IS NULL
-                         AND COALESCE(r.RDB$SYSTEM_FLAG,0)=0"""
-            # The delivery log and the integration's item versions are expected
-            # to change. ENTREGAS/VENDAS get stricter per-field checks below.
-            excluded = {"ENTREGAS", "VENDAS", "DELIVERYLOG", "VELIDE_ITEM_GUARD"}
-            tables = [name for name, in conn.execute(text(sql)) if name.upper() not in excluded]
-        result = {}
-        for table in tables:
-            quoted = conn.dialect.identifier_preparer.quote_identifier(table)
-            rows = conn.execute(text("SELECT * FROM " + quoted + " WHERE CD_VENDA=:id"), {"id": sale_id})
-            result[table] = Counter(tuple(row) for row in rows)
+        start = monotonic()
+        result = related_records.snapshot(conn, sale_id, tables)
+        if self._journal and self._journal.diagnostics:
+            timing("farmax.guard", start, profile=self._journal.profile, sale=sale_id,
+                   phase="before" if tables is None else "after", tables=len(result), queries=len(result.batches))
         return result
 
     def _verify_projection(self, conn, sale_id, snapshot, desired, statuses, related):

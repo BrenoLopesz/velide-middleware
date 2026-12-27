@@ -88,9 +88,13 @@ def _journal(profile, key, identity, current, owner):
                 order.update(db.execute("""SELECT dispatch_state AS despacho, dispatch_started_at AS inicio_envio_utc,
                     presale_observed AS pre_venda_observada FROM SyncOrders WHERE scope=? AND internal_id=?""",
                     (scope, key)).fetchone())
-            decisions = [dict(row) for row in db.execute("""SELECT decision AS decisao, observed_at AS observada_utc
+            decisions = [dict(row) for row in db.execute("""SELECT decision AS decisao, observed_at AS observada_utc, evidence
                 FROM SyncFarmaxDecisions WHERE scope=? AND internal_id=? ORDER BY sequence DESC LIMIT 3""",
                 (scope, key))]
+            for item in decisions:
+                evidence = json.loads(item.pop("evidence"))
+                if evidence.get("outcome"):
+                    item["resultado"] = evidence["outcome"]
         mapped = db.execute("SELECT 1 FROM DeliveryMapping WHERE internal_delivery_id=?", (key,)).fetchone()
         observations = []
         for row in db.execute("""SELECT evidence FROM SyncFarmaxEvents WHERE scope=? AND internal_id=?
