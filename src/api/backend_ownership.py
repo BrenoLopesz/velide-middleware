@@ -186,16 +186,22 @@ class BackendOwnership:
 
     def owned_candidates(self, name, candidates):
         """Check just the proposed reads, without loading every archived owner."""
-        owned = set()
         with self._db() as conn:
-            for start in range(0, len(candidates), 500):
-                batch = candidates[start:start + 500]
-                placeholders = ",".join("?" for _ in batch)
-                rows = conn.execute(
-                    f"SELECT internal_id,profile FROM Owners WHERE internal_id IN ({placeholders})",
-                    batch)
-                owned.update(key for key, profile in rows if profile == name)
-        return owned
+            return {key for key, profile in self._candidate_owners(conn, candidates) if profile == name}
+
+    def review_owners(self, candidates):
+        """Read the selector and relevant owners together, without claiming a sale."""
+        with self._db() as conn:
+            selected = conn.execute("SELECT active FROM Installation WHERE id=1").fetchone()[0]
+            return selected, dict(self._candidate_owners(conn, candidates))
+
+    @staticmethod
+    def _candidate_owners(conn, candidates):
+        for start in range(0, len(candidates), 500):
+            batch = candidates[start:start + 500]
+            placeholders = ",".join("?" for _ in batch)
+            yield from conn.execute(
+                f"SELECT internal_id,profile FROM Owners WHERE internal_id IN ({placeholders})", batch)
 
     def recorded_ids(self, name):
         with self._db() as conn:

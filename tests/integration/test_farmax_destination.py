@@ -35,7 +35,7 @@ def test_destination_precedence_and_sale_identity(request, backend):
     assert repo.fetch_deliveries_by_id((123,))[0].address == "Rua A, 10"
     with engine.begin() as db:
         db.execute(text("UPDATE VENDAS SET TEMPENDERECO='other' WHERE CD_VENDA=123 AND ORDEM=1"))
-    with pytest.raises(FarmaxEvidenceError, match="Conflicting item"):
+    with pytest.raises(FarmaxEvidenceError, match="referência diferente"):
         repo.fetch_deliveries_by_id((123,))
 
 

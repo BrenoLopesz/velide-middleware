@@ -96,6 +96,7 @@ class FarmaxDeliveryIngestor(QObject):
         self._pending_sale_ids = []
         self._scan_cursor = 0
         self._poll_count = 0
+        self._checking_reviews = False
 
         self._cursor = _CursorState()
         self._thread_pool = QThreadPool.globalInstance()
@@ -526,6 +527,16 @@ class FarmaxDeliveryIngestor(QObject):
                                  success=self._guard(lambda row, order=order: accepted(order, row)), failure=self._guard(failed))
 
     def _finish_cycle(self):
+        if self._journal and self._is_running and self._checking_reviews:
+            # Keep scan freshness independent of a slow optional Firebird read.
+            self._journal.submit("scan_completed", False)
+        elif self._journal and self._is_running:
+            # An optional linked-sale reread must not occupy the serial SQLite
+            # queue that acknowledges active routes. Never overlap two rereads.
+            self._checking_reviews = True
+            worker = FarmaxWorker(self._journal.journal, "scan_completed")
+            worker.signals.finished.connect(self._review_finished)
+            self._thread_pool.start(worker)
         if self._journal and self._journal.journal.diagnostics and hasattr(self, "_started"):
             timing("poll.end", self._started, cycle=self._cycle, profile=self._journal.journal.profile)
         self._is_processing_cycle = False
@@ -533,6 +544,9 @@ class FarmaxDeliveryIngestor(QObject):
         self._retry_count = 0
         if self._is_running and not self._poll_timer.isActive():
             self._poll_timer.start(self._config.poll_interval_ms)
+
+    def _review_finished(self):
+        self._checking_reviews = False
 
     def _on_poll_error(self, error_msg: str) -> None:
         """Handles failure of the initial Log Poll."""

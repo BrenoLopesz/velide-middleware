@@ -12,7 +12,7 @@ _FIELDS = {
 def _mismatch(result, field):
     # A sale clock is required to establish the cancellation lifetime, but is
     # not a dispatch identity field. Never include the differing values here.
-    action = ("Conferência do cancelamento pendente." if field == "sale_time"
+    action = ("Conferência do cancelamento pendente." if field in ("sale_time", "address")
               else "Atualização bloqueada. Confira o pedido no Farmax.")
     return dict(result, mismatch=field, reason=f"Farmax: divergência de {_FIELDS[field]}. {action}")
 
@@ -69,7 +69,11 @@ def correlate_progress(internal, expected, previous, progress, adopted=False):
     result = dict(progress, accepted=False)
     contexts = [item.get("source_context") for item in progress.get("items", [])]
     if not progress.get("snapshot_complete") or not contexts or not contexts[0] or any(value != contexts[0] for value in contexts):
-        return dict(result, mismatch="incomplete", reason="A leitura dos itens está incompleta. Uma nova consulta será feita.")
+        reason = {
+            "CLOCKS": "Horários diferentes entre itens. Conferência do cancelamento pendente.",
+            "DETAILS": "Confira endereço e referência dos itens. Conferência do cancelamento pendente.",
+        }.get(progress.get("read_issue"), "A leitura dos itens está incompleta. Uma nova consulta será feita.")
+        return dict(result, mismatch="incomplete", reason=reason)
     context = contexts[0]
     if normalize_farmax_id(context.get("sale_id", internal)) != internal:
         return _mismatch(result, "sale_id")
@@ -81,7 +85,13 @@ def correlate_progress(internal, expected, previous, progress, adopted=False):
             # Deletion removes the delivery date, not the retained sale identity.
             if field == "delivery_date" and context.get(field) is None:
                 continue
-            if field in original and original[field] != context.get(field):
+            baseline = original
+            if (field == "delivery_date" and original.get(field) is None
+                    and expected and expected.get(field)):
+                # An absent ENTREGAS row left no date in the last item snapshot.
+                # A restored header must match the retained, dated receipt.
+                baseline = expected
+            if field in baseline and baseline[field] != context.get(field):
                 return _mismatch(result, field)
     ledger = {tuple(item["key"]): item["status"] for item in previous.get("ledger", [])}
     if not ledger and original:

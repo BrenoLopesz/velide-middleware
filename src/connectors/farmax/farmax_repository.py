@@ -18,8 +18,10 @@ from sqlalchemy import inspect, text
 
 from connectors.farmax.intake_window import intake_timestamp
 from connectors.farmax import related_records
+from connectors.farmax.destination import destination_change
 from connectors.farmax.identity import normalize_farmax_id
 from connectors.farmax.errors import (FarmaxDeliveryMissing, FarmaxEvidenceError, FarmaxWaitingError,
+                                      FarmaxItemsPending, FarmaxItemDetailsPending, FarmaxClocksPending,
                                       FarmaxMappingMissing, FarmaxCheckoutPending, FarmaxReturnRecorded)
 from connectors.farmax.projection_ledger import KEYS, WHERE, ProjectionLedger
 from connectors.farmax.sale_status import ACTIVE, PRESALE_TYPES, item_status
@@ -234,7 +236,7 @@ class FarmaxRepository:
         self._expected_branch = branch
         return branch
 
-    def _snapshot(self, conn, sale_id, lock=False):
+    def _snapshot(self, conn, sale_id, lock=False, linked=False):
         # The writer must also see installation-specific columns that are not
         # part of intake. In particular, VENDAS_BIU0 can clear CHEQUE when the
         # only assigned column is STATUS. Never put these rows in a receipt.
@@ -243,7 +245,7 @@ class FarmaxRepository:
         deliveries = conn.execute(text("SELECT * FROM ENTREGAS WHERE CD_VENDA=:id" + suffix), {"id": sale_id})
         delivery = self._delivery_row([_record(row) for row in deliveries], branch)
         sales = [_record(row) for row in conn.execute(text("SELECT * FROM VENDAS WHERE CD_VENDA=:id" + suffix), {"id": sale_id})]
-        context = self._sale_context(sales, branch, delivery)
+        context = self._sale_context(sales, branch, delivery, linked=linked)
         return delivery, sales, context
 
     def _related_records(self, conn, sale_id, tables=None):
@@ -258,7 +260,7 @@ class FarmaxRepository:
     def _verify_projection(self, conn, sale_id, snapshot, desired, statuses, related):
         """Any collateral change aborts the transaction, including logs and receipts."""
         delivery, sales, context = snapshot
-        final, final_sales, final_context = self._snapshot(conn, sale_id)
+        final, final_sales, final_context = self._snapshot(conn, sale_id, linked="item_clocks" in context)
         if final_context != context or any(self._field_value(final, key) != value for key, value in desired.items()):
             raise FarmaxEvidenceError("Persisted delivery projection does not match the requested effect")
 
@@ -299,7 +301,9 @@ class FarmaxRepository:
         return delivery
 
     @staticmethod
-    def _sale_context(sales, branch, delivery=None):
+    def _sale_context(sales, branch, delivery=None, *, linked=False):
+        if not sales and linked:
+            raise FarmaxItemsPending("Aguardando os itens da venda no Farmax.")
         if not sales or any(normalize_farmax_id(row["cd_filial"]) != branch for row in sales):
             raise FarmaxEvidenceError("Sale is missing or ambiguous across branches")
         sale_ids = {normalize_farmax_id(row["cd_venda"]) for row in sales}
@@ -314,14 +318,20 @@ class FarmaxRepository:
         dates = {_day(row["data_caixa"]) for row in sales}
         if len(dates) != 1:
             raise FarmaxEvidenceError("Conflicting sale dates")
-        details = {(row["tempendereco"], row["tempreferencia"], _clock(row["hora"]).isoformat()) for row in sales}
+        details = {(row["tempendereco"], row["tempreferencia"]) for row in sales}
         if len(details) != 1:
-            raise FarmaxEvidenceError("Conflicting item address/reference/time values")
-        address, reference, hour = next(iter(details))
+            raise FarmaxItemDetailsPending("Endereço ou referência diferente entre os itens da venda.")
+        address, reference = next(iter(details))
+        hours = sorted({_clock(row["hora"]).isoformat() for row in sales})
+        if len(hours) > 1 and not linked:
+            raise FarmaxClocksPending("Horários diferentes entre os itens da venda.")
+        hour = hours[0] if len(hours) == 1 else None
         context = {"branch_id": branch, "sale_id": next(iter(sale_ids)), "customer_id": customer,
                    "delivery_date": _day(delivery["data"]).isoformat() if delivery else None,
                    "sale_date": next(iter(dates)).isoformat(), "item_keys": sorted([list(key) for key in keys]),
                    "address": address, "reference": reference, "sale_time": hour}
+        if hour is None:
+            context["item_clocks"] = hours
         return context
 
     @staticmethod
@@ -389,7 +399,52 @@ class FarmaxRepository:
             if len(set(normalized)) != len(normalized):
                 raise FarmaxEvidenceError("Duplicate retained sale item keys")
             if sorted(normalized) != sorted(tuple(key) for key in current["item_keys"]):
-                raise FarmaxWaitingError("Aguardando a conferência dos itens da venda no Farmax.")
+                raise FarmaxItemsPending("Aguardando a conferência dos itens da venda no Farmax.")
+
+    def _checked_snapshot(self, conn, sale_id, payload, lock):
+        """Relax destination/clock equality only on an independently proven link.
+
+        The journal supplies the immutable receipt separately from the current
+        item ledger. Never infer cancellation, checkout or a new intake time here.
+        """
+        linked = payload.get("_linked_source")
+        snapshot = self._snapshot(conn, sale_id, lock=lock, linked=bool(linked))
+        header, sales, actual = snapshot
+        expected = payload.get("source_context")
+        split = "item_clocks" in actual
+        if linked and not isinstance(expected, dict):
+            raise FarmaxEvidenceError("Missing original source identity")
+        address_changed = linked and actual["address"] != expected.get("address")
+        if split or address_changed or payload.get("_reverify"):
+            episode = self._episodes(conn, [sale_id]).get(sale_id)
+            anchor = payload.get("farmax_episode")
+            self.compare_episode(anchor, episode)
+            if anchor and not episode:
+                raise FarmaxItemsPending("Aguardando confirmação da origem da entrega no Farmax.")
+            if not linked:
+                raise FarmaxEvidenceError("Missing verified delivery link")
+            if not anchor and linked["sale_time"] not in actual.get("item_clocks", [actual["sale_time"]]):
+                raise FarmaxClocksPending("Não foi possível confirmar o horário original da venda.")
+            # Both sets of keys must agree, including position, even after a
+            # progress poll that recorded a partial exchange.
+            self._check_source_context(sale_id, actual, dict(linked, address=actual["address"]))
+            expected = dict(expected, address=actual["address"])
+        else:
+            self._check_episode(conn, sale_id, payload)
+        self._check_source_context(sale_id, actual, expected, payload.get("legacy_adopted"))
+        if linked:
+            payload["_destination_change"] = destination_change(header, actual, payload)
+            payload["_split_clocks"] = split
+            payload["_observed_presale"] = any(item["status"] in PRESALE_TYPES for item in sales)
+        return snapshot
+
+    def verify_linked_sale(self, internal, payload):
+        payload["_reverify"] = True
+        with self._engine.connect() as conn:
+            self._start_snapshot(conn)
+            header, sales, _ = self._checked_snapshot(conn, int(internal), payload, False)
+            self._ordinary_sale(sales)
+            return header["status"] in ("S", "R", "V")
 
     def update_delivery_as_in_route(self, sale_id, driver_id, left_at, historical=False):
         """Legacy clock-only caller; durable callers should use apply_delivery_effect."""
@@ -459,12 +514,10 @@ class FarmaxRepository:
             ledger = ProjectionLedger(self._engine)
             ledger.ensure(receipts_only=True)
         with self._engine.begin() as conn:
-            snapshot = self._snapshot(conn, sale_id, lock=apply)
-            self._check_episode(conn, sale_id, payload)
+            snapshot = self._checked_snapshot(conn, sale_id, payload, apply)
             if authority_check is not None and not authority_check():
                 raise FarmaxWaitingError("A situação da rota mudou. Aguardando os dados atuais do Velide.")
             context = snapshot[2]
-            self._check_source_context(sale_id, context, expected, payload.get("legacy_adopted"))
             # Legacy messages have no application UUID. An execution has one
             # start and one finish, regardless of polling, timezone spelling,
             # mapping changes or a crash before the local acknowledgement.
@@ -525,12 +578,10 @@ class FarmaxRepository:
         scope = payload["source_scope"]
         generation = payload["generation"]
         with (self._engine.begin() if connection is None else nullcontext(connection)) as conn:
-            snapshot = self._snapshot(conn, sale_id, lock=apply)
+            snapshot = self._checked_snapshot(conn, sale_id, payload, apply)
             delivery, sales, context = snapshot
-            self._check_episode(conn, sale_id, payload)
             if authority_check is not None and not authority_check():
                 raise FarmaxWaitingError("A situação da rota mudou. Aguardando os dados atuais do Velide.")
-            self._check_source_context(sale_id, context, payload.get("source_context"), payload.get("legacy_adopted"))
             # A restored Velide delivery can precede commercial restoration in
             # Farmax. Wait without writing or latching an identity-review hold.
             active = self._ordinary_sale(sales, wait_for_active=True, completing=operation == "DONE",
@@ -734,7 +785,7 @@ class FarmaxRepository:
         if apply and pending_items:
             # Native ordering: delivery first, then reload/apply each sale item.
             current = [_record(row) for row in conn.execute(text("SELECT " + self.SALE_FIELDS + " FROM VENDAS WHERE CD_VENDA=:id"), {"id": sale_id})]
-            if self._sale_context(current, context["branch_id"], delivery) != context:
+            if self._sale_context(current, context["branch_id"], delivery, linked="item_clocks" in context) != context:
                 raise FarmaxEvidenceError("Sale identity changed during delivery update")
             for row in self._ordinary_sale(current, completing=True, presale_observed=presale_observed):
                 if row["status"] == "V":
@@ -796,8 +847,11 @@ class FarmaxRepository:
                 try:
                     context = self._sale_context(items, branch, delivery_rows[0] if delivery_rows else None)
                     complete = complete and all(normalize_farmax_id(row["cd_filial"]) == branch for row in delivery_rows)
-                except (ValueError, TypeError, KeyError):
+                except (ValueError, TypeError, KeyError) as error:
                     complete = False
+                    issue = getattr(error, "kind", "SOURCE_CONFLICT")
+                else:
+                    issue = None
                 deleted = False
                 if complete and context is not None and not delivery_rows and logs:
                     try:
@@ -820,6 +874,7 @@ class FarmaxRepository:
                         result.append(FarmaxSale.model_validate(dict(row, delivery_exists=bool(delivery_rows),
                             delivery_deleted=deleted, pending_delivery=pending and row.get("entrega") == "S",
                             evidence_complete=complete, removal_evidence=logs, logistics_read=logistics,
+                            read_issue=issue,
                             source_context=context, snapshot_item_count=len(items))))
                     except ValidationError:
                         # Keep an invalid sentinel in this sale's complete group;
@@ -953,7 +1008,9 @@ class FarmaxRepository:
                             self._journal.exclude_before_intake("farmax:" + normalize_farmax_id(sale_id), timestamp)
                             continue
                         if self._journal and delivery["status"] in ("R", "V"):
-                            self._journal.remember_history(str(sale_id), delivery["status"])
+                            self._journal.remember_history(normalize_farmax_id(sale_id), delivery["status"],
+                                created=timestamp.isoformat(), episode=episode, departure=delivery.get("hora_saida"),
+                                arrival=delivery.get("hora_chegada"))
                             continue
                         if delivery["status"] != "S":
                             raise FarmaxEvidenceError("Source delivery is no longer pending")
@@ -972,12 +1029,16 @@ class FarmaxRepository:
                     if pending_only and isinstance(error, FarmaxDeliveryMissing):
                         self.logger.info("Pedido %s: %s Aguardando nova consulta.", normalize_farmax_id(sale_id), error)
                         continue
+                    if not pending_only and not self._journal.restore_problem(normalize_farmax_id(sale_id), error):
+                        continue
                     reason = {
                         "Sale has no active delivery items; reconcile cancellation":
                             "Venda sem itens ativos para entrega. Confira o cancelamento no Farmax.",
                         "Source delivery is no longer pending": "A entrega não está mais pendente no Farmax.",
-                        "Conflicting item address/reference/time values":
-                            "Confira endereço, referência e horário dos itens no Farmax.",
+                        "Horários diferentes entre os itens da venda.":
+                            "Confira os horários dos itens no Farmax.",
+                        "Endereço ou referência diferente entre os itens da venda.":
+                            "Confira o endereço e a referência dos itens no Farmax.",
                         "Missing delivery address":
                             "Informe o endereço da entrega no Farmax.",
                         "Ambiguous composite customer identity":

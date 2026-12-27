@@ -40,7 +40,7 @@ def test_failed_reads_show_scheduled_delays_then_resume_periodic_checks(qtbot, c
 
 @pytest.mark.parametrize("problem,guidance,diagnostic", [
     ("UPDATE VENDAS SET HORA='11:01:00' WHERE ORDEM=2",
-     "Confira endereço, referência e horário dos itens", "Conflicting item address/reference/time values"),
+     "Confira os horários dos itens", "Horários diferentes entre os itens da venda."),
     ("UPDATE VENDAS SET CD_CLIENTE=11 WHERE ORDEM=2",
      "Confira se a venda e a entrega têm o mesmo cliente", "Sale and delivery customer identities disagree"),
 ])

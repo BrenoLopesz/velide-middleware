@@ -44,7 +44,7 @@ def retained_presale(payload, progress=None, context=None):
     return False
 
 
-def _qualified(value, internal):
+def qualified_farmax(value, internal):
     context = value.get("source_context")
     if not isinstance(context, dict) or context.get("sale_id") != internal:
         return False
@@ -64,7 +64,7 @@ def receipt_changes(before, after, internal, episode=None, observed_episode=None
     if farmax:
         if "CONFLICT" in (episode, observed_episode) or (episode and observed_episode and episode != observed_episode):
             changes.append("episode")
-        elif _qualified(left, internal) and _qualified(right, internal):
+        elif qualified_farmax(left, internal) and qualified_farmax(right, internal):
             for value in (left, right):
                 context = dict(value["source_context"])
                 context.pop("presale_observed", None)

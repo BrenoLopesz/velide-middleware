@@ -39,7 +39,7 @@ occur between the last check and the POST.
 | --- | --- |
 | `RESERVED`, `STAGED` | Local work or an atomic handoff to the scoped import worker. An interrupted reservation alone does not establish transmission. |
 | `WAIT_READ` | No ADD authorized. Check `dispatch_reason`. The worker rereads the source with backoff without spending an HTTP attempt. |
-| `HISTORY` | An unsent delivery already departed (`R`) or returned (`V`). A late discovery may have only a resolved source record. An actual pending scan can rediscover it; an overlapping log entry cannot. A new check is required before sending. |
+| `HISTORY` | An unsent delivery already departed (`R`) or returned (`V`). A late discovery can have a resolved source and a review without a queued order. Only a fresh pending scan and successful preflight can qualify a never-sent sale again. |
 | `TRANSMITTING` | Permission committed before the call. This is not a server receipt. `attempts` fences local work; it is not a POST count. |
 | `NOT_SENT`, `REPLAY` | Connection failure before transmission, or retry of the frozen command. Inspect `submission`, `retry_at` and the earlier decisions. |
 | `CONFIRMED` | A remote result was recorded. Check `job_id`, `external_id` and the remote status separately. An accepted job need not have a delivery yet. |
@@ -66,11 +66,48 @@ identity requires review. The [native route and undo rules](FARMAX_UNDO_REDO.md)
 still require the appropriate route action and item evidence. Logistics
 completion does not establish financial settlement.
 
+## Local review and recovery
+
+See [Pendências do Farmax](ADDRESS_CASES.md) for operator instructions. SQLite
+v13 adds `SyncFarmaxReviews`, `SyncFarmaxScans` and a `farmax_reverify`
+flag on the local order. Migration coalesces existing `HISTORY` decisions
+and recovers confirmed, unlinked
+`OUT_OF_DELIVERY_AREA` job failures from the local receipts. An unknown owner
+is shown under the selected intake connection without assigning the sale.
+Review and reopen only affect the local notice. An accepted job, a manual
+delivery and a verified source link have different permissions.
+
+The dashboard checks SQLite every 15 seconds and groups new actionable notices
+for three seconds. A successful intake cycle records a checkpoint; a gap over
+120 seconds is visible separately from any individual sale. A checkpoint says
+nothing about remote acceptance or the success of every item read. Notifications
+are best effort. A recorded tray request does not establish that Windows showed it.
+
+`HEADER`, `ITEMS`, `DETAILS` and `CLOCKS` defer the affected projection with
+bounded backoff. Changed, complete active evidence can wake it sooner. A
+restored header is compared with the last retained delivery date. An absent
+header cannot replace that date. The verification requirement survives restart
+and a change of route until a locked projection verifies the sale. Header
+absence and pending checkout observed by the writer are recorded before a
+new route can supersede the worker callback. Cancellation still requires
+independent correlation of the complete sale, including its clock and address.
+
+After a successful native scan, at most one old writer hold is considered
+outside the serial journal worker. It yields to eligible live changes; a failed
+check waits at least a minute within that run. Only the old missing-header, item-detail
+and address-mismatch observations qualify. The superseded projection, receipt,
+mapping, owner, episode and current sale are verified. A change of generation,
+remote revision, hold, cancellation or pending invalidation prevents release.
+`SOURCE_REVERIFIED` queues a new scoped read through `SyncDirtyOrders`.
+An earlier poll cannot satisfy it. The old effect remains superseded.
+Intake conflicts, identity conflicts, commercial protection failures and
+unresolved ownership stay blocked.
+
 ## Upgrade and diagnostics
 
 Stop both profiles and back up both journals, the shared ownership database
-and their bound configuration together. The journal upgrades from 9 to 10 and
-the ownership database from 1 to 2. The upgrade retains existing review holds.
+and their bound configuration together. The journal upgrades through v13;
+the ownership database remains at v2. The upgrade retains existing review holds.
 Rehearse with an isolated restore and synthetic orders. For rollback, reconcile
 possible transmissions first and restore the matched pre-upgrade set offline.
 

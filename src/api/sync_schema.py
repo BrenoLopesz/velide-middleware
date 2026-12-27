@@ -3,7 +3,7 @@ import os
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 
 def migrate_sync_schema(conn, path):
@@ -151,6 +151,11 @@ def migrate_sync_schema(conn, path):
                 conn.execute("ALTER TABLE SyncEffects ADD COLUMN audit INTEGER NOT NULL DEFAULT 0")
             conn.execute("""CREATE INDEX IF NOT EXISTS sync_effect_turn
                 ON SyncEffects(scope,audit,MAX(queued_at,retry_at)) WHERE state='PENDING'""")
+        if version < 13:
+            from api import address_cases, farmax_reviews
+            if version >= 9:
+                address_cases.migrate(conn)
+            farmax_reviews.migrate(conn)
         if version != SCHEMA_VERSION:
             conn.execute("PRAGMA user_version={}".format(SCHEMA_VERSION))
         conn.commit()

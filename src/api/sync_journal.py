@@ -15,12 +15,13 @@ from api.sqlite_manager import SQLiteManager, DeliveryStatus
 from api.native_lifecycle import DeliveryEvidence, delivery_evidence
 from connectors.farmax.identity import normalize_farmax_id
 from connectors.farmax.intake_window import local_cutoff
-from api.source_payload import canonical_payload, comparable_payload, presale_seen, receipt_changes
-from api import address_cases
+from api.source_payload import canonical_payload, comparable_payload, presale_seen, qualified_farmax, receipt_changes
+from api import address_cases, farmax_reviews
 from api.farmax_dispatch import decision, never_sent, park, recovery_matches, RECONCILE
 from api.farmax_dispatch import collect_decisions, committed_decisions
 from utils.sync_timing import timing
-from connectors.farmax.errors import FarmaxEvidenceError, FarmaxMappingMissing
+from connectors.farmax.errors import (FarmaxCheckoutPending, FarmaxDeliveryMissing, FarmaxEvidenceError,
+                                      FarmaxMappingMissing)
 
 
 _journal_locks: Dict[str, RLock] = {}
@@ -74,6 +75,8 @@ class SyncJournal:
         self.ownership = ownership
         self._effect_lock = _source_lock(path)
         self._live_turns = 0
+        self._review_cursor = ""
+        self._review_retry = {}
         self.farmax_since = None
         self.checkout_warning_minutes = 30
         self._farmax_holds = set()
@@ -154,9 +157,12 @@ class SyncJournal:
     def _owned_rows(self, rows, executable=False):
         if executable and self._farmax_holds:
             rows = [row for row in rows if row["internal_id"] not in self._farmax_holds]
-        if self.ownership is None:
+        if self.ownership is None or not rows:
             return rows
-        owned = self.ownership.registry.owned_ids(self.ownership.name, executable)
+        if not executable and len(rows) <= 500:
+            owned = self.ownership.registry.owned_candidates(self.ownership.name, [r["internal_id"] for r in rows])
+        else:
+            owned = self.ownership.registry.owned_ids(self.ownership.name, executable)
         return [row for row in rows if row["internal_id"] in owned]
 
     def _drain_intake(self):
@@ -659,6 +665,133 @@ class SyncJournal:
         with self._db() as db:
             return address_cases.cases(self, db._get_conn())
 
+    def review_inbox(self):
+        return self.review_snapshot()[0]
+
+    def review_snapshot(self, include_history=True):
+        with self._db() as db:
+            conn = db._get_conn()
+            scan = self._rows(conn, "SELECT * FROM SyncFarmaxScans WHERE scope=?")
+            rows = address_cases.cases(self, conn, include_history=include_history)
+            rows.extend(farmax_reviews.cases(self, conn, include_history))
+            return rows, scan[0] if scan else {}
+
+    def save_notices(self, notices):
+        with self._db() as db:
+            db._get_conn().execute("""INSERT INTO SyncFarmaxScans(scope,notices) VALUES(?,?)
+                ON CONFLICT(scope) DO UPDATE SET notices=excluded.notices""", (self.scope, encode(notices)))
+
+    def restore_problem(self, internal, error):
+        """Hydration may fail before any request to update the ERP."""
+        with self._db() as db:
+            conn = db._get_conn()
+            if not conn.execute("""SELECT 1 FROM SyncOrders WHERE scope=? AND internal_id=?
+                    AND external_id IS NOT NULL AND cancellation='NONE'""", (self.scope, internal)).fetchone():
+                return True
+            issue = farmax_reviews.source_reason({"message": str(error)})
+            if issue == "HEADER":
+                farmax_reviews.require_proof(conn, self.scope, internal)
+                # Hydration reads no removal log. Keep stronger evidence from
+                # a complete status poll until a comparable read replaces it.
+                prior = conn.execute("""SELECT evidence FROM SyncFarmaxReviews
+                    WHERE scope=? AND internal_id=? AND reason='READ'""", (self.scope, internal)).fetchone()
+                if prior and json.loads(prior[0]).get("issue") == "REMOVED":
+                    return False
+            return farmax_reviews.record(conn, self.scope, internal, "READ", issue=issue)
+
+    def mark_review(self, internal, reason, version, reviewed):
+        with self._db() as db:
+            conn = db._get_conn()
+            farmax_reviews.mark(self, conn, internal, reason, version, reviewed)
+            decision(conn, self.scope, internal, "REVIEWED" if reviewed else "REOPENED", reason=reason)
+
+    def scan_completed(self, recheck=True):
+        with self._db() as db:
+            farmax_reviews.scanned(db._get_conn(), self.scope)
+        if recheck and self.farmax_dispatch and self.profile == "native":
+            self._recheck_linked_hold()
+
+    def _recheck_linked_hold(self):
+        """At most one read per completed scan for pre-upgrade writer holds.
+
+        Never release conflicting intake receipts, financial guards, ambiguous
+        branches, changed customers/dates, cancellation or remote identity holds.
+        """
+        with self._db() as db:
+            conn = db._get_conn()
+            candidates = self._rows(conn, """SELECT o.* FROM SyncOrders o
+                WHERE scope=? AND source_review IS NOT NULL AND external_id IS NOT NULL
+                AND cancellation='NONE' AND authority_conflict_revision IS NULL
+                AND internal_id>? ORDER BY internal_id LIMIT 1""", (self._review_cursor,))
+            if not candidates:
+                self._review_cursor = ""
+                return
+            row = candidates[0]
+            internal = self._review_cursor = row["internal_id"]
+            review = json.loads(row["source_review"])
+            if (not farmax_reviews.recoverable_writer_hold(review) or not self._executable(internal)
+                    or time.monotonic() < self._review_retry.get(internal, 0)):
+                return
+            remote = json.loads(row["remote_state"] or "{}")
+            if (row["remote_revision"] is None or not remote.get("found") or remote.get("deleted")
+                    or remote.get("deliveryStatus") not in ("PENDING", "IN_TRANSIT", "COMPLETED")
+                    or self._next_ready(conn, 0, report=False)):
+                return
+            if not conn.execute("""SELECT 1 FROM SyncEffects WHERE scope=? AND internal_id=? AND sequence=?
+                    AND state='SUPERSEDED' AND effect_key='projection'""",
+                    (self.scope, internal, review["effect_sequence"])).fetchone():
+                return
+            proof = self._link_proof(conn, internal, row)
+            if not proof:
+                return
+            proof.update(source_context=proof["_linked_source"], farmax_episode=row["farmax_episode"])
+            self._review_retry[internal] = time.monotonic() + 60
+        try:
+            if not self.farmax_dispatch.repository.verify_linked_sale(internal, proof):
+                return
+        except (ValueError, TypeError, KeyError):
+            return
+        with self._db() as db:
+            conn = db._get_conn()
+            if not self._executable(internal) or not self._link_proof(conn, internal, row):
+                return
+            result = conn.execute("""UPDATE SyncOrders SET source_review=NULL,last_error=NULL,farmax_reverify=1,
+                projection_outcome='PENDING',projection_reason=NULL,effect_authority=NULL,
+                effect_generation=effect_generation+1 WHERE scope=? AND internal_id=? AND source_review=?
+                AND effect_generation=? AND external_id=? AND cancellation='NONE' AND payload=?
+                AND farmax_episode IS ? AND remote_revision IS ?
+                AND authority_conflict_revision IS NULL AND NOT EXISTS (SELECT 1 FROM SyncDirtyOrders
+                    WHERE scope=SyncOrders.scope AND internal_id=SyncOrders.internal_id)""",
+                (self.scope, internal, row["source_review"], row["effect_generation"], row["external_id"],
+                 row["payload"], row["farmax_episode"], row["remote_revision"]))
+            if result.rowcount:
+                # Fence ordinary reads already in flight. Only a feed worker
+                # claiming this obligation after commit can authorize a write.
+                conn.execute("""INSERT INTO SyncDirtyOrders(scope,internal_id,revision,invalidation,queue_position)
+                    VALUES(?,?,?,?,?)""", (self.scope, internal, row["remote_revision"],
+                                          "recheck:" + str(uuid.uuid4()), self._dirty_tail(conn) + 1))
+                self._review_retry.pop(internal, None)
+                decision(conn, self.scope, internal, "SOURCE_REVERIFIED", outcome="AWAIT_REMOTE")
+
+    @staticmethod
+    def _link_proof(conn, internal, row):
+        original = json.loads(row["payload"] or "{}")
+        if (not row["external_id"] or not qualified_farmax(original, internal)
+                or not isinstance(original.get("address"), str)
+                or "address" not in original["source_context"]
+                or not conn.execute("""SELECT 1 FROM DeliveryMapping
+                    WHERE internal_delivery_id=? AND external_delivery_id=?""",
+                    (internal, row["external_id"])).fetchone()):
+            return {}
+        remote = json.loads(row["remote_state"] or "{}")
+        if remote and (not remote.get("found") or remote.get("deliveryId") != row["external_id"]
+                       or not recovery_matches(row, remote, verify_link=True)):
+            return {}
+        current = remote.get("currentAddress") if remote.get("deliveryId") == row["external_id"] else None
+        return {"_linked_source": original["source_context"], "_destination": original["address"],
+                "_current_destination": current, "_neighbourhood": original.get("neighbourhood"),
+                "_reverify": bool(row["farmax_reverify"])}
+
     def review_address(self, internal, version, reviewed):
         with self._db() as db:
             conn = db._get_conn()
@@ -669,6 +802,8 @@ class SyncJournal:
 
     def check_delivery_link(self, case, repository, delivery_id=None):
         """Read-only preflight. Only native_states may commit a link or enqueue ERP work."""
+        if case.get("address_reason") == address_cases.COVERAGE:
+            return False
         internal = case["internal_id"]
         original, sale = address_cases.active_sale(case, repository)
         if original["source_context"].get("address") != sale.source_context["address"]:
@@ -678,7 +813,8 @@ class SyncJournal:
         with self._db() as db:
             conn = db._get_conn()
             current = address_cases.checked(self, conn, internal, case["version"], "PENDING")
-            if (current["job_id"] != case["job_id"] or not current["job_id"]
+            if (current["address_reason"] == address_cases.COVERAGE
+                    or current["job_id"] != case["job_id"] or not current["job_id"]
                     or current["scope"] != case["scope"]
                     or conn.execute("SELECT 1 FROM SyncDirtyOrders WHERE scope=? AND internal_id=?",
                                     (self.scope, internal)).fetchone()):
@@ -710,7 +846,8 @@ class SyncJournal:
                 internal = state["externalOrderId"]
                 if self.ownership and not self.ownership.registry.adopt_remote(self.ownership.name, internal):
                     continue
-                known = conn.execute("SELECT remote_revision FROM SyncOrders WHERE scope=? AND internal_id=?", (self.scope, internal)).fetchone()
+                known = conn.execute("SELECT remote_revision,external_id FROM SyncOrders WHERE scope=? AND internal_id=?",
+                                     (self.scope, internal)).fetchone()
                 revision = state.get("revision")
                 if revision is not None and (not isinstance(revision, str) or not revision or any(c not in "0123456789" for c in revision)):
                     raise ValueError("Invalid authoritative revision")
@@ -727,6 +864,14 @@ class SyncJournal:
                     # Only the reader started for this invalidation can consume it.
                     # Periodic/bootstrap reads leave notified orders to the feed.
                     continue
+                rechecking = dirty and dirty[1].startswith("recheck:")
+                if (farmax and known and known[1] and (rechecking or (self.farmax_dispatch and state.get("deliveryId")))
+                        and (not state["found"] or state.get("deliveryId") != known[1])):
+                    self._latch_source_review(conn, internal, {
+                        "kind": "REMOTE_IDENTITY", "revision": revision,
+                        "message": "Confira o vínculo original da entrega no Velide com o suporte."})
+                    conn.execute("DELETE FROM SyncDirtyOrders WHERE scope=? AND internal_id=?", (self.scope, internal))
+                    continue
                 if not state["found"]:
                     self._invalidate_effects(conn, internal)
                     conn.execute("UPDATE SyncOrders SET last_error='Remote reference unresolved',remote_state=?,remote_revision=COALESCE(?,remote_revision) WHERE scope=? AND internal_id=?",
@@ -735,7 +880,8 @@ class SyncJournal:
                 source, request = state.get("source"), state.get("request")
                 if farmax and known and self.farmax_dispatch:
                     local = self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=? AND internal_id=?", (internal,))[0]
-                    if not recovery_matches(local, state):
+                    linked = bool(local["external_id"] and state.get("deliveryId") == local["external_id"])
+                    if not recovery_matches(local, state, verify_link=linked):
                         self._latch_source_review(conn, internal, {
                             "kind": "REMOTE_IDENTITY", "revision": revision,
                             "message": "Não foi possível confirmar a identidade da venda no histórico do Velide."})
@@ -981,8 +1127,27 @@ class SyncJournal:
             ).fetchone()
             serialized = encode(evidence)
             changed = not latest or latest[1] != serialized
+            if ((changed or row["farmax_reverify"]) and row["external_id"] and row["cancellation"] == "NONE"
+                    and evidence["accepted"] and evidence["decision"] == "ACTIVE"):
+                # Startup may have seen a missing header between two identical
+                # polls. Only a verified projection may release the write fence.
+                conn.execute("DELETE FROM SyncFarmaxReviews WHERE scope=? AND internal_id=? AND reason='READ'",
+                             (self.scope, internal))
             if changed:
                 conn.execute("INSERT INTO SyncFarmaxEvents(scope,internal_id,evidence) VALUES(?,?,?)", (self.scope, internal, serialized))
+                if row["external_id"] and row["cancellation"] == "NONE":
+                    if (evidence.get("read_issue") in ("CLOCKS", "DETAILS")
+                            and any(item.get("status") in ("P", "E") for item in evidence.get("items", []))):
+                        # Incomplete reads cannot authorize cancellation or
+                        # refresh identity. They can still require checkout.
+                        conn.execute("UPDATE SyncOrders SET presale_observed=1 WHERE scope=? AND internal_id=?",
+                                     (self.scope, internal))
+                    if evidence["decision"] != "CANCEL" and not (evidence["accepted"] and evidence["decision"] == "ACTIVE"):
+                        issue = farmax_reviews.read_problem(evidence)
+                        if issue in ("HEADER", "REMOVED"):
+                            farmax_reviews.require_proof(conn, self.scope, internal)
+                        if issue:
+                            farmax_reviews.record(conn, self.scope, internal, "READ", issue=issue)
                 # Failed observations don't erase the last complete item ledger.
                 if evidence["accepted"]:
                     if row["projection_blocker"] == "CHECKOUT_PENDING" and evidence["decision"] == "ACTIVE":
@@ -1003,7 +1168,8 @@ class SyncJournal:
             # Never rewrite the intake receipt to make a later item set match it.
             items = evidence.get("items", [])
             refresh_dispatch = False
-            if (not row["source_review"] and not evidence["accepted"] and evidence.get("snapshot_complete")
+            if ((not row["source_review"] or farmax_reviews.recoverable_writer_hold(json.loads(row["source_review"])))
+                    and not evidence["accepted"] and evidence.get("snapshot_complete")
                     and evidence.get("mismatch") in ("customer_id", "sale_date", "delivery_date", "branch_id", "sale_id")
                     and items and all(item.get("delivery_exists") is False for item in items)):
                 # A missing courier is not the problem when the target no longer
@@ -1012,6 +1178,9 @@ class SyncJournal:
                     "message": evidence["reason"], "mismatch": evidence["mismatch"], "delivery_missing": True})
                 refresh_dispatch = True
             if changed and evidence["accepted"] and evidence["decision"] == "ACTIVE":
+                if row["projection_blocker"] in farmax_reviews.READ_WAIT:
+                    conn.execute("""UPDATE SyncEffects SET retry_at=0 WHERE scope=? AND internal_id=?
+                        AND state='PENDING' AND generation=?""", (self.scope, internal, row["effect_generation"]))
                 if row["dispatch_reason"] and row["submission"] in ("QUEUED", "ACCEPTED"):
                     conn.execute("UPDATE SyncOrders SET retry_at=0 WHERE scope=? AND internal_id=?", (self.scope, internal))
                 if (row["projection_blocker"] == "RETURN_RECORDED" and items
@@ -1077,7 +1246,7 @@ class SyncJournal:
                 # Do not duplicate names or destination data in the decision log.
                 decision(conn, self.scope, internal, "SOURCE_REVIEW", **{
                     key: evidence[key] for key in ("kind", "reader", "revision", "changes", "mismatch") if key in evidence})
-                if row[0]:
+                if row[0] and not farmax_reviews.recoverable_writer_hold(json.loads(row[0])):
                     return
             self._invalidate_effects(conn, internal)
             conn.execute("UPDATE SyncOrders SET source_review=?,last_error=? WHERE scope=? AND internal_id=?",
@@ -1433,7 +1602,7 @@ class SyncJournal:
                              (time.time()+delay, "Os detalhes do pedido ainda não foram confirmados.", self.scope, row["source_id"]))
             return {"cursor": checkpoint[0] if checkpoint else None, "pending": pending}
 
-    def remember_history(self, internal, status):
+    def remember_history(self, internal, status, **details):
         """Resolve late discovery locally. Never blacklist a sale number across profiles."""
         with self._db() as db:
             conn = db._get_conn()
@@ -1441,7 +1610,8 @@ class SyncJournal:
                 VALUES(?,?,?,1) ON CONFLICT(scope,source_id) DO UPDATE SET resolved=1,last_error=NULL,
                 payload=excluded.payload WHERE SyncSource.resolved=0""",
                 (self.scope, "farmax:" + internal, encode({"sale_id": internal, "history": status})))
-            decision(conn, self.scope, internal, "HISTORY", status=status)
+            if farmax_reviews.history(conn, self.scope, internal, status, **details):
+                decision(conn, self.scope, internal, "HISTORY", status=status)
 
     def exclude_before_intake(self, source_id, timestamp):
         """Keep the original decision even if the ERP dates later change."""
@@ -1521,7 +1691,7 @@ class SyncJournal:
                     return effect
             return None
 
-    def _next_ready(self, conn, audit):
+    def _next_ready(self, conn, audit, *, report=True):
         cursor = conn.execute("""SELECT E.*,O.projection_blocker FROM SyncEffects E
                 JOIN SyncOrders O ON O.scope=E.scope AND O.internal_id=E.internal_id
                 WHERE E.scope=? AND E.audit=? AND E.state='PENDING' AND E.retry_at<=?
@@ -1538,7 +1708,7 @@ class SyncJournal:
                 if not conn.execute("SELECT 1 FROM DeliverymenMapping WHERE velide_id=?", (courier,)).fetchone():
                     continue
             if self._executable(row["internal_id"]):
-                if self.diagnostics:
+                if report and self.diagnostics:
                     wait = max(0, time.time() - max(row["retry_at"], row["queued_at"])) if row["queued_at"] else None
                     timing("effect.selected", profile=self.profile, sale=row["internal_id"],
                            generation=row["generation"], audit=audit, operation=row["operation"],
@@ -1559,8 +1729,12 @@ class SyncJournal:
             if not self._executable(effect["internal_id"]):
                 return None
             payload = json.loads(effect["payload"])
-            order = self._rows(conn, """SELECT payload,source_context,farmax_progress,projection_blocker,
-                presale_observed,farmax_episode FROM SyncOrders WHERE scope=? AND internal_id=?""",
+            order = self._rows(conn, """SELECT scope,internal_id,payload,source_context,farmax_progress,projection_blocker,
+                external_id,remote_state,farmax_reverify,
+                presale_observed,farmax_episode,EXISTS(SELECT 1 FROM SyncFarmaxReviews r
+                    WHERE r.scope=SyncOrders.scope AND r.internal_id=SyncOrders.internal_id
+                    AND r.reason='DESTINATION') AS destination_review
+                FROM SyncOrders WHERE scope=? AND internal_id=?""",
                 (effect["internal_id"],))[0]
             if order["farmax_episode"]:
                 payload["farmax_episode"] = order["farmax_episode"]
@@ -1573,6 +1747,10 @@ class SyncJournal:
                     source["presale_observed"] = True
                 payload["source_context"] = source
             payload["legacy_adopted"] = self._legacy_adopted(conn)
+            effect["link_proof"] = self._link_proof(conn, effect["internal_id"], order)
+            effect["destination_review"] = order["destination_review"]
+            if order["farmax_reverify"] and not effect["link_proof"]:
+                raise FarmaxEvidenceError("Não foi possível confirmar o vínculo da venda após a ausência da entrega.")
             effect["payload"] = encode(payload)
             if effect["operation"] == "WAITING":
                 return effect
@@ -1637,9 +1815,41 @@ class SyncJournal:
                     db._get_conn().execute("UPDATE SyncOrders SET source_context=COALESCE(source_context,?) WHERE scope=? AND internal_id=?",
                                           (encode(payload["source_context"]), self.scope, effect["internal_id"]))
             check = lambda: current() and self.effect_is_current(sequence, generation)
+            for field in ("_linked_source", "_destination_change", "_split_clocks", "_observed_presale", "_reverify"):
+                payload.pop(field, None)
+            payload.update(effect["link_proof"])
             if self.diagnostics:
                 start = timing("effect.source", start, profile=self.profile, sale=effect["internal_id"], generation=generation)
-            result = repository.apply_delivery_effect(int(effect["internal_id"]), payload, timezone, authority_check=check)
+            try:
+                result = repository.apply_delivery_effect(int(effect["internal_id"]), payload, timezone, authority_check=check)
+            except (FarmaxDeliveryMissing, FarmaxCheckoutPending) as wait:
+                # The locked read may differ from the poll. Persist these
+                # protections before releasing the lock: a newer route can
+                # supersede the worker's queued result before Qt handles it.
+                with self._db() as db:
+                    conn = db._get_conn()
+                    if isinstance(wait, FarmaxDeliveryMissing):
+                        farmax_reviews.require_proof(conn, self.scope, effect["internal_id"])
+                    else:
+                        conn.execute("UPDATE SyncOrders SET presale_observed=1 WHERE scope=? AND internal_id=?",
+                                     (self.scope, effect["internal_id"]))
+                raise
+            if (payload.get("_reverify") or payload.get("_destination_change") or effect["destination_review"]
+                    or payload.get("_split_clocks") or payload.get("_observed_presale")):
+                with self._db() as db:
+                    conn = db._get_conn()
+                    if payload.get("_reverify"):
+                        conn.execute("UPDATE SyncOrders SET farmax_reverify=0 WHERE scope=? AND internal_id=?",
+                                     (self.scope, effect["internal_id"]))
+                    if payload.get("_observed_presale"):
+                        conn.execute("UPDATE SyncOrders SET presale_observed=1 WHERE scope=? AND internal_id=?",
+                                     (self.scope, effect["internal_id"]))
+                    if ("_destination_change" in payload
+                            and farmax_reviews.destination(conn, self.scope, effect["internal_id"], payload)):
+                        decision(conn, self.scope, effect["internal_id"], "DESTINATION", generation=generation)
+                    if payload.get("_split_clocks") and not effect["audit"]:
+                        decision(conn, self.scope, effect["internal_id"], "ITEM_CLOCKS", outcome="LINK_VERIFIED",
+                                 operation=payload["operation"], generation=generation)
             if self.diagnostics:
                 timing("effect.erp_verified", start, profile=self.profile, sale=effect["internal_id"], generation=generation)
             return result
@@ -1658,6 +1868,8 @@ class SyncJournal:
             self._live_turns = 0 if row[10] else min(5, self._live_turns + 1)
             blocker = error_kind if error is not None else None
             if error is not None:
+                if blocker == "HEADER":
+                    farmax_reviews.require_proof(conn, self.scope, row[0])
                 if row[13] != blocker or not row[9]:
                     decision(conn, self.scope, row[0], "BLOCKED", outcome=blocker, generation=generation,
                              operation=row[7], attempt=row[9] + 1)
@@ -1695,9 +1907,13 @@ class SyncJournal:
                     self._latch_source_review(conn,row[0],{"kind":"SOURCE_CONFLICT","message":"Courier mapping changed during observation"})
                     return False
             delay = 30
-            if blocker in ("MAPPING_MISSING", "CHECKOUT_PENDING", "WAITING_FOR_SOURCE"):
+            if blocker in ("MAPPING_MISSING", "CHECKOUT_PENDING", "WAITING_FOR_SOURCE") + farmax_reviews.READ_WAIT:
                 delay = min(900, 30 * 2 ** min(row[9], 5))
             if blocker == "CHECKOUT_PENDING":
+                # A split clock prevents cancellation correlation but must not
+                # erase checkout evidence across a superseding route action.
+                conn.execute("UPDATE SyncOrders SET presale_observed=1 WHERE scope=? AND internal_id=?",
+                             (self.scope, row[0]))
                 since = conn.execute("SELECT projection_since FROM SyncOrders WHERE scope=? AND internal_id=?",
                                      (self.scope, row[0])).fetchone()[0]
                 until_warning = since + self.checkout_warning_minutes * 60 - now
@@ -1718,6 +1934,8 @@ class SyncJournal:
             if error is None:
                 conn.execute("UPDATE SyncEffects SET observation=?,observed_at=CURRENT_TIMESTAMP,verified_at=? WHERE scope=? AND sequence=?",
                              (observation, time.time(), self.scope, sequence))
+                conn.execute("DELETE FROM SyncFarmaxReviews WHERE scope=? AND internal_id=? AND reason='READ'",
+                             (self.scope, row[0]))
                 outcome, reason = (receipt["outcome"], receipt.get("reason")) if receipt else ("MATCHED", None)
                 remote = json.loads(conn.execute("SELECT remote_state FROM SyncOrders WHERE scope=? AND internal_id=?", (self.scope, row[0])).fetchone()[0] or "{}")
                 if remote.get("heldAt") and observation != "RETURN_PRESERVED":
@@ -1786,4 +2004,5 @@ class SyncJournal:
                 return False
             row = rows[0]
             return (row["job_id"] == job_id and row["effect_generation"] == generation and row["source_review"] is None
+                    and not ("|Farmax" in self.scope and address_cases.rejection(row))
                     and row["cancellation"] == "NONE" and row["external_id"] is None and row["submission"] != "TERMINAL")
