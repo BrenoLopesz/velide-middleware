@@ -74,7 +74,9 @@ def test_r2_observer_conflict_latches_but_waiting_for_return_does_not(tmp_path,f
         db.add_mapping("courier","5")
     journal.journal.native_states([remote_state("IN_TRANSIT")])
     with engine.begin() as conn:
-        conn.execute(text("UPDATE VENDAS SET TEMPENDERECO='changed'"))
+        # A different customer is still a hard identity conflict. A verified
+        # destination edit alone is reviewable while logistics continue.
+        conn.execute(text("UPDATE VENDAS SET CD_CLIENTE=20,TEMPENDERECO='changed'"))
     updater = FarmaxDeliveryUpdater(repo,MagicMock(),journal)
     errors = []
     updater.update_failed.connect(lambda *args: errors.append(args))
@@ -82,7 +84,7 @@ def test_r2_observer_conflict_latches_but_waiting_for_return_does_not(tmp_path,f
     qtbot.waitUntil(lambda: bool(errors))
     assert journal.journal.restore()[0]["source_review"] is not None
     with engine.begin() as conn:
-        conn.execute(text("UPDATE VENDAS SET TEMPENDERECO='Rua A, 1'"))
+        conn.execute(text("UPDATE VENDAS SET CD_CLIENTE=(SELECT CD_CLIENTE FROM ENTREGAS),TEMPENDERECO='Rua A, 1'"))
     journal.journal.native_states([remote_state("IN_TRANSIT",revision="2")])
     assert journal.journal.next_effect() is None
     updater.stop()

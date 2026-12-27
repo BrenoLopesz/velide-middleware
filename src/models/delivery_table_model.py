@@ -39,6 +39,7 @@ class DeliveryRowStatus(Enum):
     RETRY = "Nova tentativa"
     UNCONFIRMED = "Sem resposta"
     ADDRESS = "Rever endereço"
+    COVERAGE = "Fora da área de entrega"
     REVIEW = "A conferir"
     RETRY_JOB = "Repetir no Velide"
     IN_PROGRESS = "Em Rota"
@@ -66,6 +67,7 @@ STATUS_DETAILS = {
     DeliveryRowStatus.RETRY: "Nova tentativa automática agendada. Aguarde.",
     DeliveryRowStatus.UNCONFIRMED: "Envio não confirmado. Confira no Velide antes de reenviar.",
     DeliveryRowStatus.ADDRESS: "Confira o endereço no sistema de origem e no Velide.",
+    DeliveryRowStatus.COVERAGE: "Confira o destino e a área de entrega do estabelecimento em Pendências.",
     DeliveryRowStatus.REVIEW: "Confira os dados no Velide antes de tentar novamente.",
     DeliveryRowStatus.RETRY_JOB: "O Velide permite repetir o processamento deste pedido.",
     DeliveryRowStatus.PROCESSING: "Pedido recebido e em processamento no Velide.",
@@ -98,6 +100,7 @@ STATUS_COLORS: Dict[DeliveryRowStatus, Optional[QBrush]] = {
     DeliveryRowStatus.RETRY: QBrush(QColor(5, 129, 206)),
     DeliveryRowStatus.UNCONFIRMED: QBrush(QColor(190, 99, 0)),
     DeliveryRowStatus.ADDRESS: QBrush(QColor(190, 99, 0)),
+    DeliveryRowStatus.COVERAGE: QBrush(QColor(190, 99, 0)),
     DeliveryRowStatus.REVIEW: QBrush(QColor(190, 99, 0)),
     DeliveryRowStatus.RETRY_JOB: QBrush(QColor(190, 99, 0)),
     DeliveryRowStatus.CHECKOUT: QBrush(QColor(5, 129, 206)),
@@ -185,6 +188,8 @@ def projection_details(row):
         return row["dispatch_reason"]
     if row.get("projection_blocker") == "RETURN_RECORDED":
         return row.get("projection_reason")
+    if row.get("projection_blocker") in ("HEADER", "ITEMS", "DETAILS", "CLOCKS"):
+        return " ".join(filter(None, (row.get("projection_reason"), "Confira Pendências. A leitura será repetida.")))
     if row.get("submission") == "RETRY" and row.get("cancellation") == "NONE":
         return "Há uma nova tentativa automática agendada. Aguarde."
     facts = json.loads(row.get("effect_authority") or "{}").get("facts", {})
@@ -282,7 +287,9 @@ def sync_row_status(row) -> DeliveryRowStatus:
         if submission == "UNKNOWN":
             return DeliveryRowStatus.UNCONFIRMED
         if submission == "NEEDS_REVIEW":
-            from api.address_cases import ADDRESS_CODES
+            from api.address_cases import ADDRESS_CODES, COVERAGE, rejection
+            if code == COVERAGE and rejection(row) == COVERAGE:
+                return DeliveryRowStatus.COVERAGE
             if isinstance(code, str) and code in ADDRESS_CODES:
                 return DeliveryRowStatus.ADDRESS
             if row.get("job_id") and not row.get("external_id") and remote.get("retryable") is True:

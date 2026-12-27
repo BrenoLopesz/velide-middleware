@@ -1,6 +1,54 @@
-# Pendências de endereço do Farmax
+# Pendências do Farmax
 
-Abra **Pendências** na conexão de origem. Confira o número da venda, o horário e o endereço original.
+Com sessão salva e acesso ao ícone ao lado do relógio, a janela fica oculta
+após iniciar o painel. Para abrir, clique com o botão direito no ícone e escolha
+a conexão. Fechar a janela mantém a integração ativa. **Encerrar integração**
+interrompe o monitoramento de todas as conexões.
+
+Os avisos da mesma conexão são agrupados. Abra **Pendências** para ver os
+detalhes, mesmo se o Windows não mostrar o aviso. O contador indica pendências;
+um pedido pode ter mais de uma. A consulta do painel lê o histórico local.
+
+## Depois de uma interrupção
+
+Confira a última consulta ao Farmax e o último intervalo superior a dois
+minutos sem consulta confirmada. Uma demora pode ter outras causas além de
+uma parada. O horário anterior pode faltar no primeiro uso desta versão.
+
+* **Viagem encontrada após a saída:** o Farmax já indicava saída ou retorno
+  quando o Middleware leu a venda. Compare os horários e o registro de criação,
+  se disponíveis, com o histórico do Velide, inclusive entregas manuais,
+  canceladas ou excluídas. Se a conexão de origem for desconhecida, confira as
+  duas. A seleção para novos pedidos não determina quem recebeu uma venda antiga.
+  Não reenvie. Após conferir, use **Marcar como conferido, sem enviar**.
+* **Envio sem confirmação:** confira o histórico com o suporte. A ausência na
+  lista de entregas ativas não garante que o envio falhou.
+* **Consulta atrasada:** confira a conexão com o Farmax. A lista reflete as
+  leituras já registradas. Uma viagem ausente da lista pode ainda não ter sido lida.
+
+## Venda ou destino a conferir
+
+* **Fora da área de entrega:** o Velide recusou o processamento. Confira o
+  destino enviado, o ponto no mapa e a área de entrega do estabelecimento.
+  Se o destino estiver correto e dentro da área, informe o pedido e o
+  processamento ao suporte. Esta pendência permite registrar a conferência.
+  Não há reenvio, correção de cobertura nem vínculo manual por esta tela.
+* **Destino diferente:** a venda foi identificada. A logística continua.
+  Confira os destinos no Farmax e no Velide antes de despachar. A integração
+  não altera nenhum endereço. Se o Velide não fornecer rua e número atuais,
+  a comparação usa o destino original da importação.
+* **Entrega ausente no Farmax**, **Itens a confirmar** ou **Horários
+  divergentes:** confira a venda e seus itens. A integração repete a leitura.
+  Uma entrega ausente, por si só, não comprova cancelamento.
+* **Cliente**, **filial**, **data** ou **histórico de criação divergente:**
+  confira a identidade original com o suporte. Outros pedidos podem prosseguir.
+  A tela não permite remover um bloqueio de segurança.
+* **Farmax: atualização parcial:** confira a situação da entrega e dos itens.
+  **Conferir pré-venda:** confira a finalização no caixa. Não reabra a venda.
+
+## Rever endereço
+
+Para uma recusa de endereço, confira o número da venda, o horário e o endereço original.
 O contador inclui correções que ainda aguardam confirmação. Uma falha de conexão, sozinha, não prova
 que o endereço foi recusado. Cancelamentos conflitantes precisam de conferência.
 

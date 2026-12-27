@@ -9,6 +9,7 @@ import pytz
 from pydantic import AwareDatetime, BaseModel, Field
 
 from models.velide_delivery_models import DeliverymanResponse
+from config import TargetSystem
 
 
 class NativeApiError(Exception):
@@ -60,7 +61,10 @@ class NativeVelide:
     async def _request(self, query, variables, field):
         response = await self._client.post(self.config.velide_server, json={"query": query, "variables": variables},
                                            **http_options(self))
-        if response.status_code != 200:
+        # Some GraphQL servers return 400 for schema validation. Only state
+        # queries can negotiate optional fields; never replay a mutation.
+        validation = response.status_code == 400 and field in ("integrationOrders", "integrationOrderStates")
+        if response.status_code != 200 and not validation:
             raise NativeApiError("Native API HTTP {}".format(response.status_code),
                                  "HTTP_{}".format(response.status_code), response.status_code in (401, 408, 429) or response.status_code >= 500)
         try:
@@ -75,6 +79,8 @@ class NativeVelide:
                     "AUTHORIZATION_UNAVAILABLE", "SERVICE_UNAVAILABLE", "TEMPORARY_FAILURE",
                 ) or code == "GRAPHQL_ERROR" and error.get("message") == "Unexpected error."
                 raise NativeApiError(error.get("message", "GraphQL error"), code, retryable)
+            if validation:
+                raise NativeApiError("Native API HTTP 400", "HTTP_400")
             result = body["data"][field]
         except (ValueError, KeyError, TypeError) as error:
             raise NativeApiError("Invalid native API response", "INVALID_RESPONSE", True) from error
@@ -122,14 +128,29 @@ class NativeVelide:
         return result
 
     async def _state_request(self, query, variables, field):
-        try:
-            return await self._request(query, variables, field)
-        except NativeApiError as error:
-            # Rolling upgrades: only retry an unknown optional selection, never
-            # a failed authorization or an application error.
-            if 'Cannot query field "logisticsRevision"' not in str(error):
-                raise
-            return await self._request(query.replace(" logisticsRevision", ""), variables, field)
+        if self.target == TargetSystem.FARMAX:
+            query = query.replace(" deliveryStatus", " deliveryStatus currentAddress")
+        while True:
+            try:
+                states = await self._request(query, variables, field)
+                break
+            except NativeApiError as error:
+                # Rolling upgrades: retry only an unknown optional selection.
+                # Neither optional field affects authorization.
+                missing = next((key for key in ("logisticsRevision", "currentAddress")
+                                if f'Cannot query field "{key}"' in str(error) and " " + key in query), None)
+                if not missing or error.code not in ("GRAPHQL_ERROR", "GRAPHQL_VALIDATION_FAILED"):
+                    raise
+                query = query.replace(" " + missing, "")
+        # Do not retain coordinates, provider metadata or an arbitrary label.
+        if isinstance(states, list):
+            for state in states:
+                if isinstance(state, dict) and "currentAddress" in state:
+                    address = state.pop("currentAddress")
+                    if isinstance(address, dict) and all(isinstance(address.get(k), str) and address[k].strip()
+                                                         for k in ("street", "houseNumber")):
+                        state["currentAddress"] = {k: address[k] for k in ("street", "houseNumber")}
+        return states
 
     async def order_states(self, references):
         result = await self._state_request("""query($merchantId:ID!,$connectionId:ID!,$refs:[String!]!) {

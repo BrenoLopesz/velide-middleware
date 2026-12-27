@@ -88,7 +88,22 @@ class AppPresenter(QObject):
         self._machine.start()
         if show:
             self._view.show()
+            tray = getattr(self._view, "tray_icon", None)
+            if getattr(self._dashboard_presenter, "inbox", None) and tray and tray.has_tray_access():
+                # A stored session can enter the dashboard unattended. Leave
+                # interactive login, setup, and subsequent tray opens visible.
+                self._auto_hide = True
+                self._view.initial_screen.on_request_device_flow_start.connect(self._keep_visible)
+                self._machine.logged_in_state.dashboard_state.entered.connect(self._hide_after_restore)
         self._connect_actions()
+
+    def _keep_visible(self):
+        self._auto_hide = False
+
+    def _hide_after_restore(self):
+        if self._auto_hide and self._dashboard_presenter._is_started and self._view.tray_icon.has_tray_access():
+            self._view.hide()
+        self._keep_visible()
 
     def _connect_actions(self):
         """

@@ -77,6 +77,8 @@ def cancellation_progress(items: Sequence[FarmaxSale]) -> dict:
     }
     if complete and present[0].logistics_read:
         progress["_logistics_read"] = present[0].logistics_read
+    if not complete and items and items[0].read_issue:
+        progress["read_issue"] = items[0].read_issue
     return progress
 
 

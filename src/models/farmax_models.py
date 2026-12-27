@@ -44,6 +44,7 @@ class FarmaxSale(BaseModel):
     pending_delivery: Optional[bool] = None
     # Local ordering evidence, deliberately excluded from cancellation history.
     logistics_read: Optional[tuple] = Field(None, exclude=True)
+    read_issue: Optional[str] = Field(None, exclude=True)
 
 
 class FarmaxDelivery(BaseModel):
@@ -57,6 +58,7 @@ class FarmaxDelivery(BaseModel):
     route_start_time: Optional[time] = Field(
         default=None, alias="hora_saida"
     )  # HORA_SAIDA could be NULL
+    route_return_time: Optional[time] = Field(None, alias="hora_chegada", exclude=True)
     neighborhood: Optional[str] = Field(
         default=None, alias="bairro"
     )  # BAIRRO could be NULL

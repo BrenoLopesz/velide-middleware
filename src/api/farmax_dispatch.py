@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from api import address_cases
+from api import address_cases, farmax_reviews
 from connectors.farmax.errors import FarmaxEvidenceError
 from connectors.farmax.identity import normalize_farmax_id
 from utils.sync_timing import correlation, timing, trace_scope
@@ -66,9 +66,9 @@ def never_sent(row):
             and not row["attempts"] and not row["add_attempts"] and not row["request"])
 
 
-def recovery_matches(row, state):
+def recovery_matches(row, state, *, verify_link=False):
     """Reject contradictory identities, not optional or normalized remote fields."""
-    if row["external_id"] or row["job_id"] or not row["payload"]:
+    if not row["payload"] or (not verify_link and (row["external_id"] or row["job_id"])):
         return True
     source = state.get("source") or {}
     if not isinstance(source, dict):
@@ -105,6 +105,8 @@ def park(conn, row, state, reason, **details):
         cancellation=CASE WHEN cancellation='REQUESTED' THEN 'CONFLICT' ELSE cancellation END
         WHERE scope=? AND internal_id=?""",
         (state, reason, reason, state, row["scope"], row["internal_id"]))
+    if state == "HISTORY":
+        farmax_reviews.history(conn, row["scope"], row["internal_id"], episode=row.get("farmax_episode"), **details)
     decision(conn, row["scope"], row["internal_id"], state, attempt=row["attempts"], reason=reason, **details)
 
 
@@ -147,7 +149,8 @@ class FarmaxDispatch:
             expected = original.get("source_context")
             self.repository.check_dispatch_identity(internal, source, expected, row["farmax_episode"])
             if status in ("R", "V"):
-                return "HISTORY", HISTORY, {"status": status}
+                return "HISTORY", HISTORY, {"status": status, "departure": source.route_start_time,
+                                           "arrival": source.route_return_time}
             if source.address.strip() != original["address"].strip():
                 return "WAIT_READ", "O destino mudou após a captura. Confira a entrega no Farmax.", {}
         except FarmaxEvidenceError as error:

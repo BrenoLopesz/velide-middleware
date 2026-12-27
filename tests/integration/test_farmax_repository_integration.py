@@ -76,7 +76,7 @@ def test_conflicting_item_address_does_not_pick_an_arbitrary_row(farmax_stack):
     repo, engine = farmax_stack
     with engine.begin() as conn:
         conn.execute(text("UPDATE VENDAS SET TEMPENDERECO='different address' WHERE ID_PRODUTO=102"))
-    with pytest.raises(ValueError, match="Conflicting"):
+    with pytest.raises(ValueError, match="referência diferente"):
         repo.fetch_deliveries_by_id((123,), pending_only=False)
 
 

@@ -192,7 +192,8 @@ class FarmaxDeliveryUpdater(QObject):
                 timing("effect.ack_callback", started, accepted=accepted, **trace)
             if not accepted or ticket != self._generation or not self._running:
                 return
-            if error and error_kind in (FarmaxWaitingError.kind, "MAPPING_MISSING", "CHECKOUT_PENDING", "RETURN_RECORDED"):
+            if error and error_kind in (FarmaxWaitingError.kind, "MAPPING_MISSING", "CHECKOUT_PENDING", "RETURN_RECORDED",
+                                        "HEADER", "ITEMS", "DETAILS", "CLOCKS"):
                 self.projection_changed.emit(effect["internal_id"])
                 if effect.get("last_error") != error:
                     self._logger.info("Pedido %s: %s", effect["internal_id"], error,

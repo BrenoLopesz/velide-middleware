@@ -5,6 +5,7 @@ from urllib.parse import urlencode
 from connectors.farmax.identity import normalize_farmax_id
 
 
+COVERAGE = "OUT_OF_DELIVERY_AREA"
 ADDRESS_CODES = {
     "INVALID_ADDRESS": "O Velide não localizou o endereço.",
     "AMBIGUOUS_ADDRESS": "Há mais de um endereço possível.",
@@ -23,6 +24,9 @@ def rejection(row):
     remote = json.loads(row.get("remote_state") or "{}")
     if row.get("job_id"):
         code = remote.get("code") if remote.get("importStatus") == "FAILED" else None
+        if (code == COVERAGE and remote.get("found") is True and not remote.get("deliveryId")
+                and remote.get("jobId") == row["job_id"] and "|Farmax|" in row.get("scope", "")):
+            return COVERAGE
     else:
         try:
             error = json.loads(row.get("last_error") or "{}")
@@ -97,13 +101,19 @@ def classify(row):
     return "UNCERTAIN"
 
 
-def cases(journal, conn, internal=None):
+def cases(journal, conn, internal=None, *, include_history=True):
     sql = """SELECT o.*, c.version, c.reviewed, c.original_payload, c.original_job,
         c.corrected_payload, c.reason AS address_reason, m.external_delivery_id AS mapped_delivery
         FROM SyncAddressCases c JOIN SyncOrders o USING(scope,internal_id)
         LEFT JOIN DeliveryMapping m ON m.internal_delivery_id=c.internal_id WHERE c.scope=?"""
     if internal is not None:
         sql += " AND c.internal_id=?"
+    if not include_history and not journal._farmax_holds:
+        # Skip archived links on background refresh. Conflicts still need the
+        # full classification, including the current local mapping.
+        sql += """ AND (o.external_id IS NULL OR o.source_review IS NOT NULL
+            OR o.cancellation='CONFLICT' OR o.authority_conflict_revision IS NOT NULL
+            OR m.external_delivery_id<>o.external_id)"""
     rows = journal._rows(conn, sql + " ORDER BY c.rowid DESC", () if internal is None else (internal,))
     rows = journal._owned_rows(rows)
     for row in rows:
@@ -197,7 +207,7 @@ def for_dispatch(conn, row):
 
 
 def correction_link(native, row):
-    if (not native or not row["original_job"] or row["case_state"] != "PENDING"
+    if (not native or row.get("address_reason") == COVERAGE or not row["original_job"] or row["case_state"] != "PENDING"
             or row["scope"].split("|")[2:] != [native.merchant_id, native.connection_id]):
         return None
     # The web failure list deliberately excludes replacement jobs.
