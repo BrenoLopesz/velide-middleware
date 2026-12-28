@@ -370,7 +370,7 @@ def test_upgrade_rejects_pending_write_before_later_applied_or_uncertain_effect(
 
 
 def test_upgrade_checks_existing_confirmations_and_retains_rejected_pending_obligation(tmp_path):
-    from services.legacy_upgrade import inventory
+    from services.legacy_upgrade import inventory, inventory_db
 
     store = setup(tmp_path)
     with store.transaction() as db:
@@ -386,7 +386,13 @@ def test_upgrade_checks_existing_confirmations_and_retains_rejected_pending_obli
     src.history["d"] = [page([], current=state())]
     with pytest.raises(RecoveryBlocked, match="Unsafe ERP effect order"):
         asyncio.run(LegacyUpgrade(store, src).apply(value))
-    assert inventory(store) == before
+    with store.transaction() as db:
+        # Only the safety hold may survive a rejected upgrade.
+        assert db.execute("SELECT * FROM IntegrationHistoryHold").fetchall() == [("d",)]
+        db.execute("SAVEPOINT compare_inventory")
+        db.execute("DELETE FROM IntegrationHistoryHold")
+        assert inventory_db(db) == before
+        db.execute("ROLLBACK TO compare_inventory")
     assert [item["effectKey"] for item in store.pending()] == [pending_key]
 
 

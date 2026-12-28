@@ -231,6 +231,12 @@ def build_services(app_config: Settings, upgrade=None, ownership=None) -> Servic
     """Creates and wires together all core application services."""
     if app_config.onboarding:
         raise ValueError("Conclua a configuração do Velide antes de iniciar a sincronização")
+    if (app_config.target_system == TargetSystem.CDS and not app_config.api.native
+            and (app_config.reconciliation.merchant_id or app_config.reconciliation.branch_id)):
+        # The scoped history journal requires a transactional ERP receipt
+        # connector. CDS uses the native order-state projection instead.
+        raise ValueError("O CDS não aceita a recuperação por histórico do Farmax. "
+                         "Use a integração nativa do CDS ou revise a configuração de reconciliação.")
     if app_config.target_system == TargetSystem.FARMAX and app_config.farmax and not app_config.api.source_timezone:
         app_config.api.source_timezone = app_config.farmax.timezone
     velide_gateway = VelideGateway(

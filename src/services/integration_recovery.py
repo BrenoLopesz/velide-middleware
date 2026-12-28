@@ -106,6 +106,9 @@ class RecoveryStore:
                 CREATE TABLE IF NOT EXISTS IntegrationSuperseded (
                     effect_key TEXT PRIMARY KEY, correction TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS IntegrationHistoryHold (
+                    delivery_id TEXT PRIMARY KEY
+                );
                 CREATE TABLE IF NOT EXISTS IntegrationFarmaxSource (
                     delivery_id TEXT PRIMARY KEY, source_context TEXT NOT NULL
                 );
@@ -435,7 +438,96 @@ class RecoveryStore:
             raise RecoveryBlocked("Immutable event identity changed")
         db.execute("INSERT OR IGNORE INTO IntegrationEvent VALUES(?,?,?,?,?)", identity + (data,))
 
-    def correct_execution(self, db, installation, frontier, state, internal_id, baseline=None, review=None):
+    @staticmethod
+    def hold_outstanding_history(db):
+        db.execute("INSERT OR IGNORE INTO IntegrationHistoryHold SELECT DISTINCT delivery_id "
+                   "FROM IntegrationEffect WHERE state='inflight' OR (state='pending' AND "
+                   "effect_key NOT IN (SELECT effect_key FROM IntegrationSuperseded))")
+
+    def reconcile_attempts(self, db, installation, frontier, state, internal_id, events):
+        """Reconcile the complete pinned set, even on an empty delta or a known correction."""
+        delivery = state["deliveryId"]
+        attempts = state.get("requeuedAttempts", [])
+        if not isinstance(attempts, list):
+            raise RecoveryBlocked("Invalid stop requeue list")
+        cuts = {}
+        end = sequence(frontier)
+        for item in attempts:
+            if not isinstance(item, dict):
+                raise RecoveryBlocked("Invalid stop requeue")
+            route = item.get("routeId")
+            cut = sequence(item.get("sequence"))
+            if (not isinstance(route, str) or not route.strip() or not 0 < cut <= end
+                    or route in cuts or route == (state.get("execution") or {}).get("routeId")):
+                raise RecoveryBlocked("Inconsistent stop requeue")
+            cuts[route] = item
+            end = cut - 1
+
+        # An original departure may predate the previous cursor. Only the
+        # authoritative event stream can restore it, never a missing list entry.
+        visible = {(e["sourceKind"], e["eventId"], effect["type"])
+                   for e in events if e["origin"] == "CONVENTIONAL"
+                   for effect in e["effects"]}
+        correction = state.get("logisticsCorrection")
+        if not cuts and not visible and not correction:
+            return set()
+        rows = db.execute(
+            "SELECT e.effect_key,e.payload,e.state,s.correction FROM IntegrationEffect e "
+            "LEFT JOIN IntegrationSuperseded s USING(effect_key) WHERE e.delivery_id=?", (delivery,)
+        ).fetchall()
+        restored = set()
+        resets = {}
+        for _, payload, disposition, _ in rows:
+            effect = json.loads(payload)
+            if (effect["type"] == "RESET_DELIVERY" and disposition in ("confirmed", "inflight")
+                    and effect["installationId"] == installation
+                    and internal_identity(effect["internalId"]) == internal_identity(internal_id)):
+                route = effect["routeId"]
+                resets[route] = max(resets.get(route, 0), sequence(effect["archiveSequence"]))
+        for key, payload, disposition, superseded in rows:
+            effect = json.loads(payload)
+            attempt = cuts.get(effect.get("routeId"))
+            returned = (effect["sourceKind"], effect["sourceEventId"], effect["type"]) in visible
+            obsolete = (effect["origin"] == "CORRECTION" and correction and
+                        (sequence(effect["sourceEventId"]) < sequence(correction.get("sequence"))
+                         or (effect["sourceEventId"] == correction["sequence"] and not correction.get("current"))))
+            if not attempt and not returned and not obsolete:
+                continue
+            if (effect["installationId"] != installation or effect["deliveryId"] != delivery
+                    or internal_identity(effect["internalId"]) != internal_identity(internal_id)):
+                raise RecoveryBlocked("Stop requeue crossed source identities")
+            if attempt or obsolete:
+                if returned:
+                    raise RecoveryBlocked("Requeued trip still carries a commercial event")
+                if not obsolete and sequence(effect["archiveSequence"]) >= sequence(attempt["sequence"]):
+                    continue  # A later correction, including the authorized reset.
+                if disposition != "confirmed" and not superseded:
+                    db.execute("INSERT INTO IntegrationSuperseded VALUES(?,?)", (key, canonical(correction if obsolete else attempt)))
+                    db.execute("DELETE FROM IntegrationEffectWait WHERE effect_key=?", (key,))
+            elif returned and not state.get("deletedAt"):
+                if superseded:
+                    db.execute("DELETE FROM IntegrationSuperseded WHERE effect_key=?", (key,))
+                    if disposition == "inflight":
+                        db.execute("INSERT OR REPLACE INTO IntegrationEffectWait VALUES(?,?,?,?)",
+                                   (key, "VERIFY_RECEIPT", "Confirmar recibo antes de continuar", time.time()))
+                reset = resets.get(effect["routeId"], 0)
+                after_reset = reset > sequence(effect["archiveSequence"])
+                if (after_reset and disposition == "pending" and effect["type"] == "START_ROUTE"
+                        and correction and correction.get("direction") == "UNDO"
+                        and correction.get("routeId") == effect["routeId"]
+                        and correction.get("status") == "IN_TRANSIT"
+                        and reset < sequence(correction.get("sequence")) <= sequence(frontier)):
+                    # The pinned undo orders the restored obligation after its
+                    # reset. Only the local outbox sort position changes. The
+                    # ERP key, payload, event frontier and physical time stay original.
+                    db.execute("UPDATE IntegrationEffect SET frontier=? WHERE effect_key=?",
+                               (correction["sequence"], key))
+                if disposition == "pending" or not after_reset:
+                    restored.add(key)
+        return restored
+
+    def correct_execution(self, db, installation, frontier, state, internal_id, baseline=None, review=None,
+                          events=()):
         """Fence obsolete work and queue the recorded target in the cursor transaction.
 
         A correction has its own immutable identity. The original event may
@@ -444,6 +536,7 @@ class RecoveryStore:
         """
         correction = state.get("logisticsCorrection")
         delivery_id = state["deliveryId"]
+        restored = self.reconcile_attempts(db, installation, frontier, state, internal_id, events)
         if review is not None and (not correction or review["sequence"] != correction["sequence"]
                                    or not correction["current"]):
             raise RecoveryBlocked("Reviewed correction is no longer current")
@@ -488,21 +581,31 @@ class RecoveryStore:
             return
 
         sent = baseline is not None or advanced
+        original = None
         older = db.execute(
             "SELECT e.effect_key,e.frontier,e.state,e.payload FROM IntegrationEffect e "
             "WHERE e.delivery_id=? AND NOT EXISTS "
             "(SELECT 1 FROM IntegrationSuperseded s WHERE s.effect_key=e.effect_key)", (delivery_id,)
         ).fetchall()
         for key, pos, disposition, body in older:
-            if sequence(pos) >= sequence(cut):
-                continue
             effect = json.loads(body)
+            # A restored departure may sort at the undo frontier locally.
+            # Its immutable archive sequence still predates that correction.
+            if sequence(effect["archiveSequence"] if key in restored else pos) >= sequence(cut):
+                continue
             if route and effect.get("routeId") != route:
                 continue  # Preserve independent executions.
             if (effect["installationId"] != installation or
                     internal_identity(effect["internalId"]) != internal_identity(internal_id)):
                 raise RecoveryBlocked("Correction crossed source identities")
             sent |= disposition in ("confirmed", "inflight")
+            if (key in restored and direction == "UNDO" and target == "IN_TRANSIT"
+                    and effect["type"] == "START_ROUTE"):
+                if not correction["current"]:
+                    continue
+                if not review:
+                    original = effect
+                    continue
             if disposition != "confirmed":
                 db.execute("INSERT INTO IntegrationSuperseded VALUES(?,?)", (key, canonical(correction)))
                 db.execute("DELETE FROM IntegrationEffectWait WHERE effect_key=?", (key,))
@@ -535,6 +638,13 @@ class RecoveryStore:
             else:
                 if execution.get("action") != "ROUTE_STARTED":
                     raise RecoveryBlocked("Correction requires the recorded departure")
+                if original:
+                    if (original["sourceEventId"] != execution["eventId"]
+                            or original["executionId"] != execution["executionId"]
+                            or original["courierId"] != execution["courierId"]
+                            or recorded_time(original["occurredAt"]) != recorded_time(started)):
+                        raise RecoveryBlocked("Restored departure conflicts with pinned execution")
+                    return  # The original obligation or its receipt already covers this departure.
                 effect = dict(type="START_ROUTE", occurredAt=started, courierId=execution["courierId"])
         event = dict(origin="CORRECTION", sourceKind="CORRECTION", eventId=cut, deliveryId=delivery_id,
                      routeId=route, executionId=execution.get("executionId"), archiveSequence=cut,
@@ -566,6 +676,8 @@ class RecoveryStore:
                     stored["execution"]["startedAt"] = state["execution"]["startedAt"]
                 if "logisticsCorrection" not in stored and state.get("logisticsCorrection"):
                     stored["logisticsCorrection"] = state["logisticsCorrection"]
+                if "requeuedAttempts" not in stored and state.get("requeuedAttempts"):
+                    stored["requeuedAttempts"] = state["requeuedAttempts"]
                 if stored != state:
                     raise RecoveryBlocked("Conflicting state at the same archive frontier")
                 if previous[2] != canonical(state):
@@ -591,7 +703,7 @@ class RecoveryStore:
         if result.rowcount != 1:
             raise RecoveryBlocked("Projection has no stable external mapping")
 
-    def save_effect(self, db, installation, internal_id, event, effect):
+    def save_effect(self, db, installation, internal_id, event, effect, *, resolve_existing=False):
         correction = event["origin"] == "CORRECTION" and event["sourceKind"] == "CORRECTION"
         if event["origin"] != "CONVENTIONAL" and not correction:
             raise RecoveryBlocked("Administrative event cannot produce commercial effects")
@@ -618,8 +730,10 @@ class RecoveryStore:
         )
         serialized = canonical(payload)
         previous = db.execute(
-            "SELECT payload FROM IntegrationEffect WHERE effect_key=?", (key,)
+            "SELECT payload,state FROM IntegrationEffect WHERE effect_key=?", (key,)
         ).fetchone()
+        if resolve_existing and (not previous or previous[1] != "inflight"):
+            raise RecoveryBlocked("Legacy obligation exceeds reviewed baseline without an uncertain receipt")
         if previous and previous[0] != serialized:
             raise RecoveryBlocked("Canonical effect identity changed")
         db.execute(
@@ -633,7 +747,7 @@ class RecoveryStore:
         with (self.transaction() if connection is None else nullcontext(connection)) as db:
             rows = db.execute(
                 "SELECT effect_key,frontier,ordinal,payload FROM IntegrationEffect "
-                "WHERE state <> 'confirmed' AND effect_key NOT IN (SELECT effect_key FROM IntegrationSuperseded)"
+                "WHERE state='inflight' OR (state='pending' AND effect_key NOT IN (SELECT effect_key FROM IntegrationSuperseded))"
             ).fetchall()
         return [json.loads(row[3]) for row in sorted(
             rows, key=lambda row: (sequence(row[1]), row[2], row[0])
@@ -677,7 +791,7 @@ class RecoveryStore:
         rows = db.execute(
             "SELECT e.effect_key,e.frontier,e.ordinal,e.payload,e.state,l.disposition "
             "FROM IntegrationEffect e LEFT JOIN IntegrationLegacyEffectEvidence l "
-            "ON l.effect_key=e.effect_key WHERE e.effect_key NOT IN (SELECT effect_key FROM IntegrationSuperseded)"
+            "ON l.effect_key=e.effect_key WHERE e.state='inflight' OR e.effect_key NOT IN (SELECT effect_key FROM IntegrationSuperseded)"
         ).fetchall()
         records, latest_sent, positions, installations = [], {}, {}, {}
         for key, frontier, ordinal, payload, state, disposition in rows:
@@ -708,18 +822,22 @@ class RecoveryStore:
             return
         with self.transaction() as db:
             verification_only = self.unsafe_effect_writes(db)
+            verification_only.update(key for key, in db.execute(
+                "SELECT effect_key FROM IntegrationSuperseded UNION "
+                "SELECT effect_key FROM IntegrationEffectWait WHERE kind='VERIFY_RECEIPT'"))
+            suspended = {delivery for delivery, in db.execute("SELECT delivery_id FROM IntegrationHistoryHold")}
             held = {key for key, in db.execute(
                 "SELECT effect_key FROM IntegrationEffectWait WHERE kind='CORRECTION_REVIEW'")}
-        deferred = set()
+        deferred = {internal_identity(e["internalId"]) for e in pending if e["deliveryId"] in suspended}
         blocked = None
         for effect in pending:
             target = internal_identity(effect["internalId"])
-            if target in deferred:
-                continue  # do not let a later execution overtake a waiting sale
             if effect["effectKey"] in held:
                 blocked = blocked or CorrectionReviewRequired("Review pre-upgrade delivery correction: " + target)
                 deferred.add(target)
                 continue
+            if target in deferred:
+                continue  # do not let a later execution overtake a waiting sale
             with self.transaction() as db:
                 legacy = db.execute(
                     "SELECT disposition FROM IntegrationLegacyEffectEvidence WHERE effect_key=?",
@@ -891,6 +1009,11 @@ class JointRecovery:
             raise RecoveryBlocked("Invalid administrative feed")
         rows = self.store.recovery_mappings()
         mappings = [(delivery, internal) for delivery, internal, _, _ in rows]
+        # A newer snapshot can revoke an unsent departure. Suspend outstanding
+        # sales before the first history read, including across a crash or a
+        # failure in a batched field. Each successful delivery clears its own hold.
+        with self.store.transaction() as db:
+            self.store.hold_outstanding_history(db)
         reviews = []
         # Reuse one open database, never a transaction across an HTTP await.
         # SQLiteManager rolls back the current delivery if a write fails.
@@ -908,7 +1031,7 @@ class JointRecovery:
                     for effect in event["effects"]:
                         self.store.save_effect(db, current_installation, internal_id, event, effect)
                 try:
-                    self.store.correct_execution(db, current_installation, frontier, state, internal_id)
+                    self.store.correct_execution(db, current_installation, frontier, state, internal_id, events=events)
                 except CorrectionReviewRequired as error:
                     # RecoveryWorker dispatches previously committed work even
                     # after a failed read. Fence this sale durably before that
@@ -933,6 +1056,7 @@ class JointRecovery:
                 )
                 if saved.rowcount != 1:
                     raise RecoveryBlocked("Execution checkpoint or mapping changed during recovery")
+                db.execute("DELETE FROM IntegrationHistoryHold WHERE delivery_id=?", (delivery_id,))
                 db.commit()
         if reviews:
             raise CorrectionReviewRequired("; ".join(reviews))

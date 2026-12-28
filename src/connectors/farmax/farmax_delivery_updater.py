@@ -7,7 +7,7 @@ from api.sqlite_manager import SQLiteManager
 from connectors.farmax.errors import FarmaxWaitingError
 from connectors.farmax.farmax_worker import FarmaxWorker
 from connectors.farmax.identity import normalize_farmax_id
-from services.integration_recovery import RecoveryBlocked, RecoveryStore, canonical
+from services.integration_recovery import RecoveryBlocked, RecoveryDeferred, RecoveryStore, canonical
 from utils.log_messages import log_sync_error
 from utils.sync_timing import correlation, timing
 
@@ -59,7 +59,9 @@ class FarmaxDeliveryUpdater(QObject):
             with SQLiteManager(self._db_path) as db:
                 driver_id = db.get_local_id(effect["courierId"])
             if not driver_id:
-                raise RecoveryBlocked("Recorded courier has no durable Farmax mapping")
+                # No ERP transaction started. A requeue can safely retire this
+                # pending attempt without requiring a nonexistent receipt.
+                raise RecoveryDeferred("Recorded courier has no durable Farmax mapping", "WAITING_FOR_MAPPING")
         outcome = self._repository.apply_integration_effect(
             effect, driver_id, source_check=lambda context: self._recovery_source(effect, context)
         )

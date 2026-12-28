@@ -4,10 +4,27 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from api.integration_history import IntegrationHistory
+from api.integration_history import IntegrationHistory, STOP_REFUSALS
 from api.sqlite_manager import DeliveryStatus, SQLiteManager
 from services.integration_recovery import JointRecovery, RecoveryBlocked, RecoveryStore
 from services.reconciliation_service import RecoveryWorker
+
+
+def test_scoped_cds_cannot_start_without_receipt_connector(tmp_path):
+    from backend_profiles import add_provisioned_profiles
+    from config import ReconciliationConfig, TargetSystem, config
+    from main import build_services
+
+    path = tmp_path / "cds.db"
+    settings = config.model_copy(update={
+        "target_system": TargetSystem.CDS, "sqlite_path": str(path),
+        "reconciliation": ReconciliationConfig(merchant_id="merchant", branch_id="1"),
+    })
+    with pytest.raises(ValueError, match="integração nativa do CDS"):
+        build_services(settings)
+    with pytest.raises(ValueError, match="CDS legado"):
+        add_provisioned_profiles({}, settings.model_dump(), tmp_path, path)
+    assert not path.exists()
 
 
 def mapped_store(tmp_path, order=("A", "B")):
@@ -134,6 +151,24 @@ def test_unresolved_reference_holds_only_its_checkpoint_across_restart(tmp_path,
         "START_ROUTE", "COMPLETE_DELIVERY",
     ]
     assert not store.pending()
+
+
+@pytest.mark.parametrize("reason", STOP_REFUSALS)
+def test_stop_refusal_blocks_previous_outbox_but_not_sibling(tmp_path, reason, qtbot):
+    archive, connector = Archive(), Mock()
+    store = mapped_store(tmp_path)
+    with store.transaction() as db:
+        event = dict(deliveryId="A", eventId="before", origin="CONVENTIONAL", sourceKind="ROUTE",
+                     routeId="first", executionId="first", archiveSequence="1", effectOrder=1)
+        store.save_effect(db, "i", "1.0", event, dict(type="START_ROUTE", occurredAt="2026-10-01T09:00:00Z",
+                                                    courierId="courier"))
+    archive.failure = reason
+    with pytest.raises(RecoveryBlocked, match="Unresolved mappings"):
+        asyncio.run(RecoveryWorker(archive.gateway, store, connector).recover())
+    assert store.execution_cursor("A") == "A-prior" and store.execution_cursor("B") == "B-end"
+    assert store.head()[2] == "1"
+    RecoveryStore(store.path, *store.scope).dispatch(connector)
+    assert [c.args[0]["deliveryId"] for c in connector.apply_effect.call_args_list] == ["B", "B"]
 
 
 @pytest.mark.parametrize("problem", ["index", "transport", "installation", "snapshot", "coverage", "graphql"])

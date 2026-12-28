@@ -10,9 +10,13 @@ CONVENTIONAL_EFFECTS = {
 }
 # HistoryExecutionRead currently exposes messages instead of typed error codes.
 # Never treat a generic history error or GraphQL failure as delivery-specific.
+STOP_REFUSALS = (
+    "Stop requeue evidence unavailable",
+    "Completed delivery conflicts with stop evidence; operator reconciliation required",
+)
 DELIVERY_REFUSALS = {
-    "historyDeliveryStates": ("Authoritative conventional execution unavailable",),
-    "historyEntityEvents": (
+    "historyDeliveryStates": STOP_REFUSALS + ("Authoritative conventional execution unavailable",),
+    "historyEntityEvents": STOP_REFUSALS + (
         "Conventional execution coverage unavailable before archive installation",
         "Conventional execution source unavailable",
     ),
