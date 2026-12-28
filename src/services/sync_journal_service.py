@@ -121,7 +121,7 @@ class SyncJournalService(QObject):
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='IntegrationEffect'").fetchone():
                     query = "SELECT COUNT(*) FROM IntegrationEffect WHERE state<>'confirmed'"
                     if conn.execute("SELECT 1 FROM sqlite_master WHERE name='IntegrationSuperseded'").fetchone():
-                        query += " AND effect_key NOT IN (SELECT effect_key FROM IntegrationSuperseded)"
+                        query += " AND (state='inflight' OR effect_key NOT IN (SELECT effect_key FROM IntegrationSuperseded))"
                     pending += conn.execute(query).fetchone()[0]
                 return pending
             finally:

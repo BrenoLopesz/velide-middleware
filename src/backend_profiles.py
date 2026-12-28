@@ -110,6 +110,11 @@ def add_provisioned_profiles(document, proposed, bundle_dir, native_database):
     result = deepcopy(proposed)
     if document.get("backend_profiles"):
         raise ValueError("Uma segunda migração de perfis exige um pacote específico.")
+    reconciliation = proposed.get("reconciliation") or {}
+    if (proposed.get("target_system") == "CDS"
+            and (reconciliation.get("merchant_id") or reconciliation.get("branch_id"))):
+        # Both services start even when the native connection owns new intake.
+        raise ValueError("Revise a reconciliação do CDS legado antes de ativar a conexão nativa.")
     legacy = {"auth": deepcopy(document["auth"]), "api": deepcopy(document["api"]),
               "sqlite_path": str(absolute(document.get("sqlite_path", "resources/velide.db"), bundle_dir)),
               "token_path": str(absolute(document.get("token_path") or "resources/token.txt", bundle_dir))}

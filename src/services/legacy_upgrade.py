@@ -36,7 +36,8 @@ def inventory_db(db):
     recovery = {name: db.execute("SELECT * FROM " + name + " ORDER BY 1").fetchall()
                 for name in ("IntegrationScope", "IntegrationProjection", "IntegrationExecution",
                              "IntegrationEffect", "IntegrationImportJob", "IntegrationBaseline", "IntegrationSuperseded",
-                             "IntegrationEffectWait", "IntegrationLegacyEffectEvidence", "IntegrationLegacyImportOriginal")}
+                             "IntegrationEffectWait", "IntegrationLegacyEffectEvidence", "IntegrationLegacyImportOriginal",
+                             "IntegrationHistoryHold")}
     return dict(mappings=[list(row) for row in mappings],
                 imports=[[row[0], digest(json.loads(row[1]))] for row in imports
                          if json.loads(row[1]).get("protocol") not in ("import-delivery-v1", "legacy-linked")],
@@ -109,6 +110,13 @@ class LegacyUpgrade:
                 or len({internal_identity(row["internalId"]) for row in rows}) != len(rows)):
             raise RecoveryBlocked("Restored mappings conflict with stable identities")
 
+        # Persist the hold before requesting pinned evidence. Even a crash or
+        # stop-evidence refusal must fence the prior outbox on offline restart.
+        with self.store.transaction() as db:
+            if digest(inventory_db(db)) != manifest["inventoryHash"]:
+                raise RecoveryBlocked("Migration inventory changed during validation")
+            self.store.hold_outstanding_history(db)
+            held_hash = digest(inventory_db(db))
         prepared = []
         for row in rows:
             review(row.get("evidence"))
@@ -157,7 +165,9 @@ class LegacyUpgrade:
                 event = item["event"]
                 if event["deliveryId"] != delivery_id:
                     raise RecoveryBlocked("Legacy event belongs to another delivery")
-                if sequence(event["archiveSequence"]) > sequence(baseline):
+                if sequence(event["archiveSequence"]) > sequence(baseline) and (
+                        not old_baseline or sequence(event["archiveSequence"]) > sequence(frontier)
+                        or item.get("disposition") not in ("CONFIRMED", "PENDING")):
                     raise RecoveryBlocked("Legacy obligation exceeds reviewed baseline")
                 if item.get("disposition") not in ("PENDING", "CONFIRMED", "UNCERTAIN"):
                     raise RecoveryBlocked("Every old effect needs a definite recovery disposition")
@@ -174,7 +184,7 @@ class LegacyUpgrade:
         with self.store.transaction() as db:
             # Recheck identities atomically; a new order invalidates the reviewed plan.
             current = inventory_db(db)
-            if digest(current) != manifest["inventoryHash"]:
+            if digest(current) != held_hash:
                 raise RecoveryBlocked("Migration inventory changed during validation")
             self.store.bind_installation(db, installation)
             for row in manifest.get("restoredMappings", []):
@@ -187,10 +197,22 @@ class LegacyUpgrade:
                 )
                 for item in row.get("legacyEvents", []):
                     event = item["event"]
+                    # Above the installed baseline this manifest may only
+                    # resolve an existing uncertain write, never invent one.
+                    resolving = sequence(event["archiveSequence"]) > sequence(row["baselineSequence"])
+                    if resolving and not db.execute(
+                            "SELECT 1 FROM IntegrationEvent WHERE installation=? AND source_kind=? "
+                            "AND event_id=? AND delivery_id=?",
+                            (installation, event["sourceKind"], event["eventId"], row["deliveryId"])).fetchone():
+                        raise RecoveryBlocked("Missing post-baseline event identity")
                     self.store.save_event(db, installation, event)
                     for effect in event["effects"]:
-                        key = self.store.save_effect(db, installation, internal_id, event, effect)
+                        key = self.store.save_effect(db, installation, internal_id, event, effect,
+                                                     resolve_existing=resolving)
                         disposition = item["disposition"]
+                        if disposition in ("PENDING", "CONFIRMED"):
+                            db.execute("DELETE FROM IntegrationEffectWait WHERE effect_key=? "
+                                       "AND kind='VERIFY_RECEIPT'", (key,))
                         db.execute(
                             "INSERT INTO IntegrationLegacyEffectEvidence VALUES(?,?,?) "
                             "ON CONFLICT(effect_key) DO UPDATE SET "
@@ -213,8 +235,9 @@ class LegacyUpgrade:
                     for effect in event["effects"]:
                         self.store.save_effect(db, installation, internal_id, event, effect)
                 self.store.correct_execution(db, installation, frontier, state, internal_id,
-                                             row.get("baselineSequence"), row.get("correctionReview"))
+                                             row.get("baselineSequence"), row.get("correctionReview"), events)
                 self.store.apply_projection(db, installation, frontier, state)
+                db.execute("DELETE FROM IntegrationHistoryHold WHERE delivery_id=?", (row["deliveryId"],))
                 # This end cursor covers the exact persisted obligations fetched from
                 # the existing checkpoint, or from the explicitly reviewed baseline.
                 existing = db.execute(
