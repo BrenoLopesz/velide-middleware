@@ -2,7 +2,7 @@ from enum import Enum
 from copy import deepcopy
 import os
 from pathlib import Path
-from typing import Dict, Optional, Type, TypeVar
+from typing import Dict, Literal, Optional, Type, TypeVar
 from pydantic import BaseModel, Field, field_validator, model_validator
 import yaml
 
@@ -269,6 +269,10 @@ class Settings(BaseModel):
     )
     folder_to_watch: Optional[str] = Field(
         default=None, description="Used to listen for new files when using CDS."
+    )
+    cds_receipt_encoding: Literal["windows-1252", "cp850"] = Field(
+        default="windows-1252",
+        description="Confirmed code page for this CDS source. Select before binding the installation.",
     )
 
     @model_validator(mode="after")

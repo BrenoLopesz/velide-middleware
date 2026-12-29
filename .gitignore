@@ -227,5 +227,6 @@ docs/*
 !docs/AUTH0_TRANSITION.md
 !docs/NATIVE_ROLLOUT.md
 !docs/AUTOMATIC_ROLLOUT.md
+!docs/cds-receipt-encoding.md
 meta/
 .roomodes

@@ -14,6 +14,11 @@ def configured_source_identity(settings):
         identity = ["Farmax", settings.farmax.host.lower(), settings.farmax.file]
     elif settings.target_system.value == "CDS" and settings.folder_to_watch:
         identity = ["CDS", os.path.normcase(os.path.abspath(settings.folder_to_watch))]
+        # Preserve existing bindings. Changing how the same bytes are interpreted
+        # requires reviewed migration; never change a receipt's external ID.
+        encoding = getattr(settings, "cds_receipt_encoding", "windows-1252")
+        if encoding != "windows-1252":
+            identity.append(encoding)
     else:
         return None
     return sha256(json.dumps(identity).encode("utf-8")).hexdigest()

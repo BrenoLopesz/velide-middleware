@@ -167,7 +167,7 @@ def _adopt(database, settings, result):
                          (installation_id, scope, identity, int(not settings.api.native)))
             create_inventory_table(conn)
             if settings.target_system.value == "CDS" and not settings.api.native:
-                inventory_cds(conn, scope, settings.folder_to_watch)
+                inventory_cds(conn, scope, settings.folder_to_watch, receipt_encoding=settings.cds_receipt_encoding)
         SyncJournal(str(staged), configured_scope(settings), configured_source_identity(settings),
                     configured_source_timezone(settings)).restore()
         conn = _connect(staged, readonly=True)
