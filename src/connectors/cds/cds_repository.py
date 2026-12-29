@@ -47,6 +47,7 @@ class SaleFacts:
     returned: bool
     tenders: Tuple[int, ...]
     total: int
+    payment_changed: Optional[bool] = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -124,6 +125,7 @@ def _sale(lines, details):
         if (
             line.pending_update is not False
             or detail.pending_update is not False
+            or line.facts.payment_changed is not first.facts.payment_changed
             or line.facts != first.facts
             or movement != detail.movement
         ):
@@ -212,8 +214,11 @@ class CdsRepository:
         if len(self._slots[slot]) != 1:
             return Evidence.AMBIGUOUS
         facts = original.facts
+        # A payment change can link two movements before a replacement
+        # appears. Absence of a replacement cannot rule out a correction.
         if (
             facts.ordinary_delivery is not True
+            or facts.payment_changed is not False
             or facts.returned is not False
             or facts.marker != "N"
             or facts.kind not in ("1", "4")
@@ -241,6 +246,7 @@ class CdsRepository:
             peer.clock > key.clock
             and other.related == key.number
             and other.ordinary_delivery is True
+            and other.payment_changed is False
             and other.kind == "7"
             and other.marker == "*"
             and other.returned is False

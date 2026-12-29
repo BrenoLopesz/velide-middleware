@@ -14,6 +14,11 @@ mutation interface. It cannot submit or cancel a delivery.
    item; gaps are allowed. Quantities use the same fixed-point units as the
    declared sum. Treat unknown update states as pending. Use stable item
    values that preserve multiplicity. Keep leading zeros in references.
+   Decode the payment-change indicator on every line. Pass `False` only
+   for the verified clear state, `True` for a correction and `None` for
+   missing or unfamiliar values. A correction can produce a reciprocal
+   reversal before a replacement sale appears. Both sides must have a
+   clear indicator to qualify for financial review.
 3. `retained_job` checks an already scoped native response against copied
    ownership and journal fields. Supply the trusted owner profile and
    native request scope separately. Only pass complete sets of evidence;

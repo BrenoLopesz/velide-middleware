@@ -29,7 +29,9 @@ SOURCE = Source("store|CDS|merchant|connection", "archive-a", "203001")
 CLOCK = datetime(2030, 1, 5, 10, 30)
 SALE = SaleKey(CLOCK, "000011")
 PEER = SaleKey(CLOCK + timedelta(minutes=2), "000012")
-FACTS = SaleFacts(3, PEER.number, True, "1", "N", False, (500,) + (0,) * 8, 500)
+FACTS = SaleFacts(
+    3, PEER.number, True, "1", "N", False, (500,) + (0,) * 8, 500, payment_changed=False
+)
 REVERSE = replace(FACTS, kind="7", marker="*", related=SALE.number)
 
 
@@ -118,6 +120,35 @@ def test_inconsistent_movement_or_quantity():
 def test_competing_financial_explanations(changes):
     other = lines(PEER, replace(REVERSE, **changes), b"second")
     assert observe(snapshot(LEFT + other)) == Evidence.UNRESOLVED
+
+
+@pytest.mark.parametrize("state", [True, None])
+@pytest.mark.parametrize("side", [SALE, PEER])
+def test_payment_change_before_replacement_even_if_other_signals_agree(side, state):
+    rows = tuple(
+        replace(row, facts=replace(row.facts, payment_changed=state))
+        if row.key.sale == side
+        else row
+        for row in ROWS
+    )
+    assert observe(snapshot(rows)) == Evidence.UNRESOLVED
+
+
+def test_payment_change_with_reissued_sale_number():
+    correction = lines(PEER, replace(REVERSE, payment_changed=True), b"second")
+    replacement = lines(
+        SaleKey(PEER.clock + timedelta(seconds=1), SALE.number),
+        replace(FACTS, related=None, tenders=(0, 500) + (0,) * 7),
+        b"third",
+    )
+    assert observe(snapshot(LEFT + correction + replacement)) == Evidence.AMBIGUOUS
+
+
+def test_partial_payment_marker_and_missing_decoder():
+    changed = replace(RIGHT[1], facts=replace(REVERSE, payment_changed=True))
+    assert observe(snapshot(ROWS[:-1] + (changed,))) == Evidence.INCOMPLETE
+    legacy = SaleFacts(3, None, True, "1", "N", False, (500,) + (0,) * 8, 500)
+    assert observe(snapshot(lines(SALE, legacy, b"first"))) == Evidence.UNRESOLVED
 
 
 def test_changed_historical_lines_and_tenders_on_both_movements():
