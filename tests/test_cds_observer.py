@@ -7,6 +7,7 @@ import pytest
 
 from connectors.cds.cds_repository import (
     CdsRepository,
+    DeliveryControl,
     Detail,
     Evidence,
     Line,
@@ -87,6 +88,121 @@ def test_missing_sale_or_peer_is_never_an_event():
     plain = lines(SALE, replace(FACTS, related=None), b"first")
     assert observe(snapshot(plain)) == Evidence.NO_LINK_OBSERVED
     assert observe(snapshot(plain + RIGHT)) == Evidence.UNRESOLVED
+
+
+DEPARTED = CLOCK + timedelta(minutes=5)
+CLOSED = DEPARTED + timedelta(minutes=20)
+OUT = DeliveryControl("S", DEPARTED, None)
+CLEARED = DeliveryControl("N", DEPARTED, CLOSED)
+
+
+def control_rows(control, *, ordinary, single=False):
+    facts = replace(FACTS, related=None, declared_units=2 if single else 3)
+    head, tail = lines(SALE, facts, b"first")
+    head = replace(
+        head, control=control, facts=replace(facts, ordinary_delivery=ordinary)
+    )
+    return (head,) if single else (tail, head)
+
+
+@pytest.mark.parametrize("single", [True, False])
+def test_flag_change_needs_prior_departure_and_exact_job(single):
+    before = control_rows(OUT, ordinary=True, single=single)
+    after = control_rows(CLEARED, ordinary=False, single=single)
+    link = replace(LINK, original=Original.capture(before))
+    prior = CdsRepository(snapshot(before))
+    current = CdsRepository(snapshot(after[::-1]))
+    tracker = CdsStatusTracker(current)
+    assert tracker.inspect([link], [JOB], previous=prior) == (
+        Evidence.DELIVERY_FLAG_CLEARED,
+    )
+    assert tracker.inspect([link], [JOB]) == (
+        Evidence.UNRESOLVED if single else Evidence.INCOMPLETE,
+    )
+    assert tracker.inspect([link], [], previous=prior) == (Evidence.UNRESOLVED,)
+    assert tracker.inspect([link], [JOB, JOB], previous=prior) == (Evidence.AMBIGUOUS,)
+    assert (
+        current.compare(current, SALE, link.original) != Evidence.DELIVERY_FLAG_CLEARED
+    )
+    assert prior.compare(current, SALE, link.original) == Evidence.NO_LINK_OBSERVED
+
+
+@pytest.mark.parametrize(
+    "before,after,ordinary",
+    [
+        (None, CLEARED, False),
+        (OUT, None, False),
+        (replace(OUT, closed=DEPARTED), CLEARED, False),
+        (replace(OUT, departed=CLOCK), CLEARED, False),
+        (OUT, replace(CLEARED, closed=None), False),
+        (OUT, replace(CLEARED, closed=CLOCK), False),
+        (OUT, replace(CLEARED, closed=TIME), False),
+        (OUT, replace(CLEARED, closed=CLOSED.replace(second=1)), False),
+        (OUT, replace(CLEARED, flag="C"), False),
+        (OUT, replace(CLEARED, flag="S"), True),
+        (OUT, CLEARED, True),
+        (OUT, OUT, True),
+    ],
+)
+def test_clocks_alone_and_uncertain_transitions_do_not_clear(before, after, ordinary):
+    prior = CdsRepository(snapshot(control_rows(before, ordinary=True)))
+    current = CdsRepository(snapshot(control_rows(after, ordinary=ordinary)))
+    assert current.compare(prior, SALE, RETAINED) != Evidence.DELIVERY_FLAG_CLEARED
+
+
+@pytest.mark.parametrize(
+    "departed",
+    [
+        CLOCK - timedelta(minutes=1),
+        DEPARTED.replace(tzinfo=timezone.utc),
+        DEPARTED.replace(microsecond=1),
+    ],
+)
+def test_matching_invalid_departures_do_not_establish_control_history(departed):
+    before = control_rows(replace(OUT, departed=departed), ordinary=True)
+    after = control_rows(replace(CLEARED, departed=departed), ordinary=False)
+    current = CdsRepository(snapshot(after))
+    prior = CdsRepository(snapshot(before))
+    assert current.compare(prior, SALE, RETAINED) != Evidence.DELIVERY_FLAG_CLEARED
+
+
+def test_prior_financial_claim_prevents_a_later_flag_change_review():
+    before = control_rows(OUT, ordinary=True)
+    after = control_rows(CLEARED, ordinary=False)
+    current = CdsRepository(snapshot(after))
+    prior = CdsRepository(snapshot(before + RIGHT))
+    assert prior.observe(SALE, RETAINED) == Evidence.UNRESOLVED
+    assert current.compare(prior, SALE, RETAINED) == Evidence.INCOMPLETE
+
+
+def test_control_never_overrides_sale_history_or_other_movements():
+    before = snapshot(control_rows(OUT, ordinary=True))
+    prior = CdsRepository(before)
+    tail, head = control_rows(CLEARED, ordinary=False)
+    current = CdsRepository(snapshot((tail, head)))
+    other = CdsRepository(replace(before, source=replace(SOURCE, incarnation="b")))
+    assert current.compare(other, SALE, RETAINED) == Evidence.UNRESOLVED
+    changed = replace(RETAINED, total=499)
+    assert current.compare(prior, SALE, changed) == Evidence.INCOMPLETE
+    for rows in (
+        (head,),
+        (replace(tail, pending_update=True), head),
+        (replace(tail, control=OUT), head),
+        (replace(tail, facts=replace(tail.facts, ordinary_delivery=False)), head),
+        (tail, replace(head, facts=replace(head.facts, payment_changed=True))),
+        (tail, replace(head, facts=replace(head.facts, related=PEER.number))),
+        (tail, head) + RIGHT,
+        (tail, head) + lines(replace(PEER, number=SALE.number), FACTS, b"extra"),
+    ):
+        result = CdsRepository(snapshot(rows)).compare(prior, SALE, RETAINED)
+        assert result in (Evidence.INCOMPLETE, Evidence.UNRESOLVED, Evidence.AMBIGUOUS)
+    linked = replace(
+        LEFT[0], control=CLEARED, facts=replace(FACTS, ordinary_delivery=False)
+    )
+    mixed = CdsRepository(snapshot((linked,) + ROWS[1:]))
+    assert mixed.compare(prior, SALE, RETAINED) == Evidence.INCOMPLETE
+    financial = CdsRepository(snapshot())
+    assert financial.compare(prior, SALE, RETAINED) == Evidence.FINANCIAL_REVERSAL
 
 
 @pytest.mark.parametrize("index", range(4))

@@ -112,7 +112,13 @@ class CdsStatusTracker:
     def __init__(self, repository: CdsRepository):
         self._repository = repository
 
-    def inspect(self, associations: Iterable[Association], jobs: Iterable[Job]):
+    def inspect(
+        self,
+        associations: Iterable[Association],
+        jobs: Iterable[Job],
+        *,
+        previous: Optional[CdsRepository] = None,
+    ):
         source = self._repository.source
         links = tuple(associations)
         sales = Counter(a.sale for a in links if a.source == source)
@@ -147,6 +153,10 @@ class CdsStatusTracker:
                 or job in shared
             ):
                 results.append(Evidence.AMBIGUOUS)
+            elif previous is not None:
+                results.append(
+                    self._repository.compare(previous, link.sale, link.original)
+                )
             else:
                 results.append(self._repository.observe(link.sale, link.original))
         return tuple(results)

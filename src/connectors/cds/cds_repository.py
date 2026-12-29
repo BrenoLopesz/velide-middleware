@@ -1,7 +1,7 @@
 """Index one immutable, already decoded sales snapshot for offline review."""
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
 from typing import Optional, Tuple
@@ -51,12 +51,27 @@ class SaleFacts:
 
 
 @dataclass(frozen=True, repr=False)
+class DeliveryControl:
+    """Optional joined observation for position one, in source wall time.
+
+    Use naive, minute-resolution clocks. Omit the observation if a clock
+    is partial, ambiguous or undecodable. A missing closing time here means
+    the source explicitly had an empty closing clock.
+    """
+
+    flag: str
+    departed: datetime
+    closed: Optional[datetime]
+
+
+@dataclass(frozen=True, repr=False)
 class Line:
     key: LineKey
     facts: SaleFacts
     units: int
     item: bytes  # product and line values; exclude sale-specific fields
     pending_update: bool
+    control: Optional[DeliveryControl] = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -80,6 +95,7 @@ class Evidence(str, Enum):
     UNRESOLVED = "UNRESOLVED"
     NO_LINK_OBSERVED = "NO_LINK_OBSERVED"
     FINANCIAL_REVERSAL = "FINANCIAL_REVERSAL"
+    DELIVERY_FLAG_CLEARED = "DELIVERY_FLAG_CLEARED"
 
 
 @dataclass(frozen=True, repr=False)
@@ -125,12 +141,22 @@ def _sale(lines, details):
         if (
             line.pending_update is not False
             or detail.pending_update is not False
+            or line.facts.ordinary_delivery is not first.facts.ordinary_delivery
+            or line.facts.returned is not first.facts.returned
             or line.facts.payment_changed is not first.facts.payment_changed
             or line.facts != first.facts
             or movement != detail.movement
         ):
             return None
     return Sale(first.facts, movement, Original.capture(tuple(lines)))
+
+
+def _wall_minute(value):
+    return (
+        isinstance(value, datetime)
+        and value.tzinfo is None
+        and value.second == value.microsecond == 0
+    )
 
 
 def _number(value):
@@ -198,6 +224,41 @@ class CdsRepository:
             if facts.related:
                 self._incoming[sale.slot(facts.related)].add(sale)
         self._sales = {k: _sale(v, details) for k, v in groups.items()}
+        self._departures = {}
+        self._closures = {}
+        for sale_key, rows in groups.items():
+            heads = [row for row in rows if row.key.position == 1]
+            if len(heads) != 1:
+                continue
+            head = heads[0]
+            control = head.control
+            if (
+                control is None
+                or not _wall_minute(control.departed)
+                or control.departed < sale_key.clock.replace(second=0, microsecond=0)
+                or any(row.control is not None for row in rows if row is not head)
+            ):
+                continue
+            if control.flag == "S" and control.closed is None:
+                self._departures[sale_key] = control.departed
+            elif (
+                control.flag == "N"
+                and head.facts.ordinary_delivery is False
+                and control.closed is not None
+                and _wall_minute(control.closed)
+                and control.closed >= control.departed
+            ):
+                # Only the selected line changes its flag. Recheck the entire
+                # group with that one difference removed, in a separate view.
+                # Never use this view to qualify a financial reversal.
+                restored = replace(
+                    head, facts=replace(head.facts, ordinary_delivery=True)
+                )
+                candidate = _sale(
+                    [restored if row is head else row for row in rows], details
+                )
+                if candidate is not None:
+                    self._closures[sale_key] = (control.departed, candidate)
 
     @property
     def source(self):
@@ -259,3 +320,24 @@ class CdsRepository:
         ):
             return Evidence.FINANCIAL_REVERSAL
         return Evidence.UNRESOLVED
+
+    def compare(
+        self, previous: "CdsRepository", key: SaleKey, retained: Original
+    ) -> Evidence:
+        """The caller supplies copy order. A flag change cannot certify an
+        ERP action, publication boundary or the identity of a delivery trip.
+        """
+        if previous.source != self.source:
+            return Evidence.UNRESOLVED
+        closure = self._closures.get(key)
+        slot = key.slot(key.number)
+        if (
+            closure is not None
+            and previous._departures.get(key) == closure[0]
+            and not self._incoming.get(slot)
+            and len(self._slots[slot]) == 1
+            and previous.observe(key, retained) == Evidence.NO_LINK_OBSERVED
+            and previous._sales[key] == closure[1]
+        ):
+            return Evidence.DELIVERY_FLAG_CLEARED
+        return self.observe(key, retained)
