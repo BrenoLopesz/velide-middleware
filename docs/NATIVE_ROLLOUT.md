@@ -1,5 +1,9 @@
 # Native production rollout and `native-upgrade.json`
 
+> **CDS investigation:** See the [offline cancellation review](CDS_OFFLINE_REVIEW.md)
+> for fictional examples and the limits of the evidence. The detector has no
+> rollout switch and cannot authorize an import or cancellation.
+
 ## Readiness boundary
 
 The companion PRs implement the native integration API, recovery protocol,
