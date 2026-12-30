@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from connectors.cds.cds_cancellation import CancellationScan, Pending, Receipt, Stage
 from connectors.cds.cds_repository import (
     CdsRepository,
     DeliveryControl,
@@ -379,3 +380,286 @@ def test_retained_job_rejects_disagreement(row, field, value):
     fields = retained_fields()
     fields[row][field] = value
     assert retained_job(SOURCE.scope, "office", *fields) is None
+
+
+FILE = Receipt(NAME, TIME, b"phone", 500, b"a" * 32)
+DELIVERY = replace(JOB, delivery_id="delivery")
+PENDING = Pending(DELIVERY, 7)
+CLEAN = lines(SALE, replace(FACTS, related=None), b"first")
+
+
+def scan(sequence, rows, receipts=(FILE,), jobs=(DELIVERY,), source=SOURCE):
+    decoded = tuple(
+        replace(
+            row,
+            contact_token=row.contact_token
+            or (b"phone" if row.key.sale == SALE else b"other"),
+        )
+        for row in rows
+    )
+    batch = replace(snapshot(decoded), source=source)
+    return CancellationScan(sequence, batch, receipts, jobs)
+
+
+def start():
+    return scan(1, CLEAN).start(scan(0, (), (), ()), FILE, PENDING)
+
+
+def test_prospective_full_void_and_recheck_stay_offline():
+    watch = start()
+    assert watch.stage == Stage.TRACKING
+    watch = scan(2, CLEAN[::-1]).advance(watch, PENDING)
+    assert watch.stage == Stage.TRACKING
+    first = scan(3, ROWS).advance(watch, PENDING)
+    assert first.stage == Stage.RECHECK
+    decision = scan(4, ROWS[::-1]).advance(first, replace(PENDING, revision=9))
+    assert decision.stage == Stage.WOULD_CANCEL
+    assert decision.pending is not None and decision.pending.job == DELIVERY
+    assert scan(5, ROWS).advance(decision, replace(PENDING, revision=9)).stage == (
+        Stage.WOULD_CANCEL
+    )
+    assert scan(5, CLEAN).advance(decision, PENDING).stage == Stage.HOLD
+    assert NAME not in repr(decision)
+
+
+def test_no_backfill_from_existing_or_already_cancelled_sales():
+    empty = scan(0, (), (), ())
+    assert scan(1, ROWS).start(empty, FILE, PENDING) is None
+    for prior in (
+        scan(0, CLEAN, (), ()),
+        scan(0, (), (FILE,), ()),
+        scan(0, (), (), (DELIVERY,)),
+        scan(0, RIGHT, (), ()),
+        scan(0, (), (), (), replace(SOURCE, scope="other")),
+    ):
+        assert scan(1, CLEAN).start(prior, FILE, PENDING) is None
+    assert scan(2, CLEAN).start(empty, FILE, PENDING) is None
+
+
+def test_capture_before_native_job_does_not_miss_a_fast_void():
+    first = scan(1, CLEAN, jobs=())
+    assert first.before_import(FILE) == Evidence.NO_LINK_OBSERVED
+    watch = first.start(scan(0, (), (), ()), FILE, None)
+    assert watch is not None and watch.pending is None
+    assert scan(2, ROWS, jobs=()).advance(watch, None).stage == Stage.HOLD
+    change = scan(2, ROWS).advance(watch, PENDING)
+    assert change.stage == Stage.RECHECK
+    assert scan(3, ROWS).advance(change, PENDING).stage == Stage.WOULD_CANCEL
+    assert scan(1, CLEAN).start(scan(0, (), (), ()), FILE, None) is None
+
+
+def test_sale_can_arrive_before_file_only_with_continuous_clean_history():
+    baseline = scan(0, (), (), ())
+    early = scan(1, CLEAN, (), ())
+    current = scan(3, CLEAN)
+
+    def capture(*history):
+        return current.start(baseline, FILE, PENDING, intervening=history)
+
+    second = scan(2, CLEAN[::-1], (), ())
+    assert capture(early, second).stage == Stage.TRACKING
+    assert capture(scan(1, (), (), ()), second).stage == Stage.TRACKING
+    assert capture(second) is None
+    assert capture(second, early) is None
+    for middle in (
+        scan(2, (), (), ()),
+        scan(2, ROWS, (), ()),
+        scan(2, CLEAN[1:], (), ()),
+        scan(2, CLEAN, (FILE,), ()),
+        scan(2, CLEAN, (), (DELIVERY,)),
+        scan(2, CLEAN, (), (), replace(SOURCE, incarnation="changed")),
+        scan(2, (replace(CLEAN[0], item=b"changed"), CLEAN[1]), (), ()),
+        scan(2, (replace(CLEAN[0], control=OUT), CLEAN[1]), (), ()),
+    ):
+        assert capture(early, middle) is None
+
+
+def test_unassigned_capture_rejects_reuse_of_prior_native_identity():
+    other = replace(DELIVERY, external_order_id="other", job_id="other")
+    for before, now in (((other,), ()), ((), (other,))):
+        first = scan(1, CLEAN, jobs=now)
+        watch = first.start(scan(0, (), (), before), FILE, None)
+        assert watch is not None
+        assert scan(2, ROWS).advance(watch, PENDING).stage == Stage.HOLD
+
+
+def test_control_activity_and_changing_peer_contacts_block_recheck():
+    checking = scan(2, ROWS).advance(start(), PENDING)
+    for rows in (
+        (replace(LEFT[0], control=OUT),) + ROWS[1:],
+        LEFT + (replace(RIGHT[0], control=OUT), RIGHT[1]),
+        LEFT + tuple(replace(row, contact_token=b"changed") for row in RIGHT),
+    ):
+        assert scan(3, rows).advance(checking, PENDING).stage == Stage.HOLD
+
+
+def test_already_reversed_before_import_has_no_cancellation_target():
+    early = scan(1, ROWS, jobs=())
+    assert early.before_import(FILE) == Evidence.FINANCIAL_REVERSAL
+    assert early.start(scan(0, (), (), ()), FILE, None) is None
+    assert scan(1, ROWS).before_import(FILE) == Evidence.UNRESOLVED
+    assert scan(1, LEFT, jobs=()).before_import(FILE) == Evidence.INCOMPLETE
+    assert scan(1, ROWS, (FILE, FILE), ()).before_import(FILE) == Evidence.UNRESOLVED
+
+
+@pytest.mark.parametrize(
+    "other_clock,contact,total",
+    [
+        (CLOCK, b"phone", 600),
+        (CLOCK, b"different", 500),
+        (CLOCK + timedelta(hours=1), b"phone", 500),
+    ],
+)
+def test_every_pair_must_independently_select_the_same_sale(
+    other_clock, contact, total
+):
+    # Include even a single incomplete, non-delivery competitor.
+    other = lines(
+        SaleKey(other_clock, "000041"),
+        replace(FACTS, total=total, related=None, ordinary_delivery=False),
+        b"unrelated",
+    )
+    competitor = (replace(other[0], contact_token=contact),)
+    empty = scan(0, (), (), ())
+    assert scan(1, CLEAN + competitor).start(empty, FILE, PENDING) is None
+    held = scan(2, ROWS + competitor).advance(start(), PENDING)
+    assert held.stage == Stage.HOLD
+    assert scan(3, ROWS).advance(held, PENDING) == held
+
+
+def test_intervening_same_contact_different_amount_cannot_steal_target():
+    later = lines(
+        SaleKey(CLOCK + timedelta(minutes=1), "000044"),
+        replace(FACTS, total=600, tenders=(600,) + (0,) * 8, related=None),
+        b"new",
+    )
+    rows = ROWS + tuple(replace(r, contact_token=b"phone") for r in later)
+    checking = scan(2, rows).advance(start(), PENDING)
+    assert checking.stage == Stage.RECHECK and checking.sale == SALE
+    # A same-amount reissue in the next copy must block the pending decision.
+    reissue = tuple(replace(r, facts=CLEAN[0].facts) for r in rows[-2:])
+    assert scan(3, ROWS + reissue).advance(checking, PENDING).stage == Stage.HOLD
+
+
+def test_later_peer_changes_or_incomplete_evidence_never_pass_recheck():
+    checking = scan(2, ROWS).advance(start(), PENDING)
+    other_peer = replace(PEER, clock=PEER.clock + timedelta(seconds=1))
+    marked = tuple(
+        replace(row, facts=replace(row.facts, payment_changed=True)) for row in RIGHT
+    )
+    for current in (
+        scan(3, LEFT + lines(other_peer, REVERSE, b"other")),
+        scan(3, LEFT + marked),
+        scan(3, LEFT),
+        scan(3, CLEAN),
+        scan(3, ROWS[1:]),
+        scan(3, ROWS, source=replace(SOURCE, incarnation="restored")),
+        scan(2, ROWS),
+        scan(4, ROWS),
+    ):
+        assert current.advance(checking, PENDING).stage == Stage.HOLD
+
+
+def test_incomplete_contact_or_disagreement_across_items():
+    empty = scan(0, (), (), ())
+    with pytest.raises(ValueError):
+        CancellationScan(1, snapshot(CLEAN), (FILE,), (DELIVERY,))
+    rows = CLEAN[:1] + (replace(CLEAN[1], contact_token=b"different"),)
+    assert scan(1, rows).start(empty, FILE, PENDING) is None
+
+
+def test_changed_receipt_and_aliases_block_the_entire_watch():
+    watch = start()
+    alias = replace(FILE, filename="ent20300105103100.json")
+    for receipts in (
+        (),
+        (alias,),
+        (FILE, alias),
+        (FILE, replace(FILE, filename=NAME.upper())),
+        (replace(FILE, digest=b"b" * 32),),
+        (replace(FILE, cents=499),),
+        (replace(FILE, contact_token=b"other"),),
+    ):
+        assert scan(2, ROWS, receipts).advance(watch, PENDING).stage == Stage.HOLD
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["ent20300104103000.json", "ent20300105102959.json", "ent20300105243000.json"],
+)
+def test_filename_clock_is_only_a_contradiction_check(name):
+    receipt = replace(FILE, filename=name)
+    job = replace(DELIVERY, external_order_id=receipt.reference)
+    current = scan(1, CLEAN, (receipt,), (job,))
+    assert current.start(scan(0, (), (), ()), receipt, Pending(job, 7)) is None
+
+
+def test_missing_reassigned_or_duplicate_native_jobs():
+    watch = start()
+    other = Job(SOURCE.scope, "other", "elsewhere", "different")
+    for jobs in (
+        (),
+        (DELIVERY, DELIVERY),
+        (DELIVERY, replace(other, delivery_id=DELIVERY.delivery_id)),
+        (replace(DELIVERY, job_id="changed"), replace(other, job_id=JOB.job_id)),
+    ):
+        assert scan(2, ROWS, jobs=jobs).advance(watch, PENDING).stage == Stage.HOLD
+    for pending in (None, Pending(other, 8), Pending(DELIVERY, 6)):
+        assert scan(2, ROWS).advance(watch, pending).stage == Stage.HOLD
+
+
+def test_native_pending_check_requires_an_unused_cancellation_lifetime():
+    owner, order, state = retained_fields()
+    order.update(
+        submission="IMPORTED",
+        cancellation="NONE",
+        cancellation_request_id=None,
+        remote_revision="7",
+        authority_conflict_revision=None,
+        last_error=None,
+    )
+    state.update(
+        revision="7",
+        deliveryStatus="PENDING",
+        importStatus="COMPLETED",
+        cancellation="NONE",
+        deleted=False,
+        retryable=False,
+        logisticsRevision=None,
+        cancellationRequestId=None,
+        cancelledAt=None,
+        heldAt=None,
+        execution=None,
+        retainedOutcome=None,
+        error=None,
+        code=None,
+    )
+
+    def check():
+        return Pending.check(SOURCE.scope, "office", owner, order, state)
+
+    assert check() == PENDING
+    for record, field, value in (
+        (state, "cancellation", "SUPERSEDED"),
+        (state, "cancellation", "REQUESTED"),
+        (state, "cancellationRequestId", "old"),
+        (state, "deliveryStatus", "IN_TRANSIT"),
+        (state, "deliveryStatus", "COMPLETED"),
+        (state, "deliveryStatus", "INDETERMINATE"),
+        (state, "logisticsRevision", "6"),
+        (state, "heldAt", "held"),
+        (state, "execution", {}),
+        (state, "deleted", True),
+        (state, "error", "uncertain"),
+        (order, "remote_revision", "6"),
+        (order, "authority_conflict_revision", "7"),
+        (order, "last_error", "conflicting facts"),
+        (order, "cancellation", "CONFLICT"),
+        (order, "cancellation_request_id", "legacy"),
+        (order, "source_review", "edited"),
+    ):
+        old = record.pop(field)
+        assert check() is None
+        record[field] = value
+        assert check() is None
+        record[field] = old

@@ -72,6 +72,7 @@ class Line:
     item: bytes  # product and line values; exclude sale-specific fields
     pending_update: bool
     control: Optional[DeliveryControl] = None
+    contact_token: Optional[bytes] = None  # opaque equality token for offline matching
 
 
 @dataclass(frozen=True, repr=False)
@@ -263,6 +264,21 @@ class CdsRepository:
     @property
     def source(self):
         return self._source
+
+    def signature(self, key: SaleKey) -> Optional[Original]:
+        sale = self._sales.get(key)
+        return sale.signature if sale else None
+
+    def has_slot(self, key: SaleKey) -> bool:
+        slot = key.slot(key.number)
+        return slot in self._slots or slot in self._incoming
+
+    def reversal(self, key: SaleKey, retained: Original):
+        """Pin the precise counter-movement for an independent recheck."""
+        if self.observe(key, retained) != Evidence.FINANCIAL_REVERSAL:
+            return None
+        (peer,) = self._incoming[key.slot(key.number)]
+        return peer, self.signature(peer)
 
     def observe(self, key: SaleKey, retained: Original) -> Evidence:
         """Inspect an existing historical association; never choose a job."""
