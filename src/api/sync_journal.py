@@ -528,6 +528,61 @@ class SyncJournal:
                          (encode(request), self.scope, internal_id))
             return self._rows(conn, "SELECT * FROM SyncOrders WHERE scope=? AND internal_id=?", (internal_id,))[0]
 
+    def _native_cds(self):
+        parts = self.scope.split("|")
+        return len(parts) == 4 and parts[1] == "CDS"
+
+    def _cds_delete_ready(self, conn, row):
+        """Check both at claim and immediately before native transport."""
+        request = row["cancellation_request_id"]
+        if (
+            row["source_review"]
+            or row["authority_conflict_revision"] is not None
+            or row["submission"] == "TERMINAL"
+            or not isinstance(request, str)
+            or not request.strip()
+            or len(request) > 200
+        ):
+            return False
+        remote = json.loads(row["remote_state"] or "{}")
+        status = remote.get("deliveryStatus")
+        disposition = remote.get("cancellation")
+        if (
+            remote.get("found") is False
+            or remote.get("retainedOutcome")
+            or remote.get("heldAt")
+            or remote.get("code") == "UNRESOLVED_HISTORY"
+            or remote.get("cancellationRequestId") not in (None, request)
+            or remote.get("deleted")
+            or status in ("CANCELLED", "COMPLETED", "INDETERMINATE")
+            or disposition not in (None, "NONE", "REQUESTED")
+        ):
+            return False
+        # A previous version could invent 'legacy' on claim. Require positive
+        # evidence of that precise outstanding receipt before ever retrying it.
+        recovered = row["cancellation_evidence"] == "RECOVERED_UNKNOWN"
+        if (request == "legacy" or recovered or disposition == "REQUESTED") and (
+            disposition != "REQUESTED"
+            or remote.get("cancellationRequestId") != request
+            or remote.get("externalOrderId") != row["internal_id"]
+            or remote.get("found") is not True
+            or remote.get("jobId") != row["job_id"]
+            or remote.get("deliveryId") != row["external_id"]
+            or (row["external_id"] and status not in ("PENDING", "IN_TRANSIT"))
+            or remote.get("deleted") is not False
+            or remote.get("revision") is None
+            or remote["revision"] != row["remote_revision"]
+        ):
+            return False
+        key = (self.scope, row["internal_id"])
+        blocked = conn.execute(
+            """SELECT 1 FROM SyncDirtyOrders WHERE scope=? AND internal_id=?
+               UNION ALL SELECT 1 FROM SyncCancellationReceipts
+               WHERE scope=? AND internal_id=? AND request_id=? LIMIT 1""",
+            (*key, *key, request),
+        ).fetchone()
+        return blocked is None
+
     def claim(self, native=False, ready=None):
         self._drain_intake()
         with self._db() as db:
@@ -551,6 +606,12 @@ class SyncJournal:
                 if self.farmax_dispatch and row["source_review"]:
                     continue  # Do not cancel a different sale after an identity conflict.
                 row["operation"] = "DELETE" if row["cancellation"] == "REQUESTED" and (row["external_id"] or native) else "ADD"
+                if (
+                    row["operation"] == "DELETE"
+                    and self._native_cds()
+                    and not self._cds_delete_ready(conn, row)
+                ):
+                    continue
                 if self.farmax_dispatch and row["operation"] == "ADD":
                     if self.farmax_dispatch.reserve(conn, row):
                         return address_cases.for_dispatch(conn, row)
@@ -581,6 +642,11 @@ class SyncJournal:
                 return False
             row = rows[0]
             if operation == "DELETE":
+                if self._native_cds():
+                    return (
+                        row["cancellation"] == "REQUESTED"
+                        and self._cds_delete_ready(db._get_conn(), row)
+                    )
                 return row["cancellation"] == "REQUESTED" and not (self.farmax_dispatch and row["source_review"])
             if db._get_conn().execute("""SELECT 1 FROM SyncAddressCases c JOIN DeliveryMapping m
                     ON m.internal_delivery_id=c.internal_id WHERE c.scope=? AND c.internal_id=?""",
@@ -837,8 +903,68 @@ class SyncJournal:
         with self._db() as db:
             address_cases.queue_correction(self, db._get_conn(), internal, version, payload)
 
+    def _cds_cancellation(self, conn, row, state):
+        """Recover only a server-issued receipt. Never synthesize a new intent."""
+        internal, revision = row["internal_id"], state.get("revision")
+        local, request = row["cancellation"], row["cancellation_request_id"]
+        remote, remote_id = state["cancellation"], state.get("cancellationRequestId")
+        if remote == "NONE" and remote_id is None:
+            if local == "REQUESTED" and (
+                not request
+                or request == "legacy"
+                or row["cancellation_evidence"] == "RECOVERED_UNKNOWN"
+            ):
+                return "CONFLICT"
+            return local
+        if (
+            revision is None
+            or not isinstance(remote_id, str)
+            or not remote_id.strip()
+            or len(remote_id) > 200
+            or (request is not None and request != remote_id)
+            or (row["job_id"] and row["job_id"] != state.get("jobId"))
+            or (row["external_id"] and row["external_id"] != state.get("deliveryId"))
+        ):
+            return "CONFLICT"
+        if not request:
+            row["cancellation_request_id"] = remote_id
+            evidence = row["cancellation_evidence"] or "RECOVERED_UNKNOWN"
+            row["cancellation_evidence"] = evidence
+            conn.execute(
+                """UPDATE SyncOrders
+                   SET cancellation_request_id=?,cancellation_evidence=?
+                   WHERE scope=? AND internal_id=?""",
+                (remote_id, evidence, self.scope, internal),
+            )
+        consumed = conn.execute(
+            """SELECT 1 FROM SyncCancellationReceipts
+               WHERE scope=? AND internal_id=? AND request_id=?
+               AND disposition='SUPERSEDED'""",
+            (self.scope, internal, remote_id),
+        ).fetchone()
+        if remote == "SUPERSEDED" or consumed is not None:
+            self._cancellation_receipt(conn, row, "SUPERSEDED", revision)
+            return "NONE"
+        if remote == "ACKNOWLEDGED":
+            if (
+                state.get("deliveryId")
+                and not state.get("deleted")
+                and state.get("deliveryStatus") != "CANCELLED"
+            ):
+                return "CONFLICT"
+            self._cancellation_receipt(conn, row, "ACKNOWLEDGED", revision)
+            return "ACKNOWLEDGED"
+        if remote != "REQUESTED" or state.get("retainedOutcome"):
+            return "CONFLICT"
+        if local in ("ACKNOWLEDGED", "CONFLICT"):
+            return local
+        return "REQUESTED"
+
     def native_states(self, states, farmax=True, dirty_claim=None, audit=None):
         """Commit accepted remote facts and their ERP obligations in one transaction."""
+        cds = self._native_cds()
+        if cds:
+            farmax = False
         read_fences = {row["internal_id"]: row for row in dirty_claim or []}
         with self._db() as db:
             conn = db._get_conn()
@@ -920,7 +1046,14 @@ class SyncJournal:
                 consumed = farmax and conn.execute("""SELECT 1 FROM SyncCancellationReceipts
                     WHERE scope=? AND internal_id=? AND request_id=? AND disposition='SUPERSEDED'""",
                     (self.scope, internal, row["cancellation_request_id"])).fetchone() is not None
-                if (cancellation == "NONE" and state["cancellation"] in ("REQUESTED", "CONFLICT")
+                observed_job = state.get("jobId")
+                if cds:
+                    cancellation = self._cds_cancellation(conn, row, state)
+                    if cancellation == "CONFLICT":
+                        observed_job = row["job_id"] or observed_job
+                        error = error or "Confira o cancelamento no Velide."
+                elif (cancellation == "NONE"
+                        and state["cancellation"] in ("REQUESTED", "CONFLICT")
                         and (not farmax or (same_request and not consumed))):
                     cancellation = state["cancellation"]
                 if state.get("importStatus") == "FAILED" and not external:
@@ -963,6 +1096,15 @@ class SyncJournal:
                             cancellation = "ACKNOWLEDGED"
                 elif (state["cancellation"] == "ACKNOWLEDGED" and not external) or remote_terminal:
                     submission, cancellation = "TERMINAL", "ACKNOWLEDGED"
+                if cds and row["cancellation"] == "REQUESTED" and (
+                    cancellation != "REQUESTED"
+                ):
+                    # Invalidate workers already past preflight.
+                    conn.execute(
+                        """UPDATE SyncOrders SET attempts=attempts+1
+                           WHERE scope=? AND internal_id=?""",
+                        (self.scope, internal),
+                    )
                 if external:
                     existing = db.get_delivery_by_internal_id(internal)
                     if existing and existing[0] != external:
@@ -998,7 +1140,8 @@ class SyncJournal:
                 conn.execute("""UPDATE SyncOrders SET submission=?,cancellation=?,external_id=COALESCE(?,external_id),
                     dispatch_state=CASE WHEN dispatch_state IS NOT NULL THEN 'CONFIRMED' END,dispatch_reason=NULL,
                     job_id=COALESCE(?,job_id),payload=COALESCE(payload,?),remote_state=?,remote_revision=COALESCE(?,remote_revision),last_error=? WHERE scope=? AND internal_id=?""",
-                    (submission, cancellation, external, state.get("jobId"), payload, encode(state), revision, error, self.scope, internal))
+                    (submission, cancellation, external, observed_job, payload,
+                     encode(state), revision, error, self.scope, internal))
                 if (remote_terminal or cancellation == "ACKNOWLEDGED") and submission == "TERMINAL":
                     conn.execute("UPDATE DeliveryMapping SET status=? WHERE internal_delivery_id=?",
                                  (DeliveryStatus.CANCELLED.value, internal))
@@ -1524,11 +1667,14 @@ class SyncJournal:
 
     def defer_cancellation(self, internal_id, attempt):
         with self._db() as db:
+            message = "Aguardando a entrega sair da rota ativa para cancelar no Velide."
+            if not self._native_cds():
+                message = "Pedido cancelado no Farmax. " + message
             result = db._get_conn().execute("""UPDATE SyncOrders SET retry_at=?,
-                last_error='Pedido cancelado no Farmax. Aguardando a entrega sair da rota ativa para cancelar no Velide.',
+                last_error=?,
                 delete_attempts=MAX(0,delete_attempts-1)
                 WHERE scope=? AND internal_id=? AND attempts=? AND cancellation='REQUESTED'""",
-                (time.time()+30, self.scope, internal_id, attempt))
+                (time.time()+30, message, self.scope, internal_id, attempt))
             return result.rowcount == 1
 
     def _reopen_pending(self, conn, pending_ids):
@@ -1981,6 +2127,10 @@ class SyncJournal:
             if row["dispatch_state"] in ("HISTORY", "RECONCILE") and not (row["external_id"] or row["job_id"]):
                 raise ValueError("Confira a situação da venda e o histórico na conexão de origem antes de continuar.")
             if row["cancellation"] == "CONFLICT":
+                if self._native_cds() and not self._cds_delete_ready(conn, row):
+                    raise ValueError(
+                        "Confira o cancelamento no Velide antes de tentar novamente."
+                    )
                 if self._refused_or_unsent_correction(conn, row):
                     raise ValueError("O envio foi recusado por endereço inválido. Confira o cancelamento no Velide antes de continuar.")
                 conn.execute("UPDATE SyncOrders SET cancellation='REQUESTED',add_attempts=0,delete_attempts=0,retry_at=0 WHERE scope=? AND internal_id=?", (self.scope, internal_id))
