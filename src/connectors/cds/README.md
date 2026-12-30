@@ -1,5 +1,9 @@
 # CDS offline observer
 
+See the [offline review guide](../../../docs/CDS_OFFLINE_REVIEW.md) for a
+runnable fictional trace, interpretation of every outcome, known
+counterexamples and proposed diagnostics.
+
 The JSON strategy owns ingestion. This experimental module has no startup
 hook, filesystem reader, database connection, timers, network client or
 mutation interface. It cannot submit or cancel a delivery.
