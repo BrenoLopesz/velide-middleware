@@ -191,7 +191,11 @@ claim means the worker *could try*; it proves no mutation.
 * Review [#136](https://github.com/BrenoLopesz/velide-middleware/issues/136)
   through [#139](https://github.com/BrenoLopesz/velide-middleware/issues/139):
   conflicting metadata, absent identifiers and mismatched replies remain
-  significant. Real transactions, restarts and concurrency remain untested.
+  significant. A fresh local intent can also pass with a mismatched target
+  ([#161](https://github.com/BrenoLopesz/velide-middleware/issues/161)).
+  A terminal delivery can mask a conflicting receipt
+  ([#162](https://github.com/BrenoLopesz/velide-middleware/issues/162)).
+  Real transactions, restarts and concurrency remain untested.
 
 ## Future diagnostics and next investigation
 
