@@ -191,7 +191,8 @@ def create_strategy(
             )
 
         return CdsStrategy(app_config.api, app_config.folder_to_watch, tracking_persistence_service.journal,
-                           baseline_path=getattr(tracking_persistence_service.journal, "cds_baseline_path", None))
+                           baseline_path=getattr(tracking_persistence_service.journal, "cds_baseline_path", None),
+                           receipt_encoding=app_config.cds_receipt_encoding)
 
     elif app_config.target_system == TargetSystem.FARMAX:
         if not app_config.farmax:

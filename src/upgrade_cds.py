@@ -19,7 +19,7 @@ def create_inventory_table(conn):
         PRIMARY KEY(scope,filename))""")
 
 
-def inventory_cds(conn, scope, folder):
+def inventory_cds(conn, scope, folder, *, receipt_encoding="windows-1252"):
     """Run once, before ingestion. Incomplete/unreadable inventories abort adoption."""
     from models.cds_order_model import CdsOrder
 
@@ -35,7 +35,7 @@ def inventory_cds(conn, scope, folder):
             raise ValueError("CDS file changed during upgrade inventory: " + name)
         internal, error = None, None
         try:
-            order = CdsOrder.model_validate(json.loads(raw.decode("windows-1252")))
+            order = CdsOrder.model_validate(json.loads(raw.decode(receipt_encoding)))
             internal = cds_file_identity(name, order.horario_pedido)
         except (ValueError, TypeError) as exc:
             error = type(exc).__name__ + ": original receipt not yet readable"

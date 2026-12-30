@@ -22,7 +22,8 @@ class CdsStrategy(IConnectableStrategy):
     The installer may include unresolved inventory files when journal.accept
     enforces cds_upgrade_hold; observing a file does not authorize its dispatch.
     """
-    def __init__(self, api_config: ApiConfig, folder_to_watch: str, journal=None, baseline_path=None, pending_files=()):
+    def __init__(self, api_config: ApiConfig, folder_to_watch: str, journal=None, baseline_path=None, pending_files=(),
+                 *, receipt_encoding="windows-1252"):
         super().__init__()
         self.logger = logging.getLogger(__name__)
         self._api_config = api_config
@@ -35,6 +36,7 @@ class CdsStrategy(IConnectableStrategy):
             baseline_path = os.fspath(journal_path) + ".cds-observation.json"
         self._baseline_path = baseline_path
         self._pending_files = tuple(pending_files)
+        self._receipt_encoding = receipt_encoding
         self._running = False
         self._rollout_paused = False
         self._announced = set()
@@ -51,7 +53,8 @@ class CdsStrategy(IConnectableStrategy):
         if self._rollout_paused or self._running:
             return
         self._running = True
-        self._file_listener_worker = CdsLogsListenerWorker(self._folder_to_watch, self._baseline_path, self._pending_files)
+        self._file_listener_worker = CdsLogsListenerWorker(
+            self._folder_to_watch, self._baseline_path, self._pending_files, receipt_encoding=self._receipt_encoding)
         worker = self._file_listener_worker
         from utils.log_handler import bind_logger
         bind_logger(worker, getattr(self.logger, "extra", {}).get("profile"))

@@ -37,7 +37,7 @@ def _pending_names(pending_files):
     return pending
 
 
-def prepare_cds_observation_baseline(folder_path, baseline_path, pending_files=()):
+def prepare_cds_observation_baseline(folder_path, baseline_path, pending_files=(), *, receipt_encoding="windows-1252"):
     """Persist the first observation boundary, preferably before an old install stops.
 
     Existing files are *unobserved*, not declared delivered. The legacy watcher
@@ -79,7 +79,7 @@ def prepare_cds_observation_baseline(folder_path, baseline_path, pending_files=(
                 continue
             receipt = None
             try:
-                with open(entry.path, encoding="windows-1252") as stream:
+                with open(entry.path, encoding=receipt_encoding) as stream:
                     receipt = _receipt(json.load(stream))
                 after = os.stat(entry.path)
                 if (stat.st_size, stat.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
@@ -143,9 +143,10 @@ class CdsLogsListenerWorker(QRunnable):
     remains excluded by name; it needs explicit pending-file selection at cutover.
     Post-boundary edits/reprints go through the journal's identity/conflict policy.
     """
-    def __init__(self, folder_path, baseline_path=None, pending_files=()):
+    def __init__(self, folder_path, baseline_path=None, pending_files=(), *, receipt_encoding="windows-1252"):
         super().__init__()
         self.folder_path = folder_path
+        self._receipt_encoding = receipt_encoding
         self.baseline_path = baseline_path or os.path.join(folder_path, ".velide-cds-observation.json")
         self.logger = logging.getLogger(__name__)
         self._baseline = {}
@@ -237,7 +238,7 @@ class CdsLogsListenerWorker(QRunnable):
                 before = os.stat(path)
                 if self._stop.wait(0.1 * (attempt + 1)):
                     return
-                with open(path, "r", encoding="windows-1252") as stream:
+                with open(path, "r", encoding=self._receipt_encoding) as stream:
                     data = json.load(stream)
                 after = os.stat(path)
                 if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
@@ -266,7 +267,8 @@ class CdsLogsListenerWorker(QRunnable):
 
     def _prepare_baseline(self):
         exists = os.path.exists(self.baseline_path)
-        baseline = prepare_cds_observation_baseline(self.folder_path, self.baseline_path, self._pending_files)
+        baseline = prepare_cds_observation_baseline(
+            self.folder_path, self.baseline_path, self._pending_files, receipt_encoding=self._receipt_encoding)
         self._baseline = baseline["unobserved_files"]
         if not exists and self._baseline:
             self.logger.info(

@@ -155,7 +155,7 @@ def export_upgrade_inventory(config_path, bundle_dir=None, *, future_only=False)
                 files.append({"filename": row["filename"], "sha256": row["digest"],
                     "internal_id": row["internal_id"], "resolution": row["resolution"],
                     "parse_error": row["error"] is not None, "byte_length": len(original),
-                    "receipt": _business(_json(original.decode("windows-1252", errors="replace")), password)})
+                    "receipt": _business(_json(original.decode(settings.cds_receipt_encoding, errors="replace")), password)})
             observations = []
             for row in _rows(conn, "SELECT source_id,payload,resolved FROM SyncSource ORDER BY source_id"):
                 observations.append({"source_id": row["source_id"], "resolved": bool(row["resolved"]),
